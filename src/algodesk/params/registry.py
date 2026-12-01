@@ -14,7 +14,7 @@ from algodesk.api.errors import ParamError
 from algodesk.api.kinds import Mode
 from algodesk.api.services import ParamReader, ParamValue
 from algodesk.params.defaults import load_defaults as load_defaults_file
-from algodesk.params.specs import ParamSpec, Tighten, validate_value
+from algodesk.params.specs import ParamSpec, ParamType, Tighten, validate_value
 from algodesk.params.store import ParamStore
 
 
@@ -82,6 +82,17 @@ class HistoryEntry:
 def _calculate_direction(spec: ParamSpec, current_val: Any, new_val: Any) -> str:
     """Calculate whether the change is tighten, loosen, or neutral."""
     if spec.tighten == Tighten.NONE or current_val == new_val:
+        return "neutral"
+    if spec.type == ParamType.ENUM and spec.choices:
+        try:
+            cur_idx = spec.choices.index(str(current_val))
+            new_idx = spec.choices.index(str(new_val))
+        except ValueError:
+            return "neutral"
+        if spec.tighten == Tighten.UP:
+            return "tighten" if new_idx > cur_idx else "loosen"
+        if spec.tighten == Tighten.DOWN:
+            return "tighten" if new_idx < cur_idx else "loosen"
         return "neutral"
     if spec.tighten == Tighten.DOWN:
         return "tighten" if new_val < current_val else "loosen"

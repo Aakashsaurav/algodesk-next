@@ -69,6 +69,9 @@ class OrderManager:
                 pass
         self.submit_timeout_ms = submit_ms
         self._duplicate_terminal_count: int = 0
+        self._unfilled_warned: set[str] = set()
+        self._unfilled_cancelled: set[str] = set()
+        self.notify: Any = None
 
     @property
     def duplicate_terminal_count(self) -> int:
@@ -435,3 +438,83 @@ class OrderManager:
                         object.__setattr__(order, "avg_price", status.avg_price)
 
         return timed_out
+
+    def _get_monitor_param(self, key: str, default: Any) -> Any:
+        if self.params is not None and hasattr(self.params, "get"):
+            try:
+                val: Any = self.params.get(key)
+                if val is not None:
+                    return getattr(val, "value", val)
+            except Exception:
+                return default
+        return default
+
+    async def check_unfilled_orders(self) -> list[str]:
+        """Warn or cancel unfilled MARKET orders based on Clock age.
+
+        LIMIT and STOP orders are unaffected. Late fills after CANCEL_REQUESTED
+        are still applied normally by apply_venue_event.
+        """
+        from algodesk.api.trading import OrderType
+
+        enabled = bool(self._get_monitor_param("risk.monitor.unfilled_order.enabled", True))
+        if not enabled:
+            return []
+
+        warn_s = float(self._get_monitor_param("risk.monitor.unfilled_order.warn_seconds", 30))
+        cancel_s = float(self._get_monitor_param("risk.monitor.unfilled_order.cancel_seconds", 120))
+        now = self.clock.now()
+        cancelled_refs: list[str] = []
+
+        for client_ref, order in list(self._orders.items()):
+            if order.spec.type != OrderType.MARKET:
+                continue
+            if order.state not in (
+                OrderState.SUBMITTED,
+                OrderState.ACKNOWLEDGED,
+                OrderState.PARTIALLY_FILLED,
+            ):
+                continue
+
+            age_s = (now - order.created_ts).total_seconds()
+            if (
+                age_s >= cancel_s
+                and client_ref not in self._unfilled_cancelled
+                and order.state in (OrderState.ACKNOWLEDGED, OrderState.PARTIALLY_FILLED)
+            ):
+                self._unfilled_cancelled.add(client_ref)
+                if hasattr(self.journal, "append"):
+                    self.journal.append(
+                        "order.unfilled_cancel",
+                        {
+                            "client_ref": client_ref,
+                            "instrument": str(order.spec.instrument),
+                            "age_s": round(age_s, 3),
+                            "cancel_seconds": cancel_s,
+                        },
+                    )
+                await self.cancel(client_ref)
+                cancelled_refs.append(client_ref)
+            elif age_s >= warn_s and client_ref not in self._unfilled_warned:
+                self._unfilled_warned.add(client_ref)
+                if hasattr(self.journal, "append"):
+                    self.journal.append(
+                        "order.unfilled_warn",
+                        {
+                            "client_ref": client_ref,
+                            "instrument": str(order.spec.instrument),
+                            "age_s": round(age_s, 3),
+                            "warn_seconds": warn_s,
+                        },
+                    )
+                if self.notify is not None and hasattr(self.notify, "notify_unfilled_order"):
+                    try:
+                        self.notify.notify_unfilled_order(
+                            client_ref=client_ref,
+                            instrument=str(order.spec.instrument),
+                            age_s=age_s,
+                        )
+                    except Exception:
+                        pass
+
+        return cancelled_refs

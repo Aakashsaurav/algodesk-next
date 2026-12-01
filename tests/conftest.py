@@ -142,6 +142,12 @@ def snapshot_guarded_hashes(root: Path) -> dict[str, str]:
             hashes["data/state/killswitch.json"] = hashlib.sha256(ks_path.read_bytes()).hexdigest()
         except OSError:
             pass
+    rs_path = root / "data" / "state" / "risk_state.json"
+    if rs_path.is_file():
+        try:
+            hashes["data/state/risk_state.json"] = hashlib.sha256(rs_path.read_bytes()).hexdigest()
+        except OSError:
+            pass
     return hashes
 
 

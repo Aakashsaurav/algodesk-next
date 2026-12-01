@@ -913,6 +913,31 @@ def _build_data_doctor_checks(runtime: Runtime) -> list[DoctorCheck]:
     ]
 
 
+def _check_risk_state(runtime: Runtime) -> CheckResult:
+    from algodesk.risk.state import RiskState
+
+    state_file = runtime.paths.data / "state" / "risk_state.json"
+    rs = RiskState(state_file=state_file)
+    info = rs.status()
+    if info["corrupt"]:
+        return CheckResult(
+            ok=False,
+            severity=Severity.CRITICAL,
+            message=f"Risk state file is corrupt or unreadable: {info['error']}",
+            fix=f"Inspect or repair {state_file}",
+        )
+    blocks = info["blocks"]
+    if blocks:
+        rules = ", ".join(b["rule"] for b in blocks)
+        return CheckResult(
+            ok=False,
+            severity=Severity.WARNING,
+            message=f"{len(blocks)} active risk block(s): {rules}",
+            fix="Run 'algodesk risk status' to inspect active blocks",
+        )
+    return CheckResult(ok=True, message="Risk state clear (no active blocks)")
+
+
 def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
     """Build all diagnostic doctor checks for the platform runtime (read-only)."""
     from algodesk.ops.power import check_power
@@ -923,6 +948,13 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
             id="ops.power",
             severity=Severity.WARNING,
             run=lambda: check_power(runtime),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            id="risk.state",
+            severity=Severity.WARNING,
+            run=lambda: _check_risk_state(runtime),
         )
     )
     checks.extend(registry_doctor_checks(runtime.plugins))
@@ -1162,6 +1194,13 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
             id="ops.power",
             severity=Severity.WARNING,
             run=lambda: check_power(runtime),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            id="risk.state",
+            severity=Severity.WARNING,
+            run=lambda: _check_risk_state(runtime),
         )
     )
 

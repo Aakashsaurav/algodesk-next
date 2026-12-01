@@ -665,6 +665,8 @@ Measure, do not guess: the probe tool reports each stage, and the platform's own
 
 Profiles are cheap to add. The `"swing"` risk profile (Proposed values, 21 Nov 2026, ADR-093) sets `daily_loss_limit_pct = 4.0`, `weekly_loss_limit_pct = 8.0`, and `drawdown_halt_pct = 15.0` for multi-day strategies. A percentage rule does not guarantee safety: gaps, slippage, rejections and margin calls can exceed it, and reports say so.
 
+Monitor policies and timers live in `config/params/risk_monitors.toml` (`risk.monitor.<name>.enabled`, `.action`, `.reset`, `order_rate.window_seconds = 60`, `order_rate.clear_seconds = 60`, `unfilled_order.warn_seconds = 30`, `unfilled_order.cancel_seconds = 120`; ADR-102).
+
 ### 8.4 Outage policy (per strategy)
 
 | Situation | System action | Human action |

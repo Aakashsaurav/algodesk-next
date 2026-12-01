@@ -210,6 +210,13 @@ def test_fake_feed_replay_quote_seqs_late_bar_open_position_unfilled_order(
     # 1. Run paper session
     paper_dir: Path
     with open_runtime(tmp_project, run="demo_paper_fast", ensure=True) as rt:
+        if rt.params is not None:
+            rt.params.set(
+                "risk.monitor.unfilled_order.enabled",
+                False,
+                by="test",
+                reason="disable 120s cancel during 12m simulated feed gap",
+            )
         clock = SimClock(t0)
         runner = SessionRunner(rt, mode="paper", clock=clock, dry_run=False)
 

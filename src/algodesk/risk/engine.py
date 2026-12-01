@@ -12,6 +12,7 @@ from algodesk.api.protocols import RiskRule
 from algodesk.api.services import JournalWriter
 from algodesk.api.trading import CancelOrder, Intent, PlaceOrder, Product, RiskDecision, Side
 from algodesk.risk.killswitch import KillSwitch
+from algodesk.risk.state import RiskState, TripAction
 from algodesk.risk.view import RiskViewContext
 
 ENTRY_ONLY_RULES = {
@@ -61,12 +62,14 @@ class RiskEngine:
         journal: JournalWriter | Any | None = None,
         observe: bool = False,
         allow_reducing_on_killswitch: bool = False,
+        risk_state: RiskState | None = None,
     ) -> None:
         self.killswitch = killswitch
         self.rules = list(rules)
         self.journal = journal
         self.observe = observe
         self.allow_reducing_on_killswitch = allow_reducing_on_killswitch
+        self.risk_state = risk_state
         self.rejects_by_rule: dict[str, int] = {}
 
     def add_rule(self, rule: RiskRule) -> None:
@@ -100,6 +103,45 @@ class RiskEngine:
                 )
                 self._journal_decision(intent_id, decision)
                 return decision
+
+        # (a2) RiskState blocks check (most restrictive wins)
+        if self.risk_state is not None:
+            strat_name = getattr(intent, "strategy", None)
+            inst_name = str(intent.spec.instrument) if isinstance(intent, PlaceOrder) else None
+            eff_action, eff_block = self.risk_state.effective_action(
+                strategy=strat_name,
+                instrument=inst_name,
+                now=view.clock.now(),
+            )
+            if eff_block is not None:
+                if eff_action == TripAction.KILL and not (
+                    self.allow_reducing_on_killswitch and reducing
+                ):
+                    decision = RiskDecision(
+                        allow=False,
+                        rule=eff_block.rule,
+                        reason=eff_block.reason,
+                        values={
+                            **eff_block.values,
+                            "action": eff_action.value,
+                            "scope": eff_block.scope.value,
+                        },
+                    )
+                    self._journal_decision(intent_id, decision)
+                    return decision
+                if eff_action == TripAction.BLOCK_ENTRIES and not reducing:
+                    decision = RiskDecision(
+                        allow=False,
+                        rule=eff_block.rule,
+                        reason=eff_block.reason,
+                        values={
+                            **eff_block.values,
+                            "action": eff_action.value,
+                            "scope": eff_block.scope.value,
+                        },
+                    )
+                    self._journal_decision(intent_id, decision)
+                    return decision
 
         # CancelOrder does not require market quote or trading session check
         if isinstance(intent, CancelOrder):

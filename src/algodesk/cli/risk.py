@@ -10,8 +10,10 @@ import typer
 from algodesk.cli.common import handle_cli_errors
 from algodesk.ops.paths import find_project_root
 from algodesk.risk.killswitch import KillSwitch
+from algodesk.risk.state import RiskState
 
 killswitch_app = typer.Typer(help="Inspect and manage emergency trading kill-switch.")
+risk_app = typer.Typer(help="Inspect persisted risk state and active blocks.")
 
 
 def _get_killswitch(ctx: typer.Context) -> KillSwitch:
@@ -65,3 +67,35 @@ def killswitch_status(ctx: typer.Context) -> None:
         reason = info.get("reason")
         ts = info.get("ts")
         typer.echo(f"Kill-switch: CLEARED (last reason: {reason}, at: {ts})")
+
+
+@risk_app.command("status")
+@handle_cli_errors
+def risk_status(
+    ctx: typer.Context,
+    json_flag: bool = typer.Option(False, "--json", help="Output JSON"),
+) -> None:
+    """Show current persisted risk state (read-only)."""
+    root = getattr(ctx.obj, "root", None) or find_project_root()
+    state_file = Path(root) / "data" / "state" / "risk_state.json"
+    rs = RiskState(state_file=state_file)
+    info = rs.status()
+    use_json = json_flag or bool(getattr(ctx.obj, "json", False))
+    if use_json:
+        typer.echo(json.dumps(info, indent=2))
+        return
+
+    if info["corrupt"]:
+        typer.echo(f"Risk state: CORRUPT ({info['error']})")
+        return
+    blocks = info["blocks"]
+    if not blocks:
+        typer.echo("Risk state: CLEAR (no active blocks)")
+        return
+    typer.echo(f"Risk state: {len(blocks)} active block(s) (effective: {info['effective_action']})")
+    for b in blocks:
+        target = f" target={b['target']}" if b.get("target") else ""
+        typer.echo(
+            f"  - [{b['action']}] {b['rule']} (scope={b['scope']}{target}, "
+            f"reset={b['reset_rule']}, session={b['session_date']}): {b['reason']}"
+        )

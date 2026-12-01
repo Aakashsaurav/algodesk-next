@@ -79,6 +79,7 @@ from algodesk.results.writer import ResultsWriter
 from algodesk.risk.engine import RiskEngine
 from algodesk.risk.killswitch import KillSwitch
 from algodesk.risk.monitor import RiskMonitor
+from algodesk.risk.state import RiskState
 from algodesk.risk.view import RiskViewContext
 
 logger = logging.getLogger("algodesk.engine.runner")
@@ -830,6 +831,8 @@ class SessionRunner:
 
         notifiers = self._init_notifiers(p_ctx)
         notify = NotifyBridge(notifiers, bus=bus, journal=journal, clock=clock)
+        monitor.notify = notify
+        oms.notify = notify
 
         ind_mgr, buf, strat_rt = self._init_strategies(
             clock, journal, bus, notify, oms, risk_engine, ledger, instruments, p_ctx
@@ -846,7 +849,7 @@ class SessionRunner:
             self._fills.append(fill)
             ledger.apply_fill(fill)
             notify.notify_fill(fill)
-            if monitor.on_fill(fe):
+            if monitor.on_fill(fe) and killswitch.is_active():
                 if self._kill_switch_tripped_date is None:
                     ks_st = killswitch.status()
                     now_dt = clock.now()
@@ -876,6 +879,8 @@ class SessionRunner:
 
         def _on_order_event(oem: OrderEventMsg) -> None:
             self._orders_count = len(oms.orders)
+            if oem.event.to_state == OrderState.SUBMITTED:
+                monitor.record_order_submission(clock.now())
             logger.info(
                 "Order event: client_ref=%s from=%s to=%s reason=%s",
                 oem.event.client_ref,
@@ -1002,11 +1007,21 @@ class SessionRunner:
         p_ctx: PluginContext,
     ) -> tuple[RiskEngine, KillSwitch, RiskMonitor]:
         is_backtest = self.mode == Mode.BACKTEST and not self._is_replay
+        in_memory_state = (self.mode == Mode.BACKTEST) or self._is_replay
         killswitch = KillSwitch(
             state_file=self.killswitch_file,
             journal=journal,
             clock=clock,
             in_memory=is_backtest,
+        )
+        rs_file = getattr(self, "risk_state_file", None) or (
+            self.runtime.paths.data / "state" / "risk_state.json"
+        )
+        risk_state = RiskState(
+            state_file=rs_file,
+            journal=journal,
+            clock=clock,
+            in_memory=in_memory_state,
         )
 
         risk_rules: list[Any] = []
@@ -1039,6 +1054,7 @@ class SessionRunner:
             journal=journal,
             observe=self.observe,
             allow_reducing_on_killswitch=allow_reducing_on_killswitch,
+            risk_state=risk_state,
         )
 
         monitor = RiskMonitor(
@@ -1047,6 +1063,8 @@ class SessionRunner:
             params=self.runtime.params or {},
             profile=profile,
             allocated_capital=starting_cash,
+            risk_state=risk_state,
+            clock=clock,
         )
         return risk_engine, killswitch, monitor
 
@@ -1929,9 +1947,11 @@ class SessionRunner:
             if self._pending_bar_tasks:
                 await self._drain_pending_bar_tasks(c)
 
-            # 5. Check OMS timeouts
+            # 5. Check OMS timeouts and unfilled MARKET orders (paper/live only)
             if not is_bt_mode or getattr(d_venue_inner, "_resting_orders", None):
                 await d_oms.check_timeouts()
+            if not is_bt_mode:
+                await d_oms.check_unfilled_orders()
 
             # 6. Replay recorded events up to curr_seq
             if self._is_replay and self._pending_recorded_seqs:
@@ -2301,6 +2321,7 @@ class SessionRunner:
                         c["scheduler"].advance_to(clock.now())
                         c["scheduler"].fire_due()
                         await c["oms"].check_timeouts()
+                        await c["oms"].check_unfilled_orders()
                         continue
 
                     await _dispatch_market_event(ev_item)
@@ -2338,6 +2359,12 @@ class SessionRunner:
         self, c: dict[str, Any], clock: Clock, journal: Any, is_bar: bool = False
     ) -> None:
         """Hook called on market event arrivals in backtest mode."""
+        now_dt = clock.now()
+        sess_date = format_ist(now_dt)[:10]
+        if getattr(self, "_last_bt_session_date", None) != sess_date:
+            self._last_bt_session_date = sess_date
+            if c.get("monitor") is not None:
+                c["monitor"].on_session_start(sess_date, now=now_dt)
         if is_bar:
             self._snapshot_portfolio_direct(c, clock, journal)
 
@@ -2390,6 +2417,9 @@ class SessionRunner:
             if session_mgr.state(m) == MarketState.STOPPED:
                 session_mgr.transition(m, MarketState.STARTING, "session setup")
                 session_mgr.transition(m, MarketState.RUNNING, "session start")
+
+        if c.get("monitor") is not None:
+            c["monitor"].on_session_start(now=clock.now())
 
         hb_val = (
             self.runtime.params.get("runtime.heartbeat_seconds")

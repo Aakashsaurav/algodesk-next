@@ -146,6 +146,13 @@ head -n 10 results/<run_id>/rebalances.csv
 - `backtest.on_kill_switch = "continue"` (default) blocks new entries after breach while allowing reducing exits; `"stop"` halts immediately.
 - Swing strategies use `risk_profile = "swing"` (`daily_loss_limit_pct = 4.0`, `weekly_loss_limit_pct = 8.0`, `drawdown_halt_pct = 15.0`).
 
+## Risk state and monitors
+
+- `algodesk risk status [--json]` | `algodesk doctor --only risk.state` (warns on active blocks, critical on corrupt `data/state/risk_state.json`).
+- Daily loss (`daily_loss`) now sets `block_entries` in `RiskState` and **resets on the next session** (IST); weekly loss (`weekly_loss`) resets on the first session of the next ISO week; `order_rate` auto-clears after 60 s; only `drawdown_halt` and manual `killswitch on` persist across sessions until cleared.
+- Backtests that previously tripped daily loss now resume entries on the next session, so their results change relative to pre-M5 baselines.
+- Unfilled `MARKET` orders warn at 30 s (`order.unfilled_warn`, Telegram) and cancel at 120 s (`order.unfilled_cancel` via `CANCEL_REQUESTED`).
+
 ## Power and Sleep
 
 1. Before paper/live: `uv run algodesk doctor --only ops.power`; plug in charger if on battery or below `ops.min_battery_pct` (50%).
@@ -165,7 +172,7 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 5. **MCX charges**: Commodity futures charges are declared from `zerodha.com/charges` (2026-11-21), not independently verified against historical contract notes.
 6. **1m backtest speed**: 1-minute backtests are slow (~11 minutes for 10 symbols x 1 year, ~1.8 hours for 100 symbols x 1 year, calculated from 20x20 at ~707 us/bar).
 7. **Flat-bar equivalence**: Bar-fidelity equivalence is not exact on flat zero-volume bars at `exit_time` (e.g., 25 Nov 1/123 signals, 19 Nov 4 signals).
-8. **Persistent kill-switch trips**: Daily loss trips persist and stop new entries until explicitly cleared.
+8. **Drawdown halt**: `drawdown_halt` and manual `killswitch on` persist until explicitly cleared (`daily_loss` now resets next session).
 9. **Paper fills optimistic**: `venues/sim` models trade-through without queue priority or market impact.
 
 ## If Something Fails

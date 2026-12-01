@@ -32,6 +32,7 @@ class NotifyBridge:
 
         self._first_signal_sent = False
         self._rejection_counts: dict[str, int] = {}
+        self._rate_limit_ts: dict[str, float] = {}
 
         if self._bus is not None and hasattr(self._bus, "subscribe"):
             self._subscribe_to_bus()
@@ -176,6 +177,52 @@ class NotifyBridge:
             title=f"Kill-Switch {state_str}",
             text=f"Kill-switch {state_str.lower()}: {reason}",
             severity=sev,
+            channel="alerts",
+            ts=self._clock.now(),
+        )
+        self.send(msg)
+
+    def _rate_ok(self, key: str, min_interval_s: float | None = None) -> bool:
+        interval = min_interval_s if min_interval_s is not None else 60.0
+        now_s = self._clock.now().timestamp()
+        last = self._rate_limit_ts.get(key)
+        if last is not None and (now_s - last) < interval:
+            return False
+        self._rate_limit_ts[key] = now_s
+        return True
+
+    def notify_risk_state(self, *, rule: str, action: str, reason: str) -> None:
+        if not self._rate_ok(f"risk_state:{rule}:{action}"):
+            return
+        sev = "critical" if action == "kill" else "warning"
+        msg = Message(
+            title=f"Risk {action.upper()}: {rule}",
+            text=reason,
+            severity=sev,
+            channel="alerts",
+            ts=self._clock.now(),
+        )
+        self.send(msg)
+
+    def notify_risk_cleared(self, *, rules: list[str], session_date: str) -> None:
+        if not rules or not self._rate_ok(f"risk_cleared:{session_date}"):
+            return
+        msg = Message(
+            title="Risk Blocks Cleared",
+            text=f"Cleared {', '.join(rules)} for session {session_date}.",
+            severity="info",
+            channel="alerts",
+            ts=self._clock.now(),
+        )
+        self.send(msg)
+
+    def notify_unfilled_order(self, *, client_ref: str, instrument: str, age_s: float) -> None:
+        if not self._rate_ok(f"unfilled:{client_ref}"):
+            return
+        msg = Message(
+            title="Unfilled Order Warning",
+            text=f"MARKET order {client_ref} ({instrument}) unfilled for {age_s:.0f}s.",
+            severity="warning",
             channel="alerts",
             ts=self._clock.now(),
         )

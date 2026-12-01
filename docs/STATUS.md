@@ -35,10 +35,10 @@ Milestones M0–M4 are complete. AlgoDesk Next provides a layered core and plugi
 5. MCX charges declared, not independently verified.
 6. 1m backtests slow (~11 min for 10 symbols x 1 year, calculated).
 7. Bar-fidelity equivalence not exact on flat zero-volume bars at `exit_time`.
-8. Persistent kill-switch trips (daily loss stops entries until cleared).
+8. `drawdown_halt` and manual `killswitch on` persist until cleared (`daily_loss` resets next session, ADR-102).
 9. Paper fills optimistic (no queue priority or market impact).
 
 ## Optional Work & Next
 
 - Optional: speed to 3x, per-rebalance membership (M4-9), equivalence on flat bars at `exit_time`.
-- **Next**: M5 design (risk and control).
+- **Completed**: M5-1 (Trip policy, `RiskState`, daily/weekly/drawdown/order_rate/unfilled_order monitors, ADR-102).

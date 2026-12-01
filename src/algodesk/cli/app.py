@@ -32,7 +32,7 @@ from algodesk.cli.journal import journal_app
 from algodesk.cli.login_feed import feed_app, login_app
 from algodesk.cli.param import config_app, param_app
 from algodesk.cli.plugins import new_app, plugins_app
-from algodesk.cli.risk import killswitch_app
+from algodesk.cli.risk import killswitch_app, risk_app
 from algodesk.cli.run_replay import replay_cmd, results_app, run_cmd
 from algodesk.cli.secrets import secrets_app
 from algodesk.cli.session import session_app
@@ -167,6 +167,7 @@ app.add_typer(feed_app, name="feed")
 app.add_typer(docs_app, name="docs")
 app.add_typer(api_app, name="api")
 app.add_typer(killswitch_app, name="killswitch")
+app.add_typer(risk_app, name="risk")
 app.add_typer(results_app, name="results")
 app.add_typer(session_app, name="session")
 app.add_typer(telegram_app, name="telegram")

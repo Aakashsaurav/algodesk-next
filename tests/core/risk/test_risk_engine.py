@@ -333,7 +333,10 @@ def test_risk_engine_reducing_intent_skips_entry_only_rules(tmp_path: Path) -> N
 
 
 def test_risk_monitor_daily_loss_trip(tmp_path: Path) -> None:
+    from algodesk.risk.state import RiskState, TripAction
+
     ks = KillSwitch(state_file=tmp_path / "killswitch.json")
+    rs = RiskState(state_file=tmp_path / "risk_state.json")
     assert ks.is_active() is False
 
     class MockPortfolio:
@@ -343,7 +346,7 @@ def test_risk_monitor_daily_loss_trip(tmp_path: Path) -> None:
 
     params = {"risk.conservative.daily_loss_limit_pct": 1.5}  # 1.5% of 100k = 1500
     port = MockPortfolio(day_pnl=Decimal("-1000.00"))
-    monitor = RiskMonitor(ks, port, params, profile="conservative")
+    monitor = RiskMonitor(ks, port, params, profile="conservative", risk_state=rs)
 
     # Loss 1000 < 1500 -> Does not trip
     fill_evt = FillEvent(
@@ -362,12 +365,16 @@ def test_risk_monitor_daily_loss_trip(tmp_path: Path) -> None:
     )
     assert monitor.on_fill(fill_evt) is False
     assert ks.is_active() is False
+    assert rs.effective_action() == (None, None)
 
-    # Loss reaches 1500 -> Trips killswitch!
+    # Loss reaches 1500 -> Blocks entries in RiskState (next_session), does NOT trip killswitch!
     port.day_pnl = Decimal("-1500.00")
     assert monitor.on_fill(fill_evt) is True
-    assert ks.is_active() is True
-    assert "Daily loss" in ks.status()["reason"]
+    assert ks.is_active() is False
+    act, blk = rs.effective_action()
+    assert act == TripAction.BLOCK_ENTRIES
+    assert blk is not None
+    assert "Daily loss" in blk.reason
 
 
 def test_cli_killswitch_commands(tmp_path: Path) -> None:

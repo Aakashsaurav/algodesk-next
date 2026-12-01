@@ -1,0 +1,200 @@
+# Risk monitor policy and timing parameters (M5-1, ADR-102)
+# Loss and drawdown thresholds remain in risk_profiles.toml (not duplicated here).
+
+# --- daily_loss ---
+[[param]]
+name = "risk.monitor.daily_loss.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable post-fill daily loss monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.daily_loss.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on daily loss limit breach (ordered least to most restrictive)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.daily_loss.reset"
+type = "enum"
+default = "next_session"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for daily loss block"
+owner = "core"
+
+# --- weekly_loss ---
+[[param]]
+name = "risk.monitor.weekly_loss.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable post-fill weekly loss monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.weekly_loss.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on weekly loss limit breach (ordered least to most restrictive)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.weekly_loss.reset"
+type = "enum"
+default = "next_week"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for weekly loss block"
+owner = "core"
+
+# --- drawdown_halt ---
+[[param]]
+name = "risk.monitor.drawdown_halt.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable peak-to-trough drawdown halt monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.drawdown_halt.action"
+type = "enum"
+default = "kill"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on drawdown halt breach (ordered least to most restrictive)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.drawdown_halt.reset"
+type = "enum"
+default = "manual"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for drawdown halt"
+owner = "core"
+
+# --- order_rate ---
+[[param]]
+name = "risk.monitor.order_rate.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable order rate monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.order_rate.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on order rate breach (ordered least to most restrictive)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.order_rate.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for order rate block"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.order_rate.window_seconds"
+type = "int"
+default = 60
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Sliding window duration in seconds for order rate monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.order_rate.clear_seconds"
+type = "int"
+default = 60
+min = 1
+max = 86400
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Auto-clear duration in seconds for order rate block"
+owner = "core"
+
+# --- unfilled_order ---
+[[param]]
+name = "risk.monitor.unfilled_order.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable unfilled MARKET order age timer"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.unfilled_order.action"
+type = "enum"
+default = "warn"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on unfilled order threshold"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.unfilled_order.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for unfilled order monitor"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.unfilled_order.warn_seconds"
+type = "int"
+default = 30
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Seconds before warning on an unfilled MARKET order"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.unfilled_order.cancel_seconds"
+type = "int"
+default = 120
+min = 1
+max = 7200
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Seconds before cancelling an unfilled MARKET order"
+owner = "core"

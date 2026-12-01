@@ -759,17 +759,29 @@ def test_cli_data_gaps_prints_closure_counts(tmp_project: Path) -> None:
 def test_doctor_calendar_coverage_horizon_warning(tmp_project: Path) -> None:
     """Doctor warns when calendar coverage expiration falls within calendar.warn_days horizon."""
     import dataclasses
+    from datetime import date
     from unittest.mock import MagicMock
 
+    days_left = max(1, (date(2026, 12, 31) - date.today()).days)
+    ok_warn_days = max(0, days_left - 5)
+    trig_warn_days = days_left + 30
+
     with open_runtime(tmp_project, ensure=False) as rt:
-        # Default 30 days: 58 days remaining until 2026-12-31 is OK
-        res_ok = _check_calendar_coverage_horizon(rt)
+        # When warn_days is smaller than remaining coverage, check passes
+        mock_ok = MagicMock()
+        mock_ok.get.side_effect = lambda k, *args: (
+            ok_warn_days if k == "calendar.warn_days" else None
+        )
+        rt_ok = dataclasses.replace(rt, params=mock_ok)
+        res_ok = _check_calendar_coverage_horizon(rt_ok)
         assert res_ok.ok is True
 
-        # When warn_days is 90: 58 days remaining triggers warning
-        mock_params = MagicMock()
-        mock_params.get.side_effect = lambda k, *args: 90 if k == "calendar.warn_days" else None
-        rt_warn = dataclasses.replace(rt, params=mock_params)
+        # When warn_days exceeds remaining coverage, warning triggers
+        mock_warn = MagicMock()
+        mock_warn.get.side_effect = lambda k, *args: (
+            trig_warn_days if k == "calendar.warn_days" else None
+        )
+        rt_warn = dataclasses.replace(rt, params=mock_warn)
         res_warn = _check_calendar_coverage_horizon(rt_warn)
         assert res_warn.ok is False
         assert "horizon warning" in res_warn.message

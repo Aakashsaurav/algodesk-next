@@ -150,9 +150,9 @@ def test_backtest_daily_loss_trip_leaves_real_killswitch_byte_identical(tmp_path
     cfg = cfg.replace('end = "2025-01-07"', 'end = "2025-02-15"')
     (p_dir / "config" / "runs" / "test_bt.toml").write_text(cfg)
 
-    # Tighten daily_loss_limit_pct to 0.005% so fill loss breaches limit
+    # Tighten drawdown_halt_pct to 0.005% so fill loss breaches limit and trips killswitch
     params_file = p_dir / "config" / "params" / "risk_profiles.toml"
-    txt = params_file.read_text().replace("default = 1.5\nmin = 0.0", "default = 0.005\nmin = 0.0")
+    txt = params_file.read_text().replace("default = 6.0\nmin = 0.0", "default = 0.005\nmin = 0.0")
     params_file.write_text(txt)
 
     # Real project killswitch starts disarmed
@@ -174,7 +174,7 @@ def test_backtest_daily_loss_trip_leaves_real_killswitch_byte_identical(tmp_path
     assert local_ks.is_file()
     local_data = json.loads(local_ks.read_text(encoding="utf-8"))
     assert local_data["active"] is True
-    assert "Daily loss" in local_data["reason"]
+    assert "Drawdown" in local_data["reason"]
 
     # Real project killswitch remained byte-identical
     after_hash = hashlib.sha256(real_ks_path.read_bytes()).hexdigest()
@@ -254,9 +254,9 @@ def test_backtest_on_kill_switch_continue_policy(tmp_path: Path) -> None:
     cfg = cfg.replace('end = "2025-01-07"', 'end = "2025-02-15"')
     (p_dir / "config" / "runs" / "test_bt.toml").write_text(cfg)
 
-    # Daily loss limit 0.005% triggers trip
+    # Drawdown halt limit 0.005% triggers killswitch trip
     params_file = p_dir / "config" / "params" / "risk_profiles.toml"
-    txt = params_file.read_text().replace("default = 1.5\nmin = 0.0", "default = 0.005\nmin = 0.0")
+    txt = params_file.read_text().replace("default = 6.0\nmin = 0.0", "default = 0.005\nmin = 0.0")
     params_file.write_text(txt)
 
     # Registry has backtest.on_kill_switch = 'continue'
@@ -280,13 +280,13 @@ def test_backtest_on_kill_switch_continue_policy(tmp_path: Path) -> None:
 
     # Metrics contain trip info
     assert metrics.get("kill_switch_tripped_date") is not None
-    assert metrics.get("kill_switch_rule") == "daily_loss_limit_pct"
-    assert "loss" in metrics.get("kill_switch_values", {})
-    assert "limit" in metrics.get("kill_switch_values", {})
+    assert metrics.get("kill_switch_rule") == "drawdown_halt_pct"
+    assert "drawdown_pct" in metrics.get("kill_switch_values", {})
+    assert "limit_pct" in metrics.get("kill_switch_values", {})
 
     # SUMMARY first line has required format
     assert "KILL-SWITCH tripped on " in sum_text
-    assert "daily_loss_limit_pct" in sum_text
+    assert "drawdown_halt_pct" in sum_text
     assert "no new entries after this date" in sum_text
     assert "Verdict: PASS" in sum_text
     assert "Feed halted" not in sum_text
@@ -303,9 +303,9 @@ def test_backtest_on_kill_switch_stop_policy(tmp_path: Path) -> None:
     cfg = cfg.replace('end = "2025-01-07"', 'end = "2025-02-15"')
     (p_dir / "config" / "runs" / "test_bt.toml").write_text(cfg)
 
-    # Daily loss limit 0.005% triggers trip
+    # Drawdown halt limit 0.005% triggers killswitch trip
     params_file = p_dir / "config" / "params" / "risk_profiles.toml"
-    txt = params_file.read_text().replace("default = 1.5\nmin = 0.0", "default = 0.005\nmin = 0.0")
+    txt = params_file.read_text().replace("default = 6.0\nmin = 0.0", "default = 0.005\nmin = 0.0")
     params_file.write_text(txt)
 
     # Set backtest.on_kill_switch = 'stop' in params

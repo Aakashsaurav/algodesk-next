@@ -19,8 +19,11 @@ def test_fixture_equity_path_known_cases(tmp_path: Path) -> None:
     - A -4.1% day trips a 4% daily limit.
     - A multi-day slide of -1% per day for 8 days does not trip a 4% daily limit.
     """
+    from algodesk.risk.state import RiskState, TripAction
+
     ks_path = tmp_path / "killswitch.json"
     ks = KillSwitch(state_file=ks_path)
+    rs = RiskState(state_file=tmp_path / "risk_state.json")
     ledger = PortfolioLedger(starting_cash=Decimal("1000000.00"))
     params = {"risk.swing.daily_loss_limit_pct": 4.0}
 
@@ -30,6 +33,7 @@ def test_fixture_equity_path_known_cases(tmp_path: Path) -> None:
         params=params,
         profile="swing",
         allocated_capital=Decimal("1000000.00"),
+        risk_state=rs,
     )
 
     # Day 1: starts at 1,000,000. Drops by 3.9% (-39,000 -> equity 961,000)
@@ -62,12 +66,13 @@ def test_fixture_equity_path_known_cases(tmp_path: Path) -> None:
     ledger.starting_cash -= Decimal("41000.00")
     tripped = monitor.check_daily_loss()
     assert tripped is True
-    assert ks.is_active() is True
-    st = ks.status()
-    assert st["active"] is True
-    assert st["rule"] == "daily_loss_limit_pct"
-    assert st["values"]["loss"] == 41000.0
-    assert st["values"]["limit"] == 40000.0
+    assert ks.is_active() is False
+    act, blk = rs.effective_action()
+    assert act == TripAction.BLOCK_ENTRIES
+    assert blk is not None
+    assert blk.rule == "daily_loss_limit_pct"
+    assert blk.values["loss"] == 41000.0
+    assert blk.values["limit"] == 40000.0
 
 
 def test_set_start_of_day_baseline_explicit_and_default() -> None:

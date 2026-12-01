@@ -101,7 +101,9 @@ def test_doc_word_and_line_limits() -> None:
 
     decisions_text = (ROOT / "docs" / "DECISIONS.md").read_text(encoding="utf-8")
     assert "ADR-072 not used (numbering gap)" in decisions_text
-    m_adr = re.search(r"\*\*ADR-101 M4 close\.\*\*(.*)", decisions_text, re.DOTALL)
+    m_adr = re.search(
+        r"\*\*ADR-101 M4 close\.\*\*(.*?)(?=\n\*\*ADR-|\Z)", decisions_text, re.DOTALL
+    )
     assert m_adr is not None, "Missing ADR-101 in DECISIONS.md"
     assert len(m_adr.group(1).split()) <= 120
 
