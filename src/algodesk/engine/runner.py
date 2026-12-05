@@ -390,6 +390,8 @@ class SessionRunner:
         self._is_partial: bool = False
         self._keep_awake_proc: Any | None = None
         self._suspend_watcher: Any | None = None
+        self._health_guards: Any | None = None
+        self._outage_mgr: Any | None = None
 
     @property
     def mode_name(self) -> str:
@@ -1066,6 +1068,14 @@ class SessionRunner:
             risk_state=risk_state,
             clock=clock,
         )
+        from algodesk.risk.guards import HealthGuards
+
+        self._health_guards = HealthGuards(
+            params=self.runtime.params or {},
+            risk_state=risk_state,
+            clock=clock,
+            journal=journal,
+        )
         return risk_engine, killswitch, monitor
 
     def _init_notifiers(self, p_ctx: PluginContext) -> list[Any]:
@@ -1180,6 +1190,11 @@ class SessionRunner:
             notifier=notify,
             on_intent=self._on_strategy_intent,
             on_reject=self._on_signal_rejected,
+            on_halt=lambda name, reason: (
+                self._health_guards.on_strategy_halted(name, reason, now_dt=clock.now())
+                if self._health_guards is not None
+                else None
+            ),
             params=params_dict,
         )
 
@@ -1209,7 +1224,14 @@ class SessionRunner:
                 last_completed_session_fn=lambda: self._last_completed_session,
             )
 
+        from algodesk.risk.guards import OutagePolicyManager
+
+        self._outage_mgr = OutagePolicyManager()
         for s_cfg in self.run_config.strategies:
+            s_name_key = getattr(s_cfg, "name", "") or s_cfg.plugin
+            self._outage_mgr.register_strategy(
+                s_name_key, str(s_cfg.params.get("outage_policy", "hold_and_alert"))
+            )
             strat_prod_param = str(s_cfg.params.get("product", "")).upper()
             target_prod = (
                 Product.MIS
@@ -1365,6 +1387,38 @@ class SessionRunner:
             on_bar_closed=_on_bar_sync,
             on_timer_bar_closed=_on_timer_close,
         )
+
+    async def _process_outage_flatten(self, c: dict[str, Any], clock: Clock) -> None:
+        """Submit reducing MARKET orders through RiskEngine -> OMS when quotes return."""
+        if self._outage_mgr is None or not self._outage_mgr.pending_flatten_strategies:
+            return
+        ledger = c.get("ledger")
+        oms = c.get("oms")
+        risk_engine = c.get("risk_engine")
+        if ledger is None or oms is None or risk_engine is None:
+            return
+        snap = ledger.snapshot()
+        intents = self._outage_mgr.build_flatten_intents(
+            snap.positions, self._latest_quotes, clock.now()
+        )
+        if not intents:
+            return
+        rv_builder = c.get("risk_view_builder")
+        view = rv_builder("") if callable(rv_builder) else None
+        for intent in intents:
+            if view is not None:
+                dec = risk_engine.evaluate(intent, view)
+                if not dec.allow:
+                    self._on_signal_rejected(intent, dec, "risk")
+                    continue
+            else:
+                from algodesk.api.trading import RiskDecision
+
+                dec = RiskDecision(
+                    allow=True, rule="outage_flatten", reason="outage flatten", values={}
+                )
+            await oms.submit(intent, dec)
+        self._outage_mgr.pending_flatten_strategies.clear()
 
     def _on_signal_rejected(
         self, intent: Any, decision: Any | None, component: str = "risk"
@@ -1840,6 +1894,15 @@ class SessionRunner:
                     )
                     self._feed_delays.append(fd)
                     self._feed_delays_by_inst.setdefault(str(ev.instrument), []).append(fd)
+                if (
+                    self._health_guards is not None
+                    and not is_bt_mode
+                    and getattr(ev, "exch_ts", None)
+                    and getattr(ev, "recv_ts", None)
+                ):
+                    self._health_guards.on_tick(
+                        str(ev.instrument), ev.exch_ts, ev.recv_ts, now_dt=clock.now()
+                    )
             elif isinstance(ev, Bar):
                 self._latest_bar_end_ts = ev.end_ts
                 self._last_bar_end_ts[ev.instrument] = ev.end_ts
@@ -1888,6 +1951,19 @@ class SessionRunner:
                     fd = max(0.0, (ev.recv_ts - ev.exch_ts).total_seconds() * 1000.0)
                     self._feed_delays.append(fd)
                     self._feed_delays_by_inst.setdefault(str(ev.instrument), []).append(fd)
+                if (
+                    self._health_guards is not None
+                    and not is_bt_mode
+                    and getattr(ev, "exch_ts", None)
+                    and getattr(ev, "recv_ts", None)
+                ):
+                    self._health_guards.on_tick(
+                        str(ev.instrument), ev.exch_ts, ev.recv_ts, now_dt=clock.now()
+                    )
+                if self._health_guards is not None and not is_bt_mode:
+                    self._health_guards.on_tick(
+                        str(ev.instrument), ev.exch_ts, ev.recv_ts, now_dt=clock.now()
+                    )
                 if ev.instrument not in self._first_tick_logged:
                     self._first_tick_logged.add(ev.instrument)
                     logger.info(
@@ -1926,10 +2002,14 @@ class SessionRunner:
                 notify.notify_feed_status(ev)
                 if ev.state == "connected":
                     self._feed_halted = False
+                    if self._outage_mgr is not None:
+                        self._outage_mgr.on_feed_connected(clock.now())
                     logger.info("Feed connected: %s", ev.details)
                     journal.append("feed.connected", {"state": ev.state, "details": ev.details})
                 elif ev.state in ("disconnected", "gap"):
                     self._feed_halted = True
+                    if self._outage_mgr is not None:
+                        self._outage_mgr.on_feed_disconnected(clock.now())
                     self._feed_gaps += 1
                     kind = "feed.gap" if ev.state == "gap" else "feed.disconnected"
                     logger.warning("Feed disconnected: %s", ev.details)
@@ -1952,6 +2032,20 @@ class SessionRunner:
                 await d_oms.check_timeouts()
             if not is_bt_mode:
                 await d_oms.check_unfilled_orders()
+                if self._health_guards is not None:
+                    self._health_guards.check_staleness(clock.now())
+                if self._outage_mgr is not None:
+                    flat_after = 300.0
+                    if self.runtime.params is not None:
+                        try:
+                            fv = self.runtime.params.get("outage.flatten_after_seconds")
+                            if fv is not None:
+                                flat_after = float(getattr(fv, "value", fv))
+                        except Exception:
+                            pass
+                    self._outage_mgr.check_outage(clock.now(), flat_after, notify=notify)
+                    if not self._feed_halted and self._outage_mgr.pending_flatten_strategies:
+                        await self._process_outage_flatten(c, clock)
 
             # 6. Replay recorded events up to curr_seq
             if self._is_replay and self._pending_recorded_seqs:
@@ -2239,6 +2333,8 @@ class SessionRunner:
                         pass
 
                 def _on_suspend(ev: SuspendEvent) -> None:
+                    if self._health_guards is not None:
+                        self._health_guards.on_suspend(ev.seconds, now_dt=clock.now())
                     journal.append(
                         "system.suspended",
                         {
@@ -3529,6 +3625,9 @@ class SessionRunner:
         if c.get("risk_engine") is not None and hasattr(c["risk_engine"], "rejects_by_rule"):
             for r, count in c["risk_engine"].rejects_by_rule.items():
                 self._rejects_by_rule[r] = max(self._rejects_by_rule.get(r, 0), count)
+        if c.get("oms") is not None and hasattr(c["oms"], "rejects_by_reason"):
+            for r, count in c["oms"].rejects_by_reason.items():
+                self._rejects_by_rule[r] = max(self._rejects_by_rule.get(r, 0), count)
         metrics = {
             "date": date_str,
             "mode": mode_str,
@@ -3560,6 +3659,9 @@ class SessionRunner:
             "kill_switch_tripped_date": self._kill_switch_tripped_date,
             "kill_switch_rule": self._kill_switch_rule,
             "kill_switch_values": self._kill_switch_values,
+            "risk_events": (
+                self._health_guards.all_events() if self._health_guards is not None else []
+            ),
             "first_tick_ist": first_tick_ist_str,
             "last_tick_ist": last_tick_ist_str,
             "first_tick_utc": self._first_tick_ts.isoformat() if self._first_tick_ts else None,
@@ -3717,6 +3819,7 @@ class SessionRunner:
                     "timer_bar_delay_p95",
                     "suspended_events",
                     "suspended_seconds",
+                    "risk_events",
                 )
             },
             "trades": normalized_trades,

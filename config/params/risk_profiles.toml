@@ -177,6 +177,15 @@ tighten = "up"
 description = "Reject new entry intents when an entry order is pending or position exists for instrument and strategy"
 owner = "core"
 
+[[param]]
+name = "risk.conservative.oversell_guard"
+type = "bool"
+default = true
+scope = "profile"
+tighten = "up"
+description = "Reject SELL of a long position when qty exceeds held qty minus pending SELL qty"
+owner = "core"
+
 # Swing risk profile parameters (PRD §8.3 / M4-5c)
 
 [[param]]
@@ -354,5 +363,14 @@ default = true
 scope = "profile"
 tighten = "up"
 description = "Reject new entry intents when an entry order is pending or position exists for instrument and strategy"
+owner = "core"
+
+[[param]]
+name = "risk.swing.oversell_guard"
+type = "bool"
+default = true
+scope = "profile"
+tighten = "up"
+description = "Reject SELL of a long position when qty exceeds held qty minus pending SELL qty"
 owner = "core"
 

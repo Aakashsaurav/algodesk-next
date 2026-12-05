@@ -117,6 +117,24 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
     typer.echo(f"Fills:                {int(metrics.get('trades', metrics.get('fills', 0)))}")
     rej = metrics.get("rejects_by_rule", {})
     typer.echo(f"Rejects by Rule:      {rej if rej else 'None'}")
+    risk_events = metrics.get("risk_events") or []
+    ks_rule = metrics.get("kill_switch_rule")
+    if ks_rule or risk_events:
+        typer.echo("Risk:")
+        if ks_rule:
+            ks_dt = metrics.get("kill_switch_tripped_date") or ""
+            ks_vals = metrics.get("kill_switch_values") or {}
+            typer.echo(f"  - [killswitch] {ks_rule} (date={ks_dt}, values={ks_vals})")
+        for ev in risk_events:
+            dur = f"{ev['duration_s']:.1f}s" if ev.get("duration_s") is not None else "active"
+            ended = ev.get("ended_by") or "active"
+            typer.echo(
+                f"  - [{ev.get('action', '')}] {ev.get('rule', '')} "
+                f"at {ev.get('start_time', '')} values={ev.get('values', {})} "
+                f"duration={dur} ended={ended}"
+            )
+    else:
+        typer.echo("Risk:                 None")
     typer.echo(f"Feed Delay (p95):     {feed_delay:.2f} ms")
     typer.echo(f"Platform (p95):       {plat_lat:.2f} ms")
     typer.echo(f"Bar-Close Delay (p95):{bar_delay:.2f} ms")

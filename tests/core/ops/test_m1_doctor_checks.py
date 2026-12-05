@@ -125,11 +125,14 @@ def test_paper_safety_sim_venue_check(venue_plugin: str, mode: str, expected_ok:
 
 def test_calendar_coverage_check_success() -> None:
     with open_runtime(Path("."), ensure=False) as rt:
-        checks = build_run_checks(rt, "demo_paper")
-        cal_check = next(c for c in checks if c.id == "run.calendars")
-        res = cal_check.run()
-        assert res.ok is True
-        assert "cover today and next 30 days" in res.message
+        mock_cal = MagicMock()
+        mock_cal.coverage_end = date.today() + timedelta(days=60)
+        with patch.object(rt.plugins, "create", return_value=mock_cal):
+            checks = build_run_checks(rt, "demo_paper")
+            cal_check = next(c for c in checks if c.id == "run.calendars")
+            res = cal_check.run()
+            assert res.ok is True
+            assert "cover today and next 30 days" in res.message
 
 
 def test_calendar_coverage_check_insufficient() -> None:

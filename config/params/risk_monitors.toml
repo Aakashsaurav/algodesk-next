@@ -198,3 +198,334 @@ scope = "global"
 tighten = "down"
 description = "Seconds before cancelling an unfilled MARKET order"
 owner = "core"
+
+# --- stale_receive (M5-2, ADR-103) ---
+[[param]]
+name = "risk.monitor.stale_receive.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable per-exchange receive-time staleness guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on stale receive guard trip"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for stale receive guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.nse_seconds"
+type = "float"
+default = 5.0
+min = 0.1
+max = 600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Stale receive threshold in seconds for NSE"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.mcx_seconds"
+type = "float"
+default = 90.0
+min = 0.1
+max = 600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Stale receive threshold in seconds for MCX (Proposed starting value)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.default_seconds"
+type = "float"
+default = 5.0
+min = 0.1
+max = 600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Default stale receive threshold in seconds for other exchanges"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.clear_seconds"
+type = "int"
+default = 15
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Auto-clear duration in seconds for stale receive block"
+owner = "core"
+
+# --- stale_exchange (M5-2, ADR-103) ---
+[[param]]
+name = "risk.monitor.stale_exchange.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable per-exchange exchange-timestamp lag guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.action"
+type = "enum"
+default = "warn"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on stale exchange timestamp guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for stale exchange guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.nse_seconds"
+type = "float"
+default = 4.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Exchange lag warn threshold in seconds for NSE (ceil(1.5 * max p95), Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.mcx_seconds"
+type = "float"
+default = 235.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Exchange lag warn threshold in seconds for MCX (ceil(1.5 * max p95), Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.default_seconds"
+type = "float"
+default = 4.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Default exchange lag warn threshold in seconds"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.clear_seconds"
+type = "int"
+default = 30
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Auto-clear duration in seconds for stale exchange guard"
+owner = "core"
+
+# --- feed_delay_p95 (M5-2, ADR-103) ---
+[[param]]
+name = "risk.monitor.feed_delay_p95.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable rolling window feed delay p95 guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.action"
+type = "enum"
+default = "warn"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on rolling feed delay p95 breach"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for feed delay p95 guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.window_seconds"
+type = "int"
+default = 300
+min = 10
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Rolling window duration in seconds for feed delay p95"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.nse_seconds"
+type = "float"
+default = 4.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Feed delay p95 warn threshold in seconds for NSE (ceil(1.5 * max p95), Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.mcx_seconds"
+type = "float"
+default = 235.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Feed delay p95 warn threshold in seconds for MCX (ceil(1.5 * max p95), Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.default_seconds"
+type = "float"
+default = 4.0
+min = 0.1
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Default feed delay p95 warn threshold in seconds"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.feed_delay_p95.clear_seconds"
+type = "int"
+default = 60
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Auto-clear duration in seconds for feed delay p95 guard"
+owner = "core"
+
+# --- suspension (M5-2, ADR-103) ---
+[[param]]
+name = "risk.monitor.suspension.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable process suspension block guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.suspension.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action on process suspension event"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.suspension.reset"
+type = "enum"
+default = "auto"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for suspension guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.suspension.clear_seconds"
+type = "int"
+default = 30
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Seconds ticks must resume after suspend before clearing suspension block"
+owner = "core"
+
+# --- strategy_errors (M5-2, ADR-103) ---
+[[param]]
+name = "risk.monitor.strategy_errors.enabled"
+type = "bool"
+default = true
+scope = "global"
+tighten = "up"
+description = "Enable strategy error halt guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.strategy_errors.action"
+type = "enum"
+default = "block_entries"
+choices = ["warn", "block_entries", "kill"]
+scope = "global"
+tighten = "up"
+description = "Action when a strategy halts due to consecutive errors"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.strategy_errors.reset"
+type = "enum"
+default = "manual"
+choices = ["next_session", "next_week", "auto", "manual"]
+scope = "global"
+tighten = "none"
+description = "Reset rule for strategy error halt block"
+owner = "core"
+
+# --- outage policy (M5-2, ADR-103) ---
+[[param]]
+name = "outage.flatten_after_seconds"
+type = "int"
+default = 300
+min = 10
+max = 86400
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Feed halt duration in seconds before outage policy triggers (Proposed)"
+owner = "core"

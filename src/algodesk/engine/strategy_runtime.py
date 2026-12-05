@@ -37,6 +37,7 @@ class StrategyRuntime:
         notifier: Any | None = None,
         on_intent: Callable[..., None] | None = None,
         on_reject: Callable[[Any, Any | None, str], None] | None = None,
+        on_halt: Callable[[str, str], None] | None = None,
         params: Any | None = None,
         max_consecutive_errors: int | None = None,
     ) -> None:
@@ -50,6 +51,7 @@ class StrategyRuntime:
         self._notifier = notifier
         self._on_intent: Callable[..., None] | None = on_intent
         self._on_reject = on_reject
+        self._on_halt = on_halt
 
         consec_target = max_consecutive_errors
         if consec_target is None and params is not None:
@@ -229,6 +231,12 @@ class StrategyRuntime:
         # 5. Halt strategy only if consecutive errors reached threshold
         if consec >= self._max_consecutive_errors:
             self._halted[name] = True
+            halt_reason = f"Hook {hook} failed {consec} times in a row: {clean_msg}"
+            if self._on_halt is not None:
+                try:
+                    self._on_halt(name, halt_reason)
+                except Exception:
+                    pass
             logger.error(
                 "Strategy '%s' reached max consecutive errors (%d) in %s; halting strategy",
                 name,

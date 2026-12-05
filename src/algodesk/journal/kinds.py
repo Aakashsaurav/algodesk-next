@@ -71,6 +71,7 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "killswitch.clear",
     "risk.state",
     "risk.cleared",
+    "guard.state",
     "order.unfilled_warn",
     "order.unfilled_cancel",
     "timer",

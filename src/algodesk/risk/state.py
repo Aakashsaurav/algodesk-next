@@ -390,6 +390,37 @@ class RiskState:
             )
         return len(cleared)
 
+    def clear_target(
+        self,
+        rule: str,
+        target: str = "",
+        reason: str = "auto",
+        by: str = "auto",
+        now: datetime | None = None,
+    ) -> int:
+        """Clear blocks matching both rule and target."""
+        if not self.in_memory:
+            self._sync()
+        now_dt = (now or self.clock.now()).astimezone(UTC)
+        cleared = [b for b in self._blocks if b.rule == rule and b.target == target]
+        if not cleared:
+            return 0
+        self._blocks = [b for b in self._blocks if not (b.rule == rule and b.target == target)]
+        self._write_atomic()
+        for b in cleared:
+            self._journal(
+                "risk.cleared",
+                {
+                    "rule": b.rule,
+                    "scope": b.scope.value,
+                    "target": b.target,
+                    "reason": reason,
+                    "by": by,
+                    "ts": now_dt.isoformat(),
+                },
+            )
+        return len(cleared)
+
     def effective_action(
         self,
         *,

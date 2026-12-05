@@ -71,6 +71,7 @@ class OrderManager:
         self._duplicate_terminal_count: int = 0
         self._unfilled_warned: set[str] = set()
         self._unfilled_cancelled: set[str] = set()
+        self.rejects_by_reason: dict[str, int] = {}
         self.notify: Any = None
 
     @property
@@ -86,6 +87,10 @@ class OrderManager:
     def get_order(self, client_ref: str) -> Order | None:
         """Retrieve order by client reference."""
         return self._orders.get(client_ref)
+
+    def _record_reject(self, reason: str) -> None:
+        key = reason if reason.startswith("venue_reject:") else f"venue_reject:{reason}"
+        self.rejects_by_reason[key] = self.rejects_by_reason.get(key, 0) + 1
 
     def _transition(self, order: Order, to_state: OrderState, reason: str = "") -> None:
         """Drive order state machine, journal order.event, and publish OrderEventMsg."""
@@ -228,9 +233,9 @@ class OrderManager:
             if hasattr(ack, "venue_ref") and ack.venue_ref:
                 object.__setattr__(order, "venue_ref", ack.venue_ref)
             if hasattr(ack, "accepted") and not ack.accepted:
-                self._transition(
-                    order, OrderState.REJECTED, reason=getattr(ack, "reason", "rejected")
-                )
+                rej_reason = getattr(ack, "reason", "rejected") or "rejected"
+                self._transition(order, OrderState.REJECTED, reason=rej_reason)
+                self._record_reject(rej_reason)
                 self._submitted_times.pop(client_ref, None)
 
         return order
@@ -281,7 +286,9 @@ class OrderManager:
                     )
                 self._duplicate_terminal_count += 1
             else:
-                self._transition(order, OrderState.REJECTED, reason=event.reason or "venue_reject")
+                rej_reason = event.reason or "venue_reject"
+                self._transition(order, OrderState.REJECTED, reason=rej_reason)
+                self._record_reject(rej_reason)
             self._submitted_times.pop(order.client_ref, None)
 
         elif kind == "cancel":

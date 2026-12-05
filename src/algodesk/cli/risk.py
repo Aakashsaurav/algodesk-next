@@ -95,7 +95,8 @@ def risk_status(
     typer.echo(f"Risk state: {len(blocks)} active block(s) (effective: {info['effective_action']})")
     for b in blocks:
         target = f" target={b['target']}" if b.get("target") else ""
+        exp = f", expires={b['expires_at']}" if b.get("expires_at") else ""
         typer.echo(
             f"  - [{b['action']}] {b['rule']} (scope={b['scope']}{target}, "
-            f"reset={b['reset_rule']}, session={b['session_date']}): {b['reason']}"
+            f"reset={b['reset_rule']}, session={b['session_date']}{exp}): {b['reason']}"
         )

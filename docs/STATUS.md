@@ -41,4 +41,4 @@ Milestones M0–M4 are complete. AlgoDesk Next provides a layered core and plugi
 ## Optional Work & Next
 
 - Optional: speed to 3x, per-rebalance membership (M4-9), equivalence on flat bars at `exit_time`.
-- **Completed**: M5-1 (Trip policy, `RiskState`, daily/weekly/drawdown/order_rate/unfilled_order monitors, ADR-102).
+- **Completed**: M5-1 (Trip policy, `RiskState`, daily/weekly/drawdown/order_rate/unfilled_order monitors, ADR-102); M5-2 (Health guards, `oversell_guard`, honest `venue_reject:*` counting, `outage_policy`, Risk block in reports, ADR-103).

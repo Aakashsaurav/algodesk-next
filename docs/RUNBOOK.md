@@ -163,6 +163,12 @@ head -n 10 results/<run_id>/rebalances.csv
 
 On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `feed.gap`/`feed.disconnected`, alerts Telegram, halts strategy bar dispatch (`_feed_halted = True`), resumes on reconnect, catches up overdue timers in order, and collapses repeating stats timers. Check `algodesk session report <run_id>` and `algodesk journal tail -n 20` (`feed.gap`, `feed.connected`, `strategy.stats`).
 
+## Health guards and outage policy
+
+1. **Guards (`config/params/risk_monitors.toml`)**: `stale_receive` (`block_entries` per instrument, auto reset; NSE 5s, MCX 90s), `stale_exchange` (`warn` only; NSE 4s, MCX 235s), `feed_delay_p95` (5-min rolling `warn` only; NSE 4s, MCX 235s), `suspension` (global `block_entries` until ticks resume for `clear_seconds`), `strategy_errors` (strategy-scoped `block_entries`, `manual` reset). Transitions emit `guard.state` and rate-limited Telegram alerts.
+2. **Inspect & clear**: Run `algodesk risk status` and `algodesk doctor --only risk.state`.
+3. **Outage policy**: Strategy param `outage_policy` = `hold_and_alert` (default) | `flatten_if_possible` | `manual_only`, triggered after `outage.flatten_after_seconds` (300s). `flatten_if_possible` submits reducing `MARKET` orders via `RiskEngine` -> `OrderManager` once quotes return. Open positions at session end stay listed.
+
 ## Known Limits
 
 1. **Survivorship bias**: Backtests use current index constituent lists rather than historical point-in-time membership.

@@ -471,12 +471,29 @@ class ResultsWriter:
         else:
             reject_clause = "Rejections: 0. "
 
+        risk_events = metrics.get("risk_events") or []
+        ks_rule = metrics.get("kill_switch_rule")
+        risk_parts: list[str] = []
+        if ks_rule:
+            risk_parts.append(f"killswitch:{ks_rule}")
+        for ev in risk_events[:2]:
+            dur = f"{ev['duration_s']:.0f}s" if ev.get("duration_s") is not None else "active"
+            ended = ev.get("ended_by") or "active"
+            vals = ev.get("values") or {}
+            val_str = ",".join(f"{k}={v}" for k, v in list(vals.items())[:2])
+            risk_parts.append(
+                f"{ev.get('rule', '')}@{ev.get('start_time', '')[:19]}({val_str},{dur},{ended})"
+            )
+        if len(risk_events) > 2:
+            risk_parts.append(f"+{len(risk_events) - 2} more")
+        risk_clause = f"Risk: {'; '.join(risk_parts)}. " if risk_parts else ""
+
         main_clause = (
             f"AlgoDesk Next {mode} session '{run_name}' executed on {date_str} IST. {start_clause}"
             f"Net P&L: ₹{net_pnl:.2f} (Gross: ₹{gross_pnl:.2f}, Charges: ₹{charges:.2f}) "
             f"across {closed_rt} closed round trips ({trade_count} trades) with "
             f"{win_rate:.1f}% win rate and max DD of {max_dd:.2f}%. Verdict: {verdict}. "
-            f"{fail_clause}{open_clause}{reject_clause}"
+            f"{fail_clause}{open_clause}{reject_clause}{risk_clause}"
         )
 
         if is_backtest:

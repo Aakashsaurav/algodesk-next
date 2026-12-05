@@ -39,6 +39,7 @@ ALLOWED_NON_PARAM_NAMES = {
     "daily.parquet": "Daily partitioned bars parquet filename",
     "data.quarantine": "Journal event type for market data quarantine",
     "risk.state": "Doctor check ID and journal event type for persisted risk state",
+    "guard.state": "Journal event type for health guard state transitions",
     "risk.cleared": "Journal event type for cleared risk state blocks",
     "order.unfilled_warn": "Journal event type for unfilled MARKET order warning",
     "order.unfilled_cancel": "Journal event type for unfilled MARKET order cancellation",

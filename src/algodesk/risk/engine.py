@@ -188,17 +188,26 @@ class RiskEngine:
             self._journal_decision(intent_id, decision)
             return decision
 
-        # 3. Quote staleness
+        # 3. Quote staleness (prefer per-exchange stale_receive limit if configured)
         profile = view.profile
         stale_key = f"risk.{profile}.stale_data_seconds"
         stale_limit_s: float | None = None
         if hasattr(view.params, "get"):
-            try:
-                param_val: Any = view.params.get(stale_key)
-                if param_val is not None:
-                    stale_limit_s = float(getattr(param_val, "value", param_val))
-            except Exception:
-                stale_limit_s = None
+            exch = str(getattr(inst_id, "exchange", "") or "").lower()
+            if exch:
+                try:
+                    ex_val: Any = view.params.get(f"risk.monitor.stale_receive.{exch}_seconds")
+                    if ex_val is not None:
+                        stale_limit_s = float(getattr(ex_val, "value", ex_val))
+                except Exception:
+                    stale_limit_s = None
+            if stale_limit_s is None:
+                try:
+                    param_val: Any = view.params.get(stale_key)
+                    if param_val is not None:
+                        stale_limit_s = float(getattr(param_val, "value", param_val))
+                except Exception:
+                    stale_limit_s = None
 
         if stale_limit_s is None:
             # Fail closed on missing parameter
@@ -236,6 +245,12 @@ class RiskEngine:
                     )
                     self._journal_decision(intent_id, decision)
                     return decision
+
+        # 5. Oversell guard for long-only positions
+        oversell_decision = self._check_oversell_guard(intent, view, profile)
+        if oversell_decision is not None:
+            self._journal_decision(intent_id, oversell_decision)
+            return oversell_decision
 
         # (c) Run ALL rules of all loaded risk-rule plugins (NO SHORT-CIRCUIT)
         all_decisions: list[RiskDecision] = []
@@ -305,6 +320,74 @@ class RiskEngine:
 
         self._journal_decision(intent_id, merged_decision)
         return merged_decision
+
+    def _check_oversell_guard(
+        self, intent: PlaceOrder, view: RiskViewContext, profile: str
+    ) -> RiskDecision | None:
+        """Reject SELL of a long position when qty > held_qty - pending_sell_qty."""
+        spec = intent.spec
+        if spec.side != Side.SELL:
+            return None
+        oversell_enabled = False
+        oversell_key = f"risk.{profile}.oversell_guard"
+        if hasattr(view.params, "get"):
+            try:
+                pval: Any = view.params.get(oversell_key)
+                if pval is not None:
+                    oversell_enabled = bool(getattr(pval, "value", pval))
+            except Exception:
+                oversell_enabled = False
+        if not oversell_enabled:
+            return None
+
+        inst_str = str(spec.instrument)
+        prod_val = spec.product.value
+        held_qty = 0
+        for pos in view.positions.values():
+            p_inst = str(pos.instrument)
+            p_prod = pos.product.value if isinstance(pos.product, Product) else str(pos.product)
+            if p_inst == inst_str and p_prod == prod_val and pos.qty > 0:
+                held_qty += pos.qty
+        if held_qty <= 0:
+            return None
+
+        strat_name = getattr(intent, "strategy", None) or getattr(view, "strategy", "")
+        pending_sell_qty = 0
+        for order in view.open_orders:
+            o_spec = getattr(order, "spec", None)
+            if o_spec is None or o_spec.side != Side.SELL:
+                continue
+            if str(o_spec.instrument) != inst_str:
+                continue
+            o_prod = (
+                o_spec.product.value if isinstance(o_spec.product, Product) else str(o_spec.product)
+            )
+            if o_prod != prod_val:
+                continue
+            o_strat = getattr(order, "strategy", None)
+            if o_strat is not None and strat_name and o_strat != strat_name:
+                continue
+            rem = max(0, int(o_spec.qty) - int(getattr(order, "filled_qty", 0)))
+            pending_sell_qty += rem
+
+        available_qty = held_qty - pending_sell_qty
+        if spec.qty > available_qty:
+            return RiskDecision(
+                allow=False,
+                rule="oversell_guard",
+                reason=(
+                    f"SELL qty {spec.qty} exceeds available held qty {available_qty} "
+                    f"(held={held_qty}, pending_sell={pending_sell_qty}) for {inst_str}"
+                ),
+                values={
+                    "instrument": inst_str,
+                    "qty": spec.qty,
+                    "held_qty": held_qty,
+                    "pending_sell_qty": pending_sell_qty,
+                    "available_qty": available_qty,
+                },
+            )
+        return None
 
     def _journal_decision(self, intent_id: str, decision: RiskDecision) -> None:
         """Record risk.decision in journal."""
