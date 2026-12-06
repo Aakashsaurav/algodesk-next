@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from algodesk.api import Command, Message, Mode, SystemClock
+from algodesk.api.scrub import Scrubber
 
 
 @dataclass(slots=True)
@@ -39,6 +40,7 @@ class ControlService:
         seq_fn: Callable[[], int] | None = None,
         confirm_seconds: int | None = None,
         max_commands_per_minute: int | None = None,
+        scrubber: Scrubber | Any | None = None,
     ) -> None:
         self._allowed_chat_id = str(allowed_chat_id)
         self._mode = mode
@@ -55,8 +57,10 @@ class ControlService:
         self._seq_fn = seq_fn or (lambda: 0)
         self._confirm_seconds = confirm_seconds
         self._max_per_min = max_commands_per_minute
+        self._scrubber = scrubber or Scrubber()
         self._cmd_times: deque[datetime] = deque()
         self._pending_confirm: PendingConfirm | None = None
+        self._last_rate_notice: datetime | None = None
 
     def _param_int(self, name: str, fallback: int) -> int:
         if self._params is None:
@@ -81,12 +85,40 @@ class ControlService:
         now = self._now_fn()
         if self._is_rate_limited(now):
             reply = "Rate limit exceeded. Try again shortly."
-            self._reply(reply)
+            if (
+                self._last_rate_notice is None
+                or (now - self._last_rate_notice).total_seconds() >= 60.0
+            ):
+                self._last_rate_notice = now
+                self._reply(reply)
             return reply
 
-        reply = self._cap_reply(self._dispatch(cmd, now))
+        reply = self._cap_reply(self._scrub(self._dispatch(cmd, now)))
         self._reply(reply)
         return reply
+
+    def apply_recorded(self, payload: Mapping[str, Any], now: datetime) -> str | None:
+        """Apply a previously journaled control.command during deterministic replay."""
+        raw_text = payload.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            cmd_name = str(payload.get("command", "")).strip()
+            raw_args = payload.get("arguments") or []
+            args_str = " ".join(str(a) for a in raw_args)
+            raw_text = f"{cmd_name} {args_str}".strip()
+        if not raw_text:
+            return None
+        cmd = Command(
+            update_id=int(payload.get("update_id", 0)),
+            chat_id=self._allowed_chat_id,
+            text=raw_text,
+            ts=now,
+        )
+        saved_notifier = self._notifier
+        self._notifier = None
+        try:
+            return self._cap_reply(self._scrub(self._dispatch(cmd, now)))
+        finally:
+            self._notifier = saved_notifier
 
     def _is_rate_limited(self, now: datetime) -> bool:
         limit = (
@@ -125,6 +157,8 @@ class ControlService:
             res = self._cmd_killswitch_on()
         elif verb == "/param" and args:
             res = self._cmd_param(args, cmd.update_id)
+            if res == self._help_line():
+                return res
         else:
             return self._help_line()
 
@@ -135,7 +169,9 @@ class ControlService:
                 "update_id": cmd.update_id,
                 "command": verb,
                 "arguments": self._mask_args(args),
-                "result": res,
+                "text": self._scrub(cmd.text),
+                "result": self._scrub(res),
+                "ts": now.isoformat(),
             },
         )
         return res
@@ -143,6 +179,7 @@ class ControlService:
     def _cmd_pause(self, strategy: str | None, now: datetime) -> str:
         if self._risk_state is None:
             return "RiskState unavailable."
+        self._pending_confirm = None
         self._risk_state.pause_scope(strategy, who="telegram", reason="manual pause", now=now)
         scope = strategy or "global"
         return f"Paused entries for {scope} (exits allowed)."
@@ -178,7 +215,14 @@ class ControlService:
     def _cmd_killswitch_on(self) -> str:
         if self._kill_switch is None:
             return "KillSwitch unavailable."
-        self._kill_switch.activate(reason="telegram")
+        if hasattr(self._kill_switch, "trip"):
+            self._kill_switch.trip(
+                reason="telegram",
+                by="telegram",
+                rule="telegram.killswitch",
+            )
+        else:
+            self._kill_switch.activate(reason="telegram")
         return "Kill-switch activated (reason: telegram)."
 
     def _cmd_param(self, args: list[str], update_id: int) -> str:
@@ -199,7 +243,12 @@ class ControlService:
             ]
             if not matches:
                 return f"No params matching '{prefix}'."
-            return "\n".join(matches[:6])
+            cap = self._param_int("control.reply_max_lines", 6)
+            if len(matches) > cap and cap > 1:
+                shown = matches[: cap - 1]
+                shown.append(f"... (+{len(matches) - (cap - 1)} more)")
+                return "\n".join(shown)
+            return "\n".join(matches[:cap])
         if sub == "set" and len(args) == 3:
             name, raw_val = args[1], args[2]
             parsed_val = self._parse_param_value(raw_val)
@@ -213,8 +262,15 @@ class ControlService:
                 )
             old_raw = self._params.get(name)
             old_val = getattr(old_raw, "value", old_raw)
-            self._params.set(name, parsed_val, by="telegram", reason=f"msg:{update_id}")
-            return f"Updated {name}: {old_val} -> {parsed_val}"
+            change_res = self._params.set(
+                name,
+                parsed_val,
+                by="telegram",
+                reason=f"msg:{update_id}",
+                channel="telegram",
+            )
+            new_val = getattr(change_res, "new_value", parsed_val)
+            return f"Updated {name}: {old_val} -> {new_val}"
         return self._help_line()
 
     @staticmethod
@@ -236,9 +292,13 @@ class ControlService:
             "/confirm /killswitch on /param show|set"
         )
 
-    @staticmethod
-    def _mask_args(args: list[str]) -> list[str]:
-        return [a if "secret:" not in a else "secret:***" for a in args]
+    def _scrub(self, text: str) -> str:
+        if self._scrubber is not None and hasattr(self._scrubber, "scrub"):
+            return str(self._scrubber.scrub(text))
+        return text
+
+    def _mask_args(self, args: list[str]) -> list[str]:
+        return ["secret:***" if "secret:" in a else self._scrub(a) for a in args]
 
     def _cap_reply(self, text: str) -> str:
         lines = text.splitlines()

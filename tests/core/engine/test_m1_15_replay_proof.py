@@ -217,6 +217,12 @@ def test_fake_feed_replay_quote_seqs_late_bar_open_position_unfilled_order(
                 by="test",
                 reason="disable 120s cancel during 12m simulated feed gap",
             )
+            rt.params.set(
+                "control.enabled",
+                False,
+                by="test",
+                reason="disable telegram polling when no mock transport",
+            )
         clock = SimClock(t0)
         runner = SessionRunner(rt, mode="paper", clock=clock, dry_run=False)
 
@@ -242,10 +248,13 @@ def test_fake_feed_replay_quote_seqs_late_bar_open_position_unfilled_order(
             )
             oms._orders[unfillable.client_ref] = unfillable
 
-            for ev in events:
+            for idx, ev in enumerate(events, start=1):
                 clk.set_time(ev.exch_ts)
                 yield ev
-                await asyncio.sleep(0.001)
+                for _ in range(200):
+                    if runner._dispatched_seq >= idx:
+                        break
+                    await asyncio.sleep(0.001)
 
             # Advance clock past stop_time (15:35:00 IST) to trigger clean session stop
             clk.set_time(t0 + timedelta(minutes=25, seconds=5))  # 15:35:05 IST

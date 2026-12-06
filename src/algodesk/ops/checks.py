@@ -496,9 +496,20 @@ def _has_secret(secrets: Any, names: set[str], key: str) -> bool:
         return False
 
 
-def _check_control_telegram(runtime: Runtime) -> CheckResult:
-    """Check Telegram control secrets and enabled state without network calls."""
-    secrets = _resolve_doctor_secrets(runtime)
+def resolve_control_state(
+    params: Any,
+    secrets: Any,
+    mode: Mode | str | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Compute effective Telegram control state and reason without network calls."""
+    param_enabled = True
+    if params is not None:
+        try:
+            raw_en = params.get("control.enabled")
+            param_enabled = bool(getattr(raw_en, "value", raw_en))
+        except Exception:
+            param_enabled = True
+
     has_token = False
     has_chat = False
     if secrets is not None:
@@ -509,24 +520,62 @@ def _check_control_telegram(runtime: Runtime) -> CheckResult:
             pass
         has_token = _has_secret(secrets, names, "telegram_bot_token")
         has_chat = _has_secret(secrets, names, "telegram_chat_id")
-    enabled = False
-    params = getattr(runtime, "params", None)
-    if params is not None:
-        try:
-            raw_en = params.get("control.enabled")
-            enabled = bool(getattr(raw_en, "value", raw_en))
-        except Exception:
-            pass
-    if has_token and has_chat:
-        state = "enabled" if enabled else "disabled (control.enabled=false)"
-        return CheckResult(ok=True, message=f"Telegram control secrets present; {state}")
+
     missing = [
         n for n, ok in (("telegram_bot_token", has_token), ("telegram_chat_id", has_chat)) if not ok
     ]
+    mode_str = (
+        (mode.value if hasattr(mode, "value") else str(mode)).lower() if mode is not None else None
+    )
+    mode_ok = mode_str is None or mode_str in ("paper", "live")
+    effective = bool(param_enabled and has_token and has_chat and mode_ok)
+
+    reasons: list[str] = []
+    if not param_enabled:
+        reasons.append("control.enabled=false")
+    if missing:
+        reasons.append(f"missing secrets: {', '.join(missing)}")
+    if not mode_ok:
+        reasons.append(f"mode={mode_str} (requires paper or live)")
+    reason = "enabled" if effective else "; ".join(reasons)
+    details = {
+        "param_enabled": param_enabled,
+        "has_token": has_token,
+        "has_chat": has_chat,
+        "missing": missing,
+        "mode": mode_str,
+    }
+    return effective, reason, details
+
+
+def _check_control_telegram(runtime: Runtime) -> CheckResult:
+    """Check Telegram control secrets and effective enabled state without network calls."""
+    secrets = _resolve_doctor_secrets(runtime)
+    eff_cfg = getattr(runtime, "effective", None)
+    run_cfg = getattr(eff_cfg, "run", None) if eff_cfg is not None else None
+    mode = getattr(run_cfg, "mode", None) if run_cfg is not None else None
+    effective, reason, details = resolve_control_state(
+        params=getattr(runtime, "params", None),
+        secrets=secrets,
+        mode=mode,
+    )
+    if effective:
+        scope_note = f"mode={details['mode']}" if details["mode"] else "paper/live"
+        return CheckResult(
+            ok=True,
+            message=(
+                f"Telegram control enabled ({scope_note}; secrets present, control.enabled=true)"
+            ),
+        )
+    if not details["param_enabled"] or details["mode"] not in (None, "paper", "live"):
+        return CheckResult(
+            ok=True,
+            message=f"Telegram control disabled ({reason})",
+        )
     return CheckResult(
         ok=False,
         severity=Severity.WARNING,
-        message=f"Telegram control disabled; missing secrets: {', '.join(missing)}",
+        message=f"Telegram control disabled ({reason})",
         fix="Run 'algodesk telegram setup' to configure bot token and chat id",
     )
 

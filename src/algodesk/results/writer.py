@@ -504,8 +504,15 @@ class ResultsWriter:
         else:
             disclaimer = f"Note: {open_note}Simulated paper fills assume zero impact.\n"
 
+        by_ex = metrics.get("feed_delay_p95_by_exchange")
+        fd_clause = ""
+        if isinstance(by_ex, Mapping) and by_ex:
+            fd_clause = "\n" + "\n".join(
+                f"Feed Delay {ex} (p95): {float(by_ex[ex]):.2f} ms" for ex in sorted(by_ex)
+            )
+
         lead_str = (" ".join(lead_parts) + " ") if lead_parts else ""
-        body = f"{lead_str}{main_clause}{disclaimer}"
+        body = f"{lead_str}{main_clause}{disclaimer}{fd_clause}"
 
         ks_date = metrics.get("kill_switch_tripped_date")
         ks_header = ""

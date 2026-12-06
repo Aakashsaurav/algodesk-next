@@ -13,14 +13,14 @@ from ..client import TelegramClient
 from ..plugin import TelegramNotifierPlugin
 
 
-def _make_manifest() -> PluginManifest:
+def _make_manifest(*, commands: bool = True) -> PluginManifest:
     return PluginManifest(
         name="telegram",
         kind="notifier",  # type: ignore[arg-type]
         version="0.1.0",
         api_version=1,
         entry="plugin:TelegramNotifierPlugin",
-        capabilities={"alerts": True, "reports": True},
+        capabilities={"alerts": True, "reports": True, "commands": commands},
     )
 
 
@@ -142,3 +142,26 @@ def test_telegram_whitespace_token_ignored() -> None:
     # Send should safely ignore without errors
     plugin.send(Message(text="test", severity="info", title="Info"))
     assert plugin._client is None
+
+
+def test_telegram_commands_without_capability_raises_not_supported() -> None:
+    from algodesk.api import NotSupported
+
+    manifest = _make_manifest(commands=False)
+    plugin = TelegramNotifierPlugin(manifest, config={}, ctx=None)
+    try:
+        plugin.commands()
+        raise AssertionError("Expected NotSupported")
+    except NotSupported:
+        pass
+    finally:
+        plugin.close()
+
+
+def test_telegram_poll_error_scrubs_token() -> None:
+    from ..client import scrub_telegram_token
+
+    raw = "RequestError for url 'https://api.telegram.org/bot999:SECRET_TOK/getUpdates'"
+    cleaned = scrub_telegram_token(raw, "999:SECRET_TOK")
+    assert "999:SECRET_TOK" not in cleaned
+    assert "/bot***/" in cleaned

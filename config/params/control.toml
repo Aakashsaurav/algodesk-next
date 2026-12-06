@@ -1,7 +1,7 @@
 [[param]]
 name = "control.enabled"
 type = "bool"
-default = false
+default = true
 tighten = "none"
 description = "Enable Telegram remote control in paper/live when both secrets exist."
 

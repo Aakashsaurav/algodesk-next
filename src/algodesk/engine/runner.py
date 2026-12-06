@@ -28,6 +28,7 @@ import typer
 from algodesk.api import (
     AlgoDeskError,
     Bar,
+    Command,
     ConfigError,
     FeedAuthError,
     Fill,
@@ -35,6 +36,7 @@ from algodesk.api import (
     Instrument,
     InstrumentId,
     Mode,
+    NotSupported,
     OrderEventMsg,
     OrderState,
     PluginContext,
@@ -46,6 +48,7 @@ from algodesk.api import (
     Screen,
     Tick,
     parse_id,
+    resolve_secret_ref,
 )
 from algodesk.api.checks import Severity
 from algodesk.api.market import FeedStatus, MarketEvent
@@ -58,6 +61,7 @@ from algodesk.engine.bars import BarBuilder
 from algodesk.engine.bus import EventBus
 from algodesk.engine.clock import SimClock, WallClock
 from algodesk.engine.context import BarBuffer, build_strategy_context
+from algodesk.engine.control import ControlService
 from algodesk.engine.indicator_manager import IndicatorManager
 from algodesk.engine.notify import NotifyBridge
 from algodesk.engine.scheduler import Scheduler
@@ -68,7 +72,7 @@ from algodesk.journal.store import JournalReader
 from algodesk.journal.writer import Journal, JournalSettings
 from algodesk.logs.formatting import IST, format_ist
 from algodesk.oms.manager import OrderManager
-from algodesk.ops.checks import build_run_checks
+from algodesk.ops.checks import build_run_checks, resolve_control_state
 from algodesk.ops.context import build_context
 from algodesk.ops.doctor import DoctorRegistry
 from algodesk.ops.runtime import Runtime
@@ -87,6 +91,32 @@ logger = logging.getLogger("algodesk.engine.runner")
 
 class BacktestWatchdogError(AlgoDeskError):
     """Raised when backtest watchdog detects no bar processed within max_idle_seconds."""
+
+
+class _ReplayParamOverlay:
+    """In-memory parameter overlay for deterministic replay without mutating params.db."""
+
+    def __init__(self, base: Any) -> None:
+        self._base = base
+        self._overrides: dict[str, Any] = {}
+
+    def get(self, name: str, scope: str | None = None) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return self._base.get(name, scope=scope) if scope is not None else self._base.get(name)
+
+    def names(self) -> list[str]:
+        if hasattr(self._base, "names"):
+            return list(self._base.names())
+        return list(getattr(self._base, "_specs", {}).keys())
+
+    def classify_change(self, name: str, new_val: Any) -> str:
+        return str(self._base.classify_change(name, new_val))
+
+    def set(self, name: str, value: Any, **_: Any) -> Any:
+        old_val = self.get(name)
+        self._overrides[name] = value
+        return type("_ReplayChange", (), {"old_value": old_val, "new_value": value})()
 
 
 def _parse_ist_str_to_utc(ist_str: str) -> datetime:
@@ -219,6 +249,7 @@ class SessionRunner:
                                 "timer.strategy",
                                 "market.closing",
                                 "portfolio.snapshot",
+                                "control.command",
                                 "run.end",
                             )
                             and seq is not None
@@ -373,6 +404,7 @@ class SessionRunner:
         self._first_tick_recv_ts: datetime | None = None
         self._last_tick_recv_ts: datetime | None = None
         self._tick_seq: int = 0
+        self._dispatched_seq: int = 0
         self._active_feed_task: asyncio.Task[Any] | None = None
         self._active_feed_stream: Any = None
         self._bars_closed: int = 0
@@ -392,6 +424,11 @@ class SessionRunner:
         self._suspend_watcher: Any | None = None
         self._health_guards: Any | None = None
         self._outage_mgr: Any | None = None
+        self._risk_state: RiskState | None = None
+        self._control_service: ControlService | None = None
+        self._notifiers: list[Any] = []
+        self._command_notifiers: list[Any] = []
+        self._active_poll_tasks: list[asyncio.Task[None]] = []
 
     @property
     def mode_name(self) -> str:
@@ -423,6 +460,9 @@ class SessionRunner:
         elif reason == "feed_auth":
             self._run_error = self._run_error or "Feed authentication failed"
         self._stop_event.set()
+        for pt in list(getattr(self, "_active_poll_tasks", [])):
+            if not pt.done():
+                pt.cancel()
         if (
             hasattr(self, "_active_feed_task")
             and self._active_feed_task is not None
@@ -662,6 +702,17 @@ class SessionRunner:
                     pass
             if results_path is None:
                 results_path = self._finalize_session(components, clock, journal)
+            for n in list(getattr(self, "_notifiers", [])):
+                if hasattr(n, "close"):
+                    try:
+                        n.close()
+                    except Exception:
+                        pass
+                elif hasattr(n, "stop_polling"):
+                    try:
+                        n.stop_polling()
+                    except Exception:
+                        pass
             if self._keep_awake_proc is not None:
                 from algodesk.ops.power import stop_keep_awake
 
@@ -832,9 +883,24 @@ class SessionRunner:
         )
 
         notifiers = self._init_notifiers(p_ctx)
+        self._notifiers = notifiers
         notify = NotifyBridge(notifiers, bus=bus, journal=journal, clock=clock)
         monitor.notify = notify
         oms.notify = notify
+
+        self._command_notifiers = [
+            n
+            for n in notifiers
+            if (n.supports("commands") if hasattr(n, "supports") else hasattr(n, "commands"))
+        ]
+        self._control_service = self._init_control_service(
+            clock=clock,
+            journal=journal,
+            ledger=ledger,
+            killswitch=killswitch,
+            notify=notify,
+            p_ctx=p_ctx,
+        )
 
         ind_mgr, buf, strat_rt = self._init_strategies(
             clock, journal, bus, notify, oms, risk_engine, ledger, instruments, p_ctx
@@ -1025,6 +1091,7 @@ class SessionRunner:
             clock=clock,
             in_memory=in_memory_state,
         )
+        self._risk_state = risk_state
 
         risk_rules: list[Any] = []
         try:
@@ -1092,6 +1159,109 @@ class SessionRunner:
             except Exception as exc:
                 logger.warning("Could not load notifier %s: %s", n_ref.plugin, exc)
         return notifiers
+
+    def _init_control_service(
+        self,
+        *,
+        clock: Clock,
+        journal: Journal,
+        ledger: PortfolioLedger,
+        killswitch: KillSwitch,
+        notify: NotifyBridge,
+        p_ctx: PluginContext,
+    ) -> ControlService | None:
+        """Build ControlService for paper/live sessions or deterministic replay."""
+        if self._is_replay:
+            replay_params = (
+                _ReplayParamOverlay(self.runtime.params) if self.runtime.params else None
+            )
+            return ControlService(
+                allowed_chat_id="__replay__",
+                mode=Mode.PAPER,
+                journal=journal,
+                risk_state=self._risk_state,
+                kill_switch=killswitch,
+                params=replay_params,
+                notifier=None,
+                now_fn=clock.now,
+                seq_fn=lambda: self._tick_seq,
+                scrubber=getattr(self.runtime, "scrubber", None),
+            )
+        if self.mode not in (Mode.PAPER, Mode.LIVE):
+            return None
+        ctrl_ok, _, _ = resolve_control_state(
+            params=self.runtime.params, secrets=p_ctx.secrets, mode=self.mode
+        )
+        if not ctrl_ok or not self._command_notifiers:
+            return None
+        try:
+            chat_id = resolve_secret_ref("secret:telegram_chat_id", p_ctx.secrets)
+        except Exception:
+            return None
+        chat_id_str = str(chat_id).strip() if chat_id else ""
+        if not chat_id_str:
+            return None
+        scrubber = getattr(self.runtime, "scrubber", None)
+        if scrubber is not None and hasattr(scrubber, "register"):
+            scrubber.register(chat_id_str)
+        return ControlService(
+            allowed_chat_id=chat_id_str,
+            mode=self.mode,
+            journal=journal,
+            risk_state=self._risk_state,
+            kill_switch=killswitch,
+            params=self.runtime.params,
+            notifier=notify,
+            status_fn=lambda: self._ctrl_status(ledger, killswitch, clock),
+            positions_fn=lambda: self._ctrl_positions(ledger),
+            report_fn=lambda: self._ctrl_report(ledger),
+            now_fn=clock.now,
+            seq_fn=lambda: self._tick_seq,
+            scrubber=scrubber,
+        )
+
+    def _ctrl_status(self, ledger: PortfolioLedger, killswitch: KillSwitch, clock: Clock) -> str:
+        mode_label = f"{self.mode_name} (observe)" if self.observe else self.mode_name
+        state_label = "STOPPED" if self._stop_event.is_set() else "RUNNING"
+        feed_label = "halted" if self._feed_halted else "ok"
+        blocks: list[str] = []
+        if killswitch.is_active():
+            blocks.append("killswitch")
+        if self._risk_state is not None:
+            for b in self._risk_state.status(now=clock.now()).get("blocks", []):
+                blocks.append(str(b.get("rule", "")))
+        blk_str = ", ".join(blocks[:3]) if blocks else "none"
+        net_pnl = float(ledger.net_realized_pnl + ledger.unrealized)
+        open_cnt = sum(1 for p in ledger.positions.values() if p.qty != 0)
+        return (
+            f"Mode: {mode_label} | State: {state_label} | Feed: {feed_label}\n"
+            f"Net P&L: ₹{net_pnl:.2f} | Open: {open_cnt} | Blocks: {blk_str}"
+        )
+
+    @staticmethod
+    def _ctrl_positions(ledger: PortfolioLedger) -> str:
+        open_pos = [p for p in ledger.positions.values() if p.qty != 0]
+        if not open_pos:
+            return "Positions: none"
+        lines = [
+            f"{p.instrument}: {p.qty} @ {float(p.avg_price):.2f}"
+            for p in sorted(open_pos, key=lambda x: str(x.instrument))[:5]
+        ]
+        if len(open_pos) > 5:
+            lines.append(f"... (+{len(open_pos) - 5} more)")
+        return "\n".join(lines)
+
+    def _ctrl_report(self, ledger: PortfolioLedger) -> str:
+        net_pnl = float(ledger.net_realized_pnl + ledger.unrealized)
+        gross_pnl = float(ledger.realized + ledger.unrealized)
+        charges = float(ledger.total_charges)
+        open_cnt = sum(1 for p in ledger.positions.values() if p.qty != 0)
+        return (
+            f"Run: {self.run_name} ({self.mode_name})\n"
+            f"Net P&L: ₹{net_pnl:.2f} (Gross: ₹{gross_pnl:.2f}, Charges: ₹{charges:.2f})\n"
+            f"Signals: {self._signals_count} | Orders: {self._orders_count} | "
+            f"Fills: {len(self._fills)} | Open: {open_cnt}"
+        )
 
     def _init_strategies(
         self,
@@ -1758,6 +1928,9 @@ class SessionRunner:
                             "ts": clock.now().isoformat(),
                         },
                     )
+            elif kind == "control.command":
+                if self._control_service is not None:
+                    self._control_service.apply_recorded(p, now=clock.now())
             elif kind == "run.end":
                 self.stop(reason="end of session")
 
@@ -2056,6 +2229,7 @@ class SessionRunner:
                     due_seq = self._pending_recorded_seqs[self._recorded_seq_idx]
                     self._recorded_seq_idx += 1
                     await self._apply_recorded_events(due_seq, c, clock, journal)
+            self._dispatched_seq = curr_seq
 
         if self.mode == Mode.BACKTEST and not self._is_replay:
             session_mgr: SessionManager = c["session_mgr"]
@@ -2258,6 +2432,9 @@ class SessionRunner:
                         self.stop(reason=stop_reason)
                         break
                 await _dispatch_market_event(ev_item)
+                if c.get("killswitch") is not None and c["killswitch"].is_active():
+                    self.stop(reason="kill switch")
+                    break
                 if (
                     self._recorded_stop_seq is not None
                     and self._tick_seq >= self._recorded_stop_seq
@@ -2319,8 +2496,45 @@ class SessionRunner:
             feed_task = asyncio.create_task(_feed_worker())
             self._active_feed_task = feed_task
 
+            cmd_queue: asyncio.Queue[Command] = asyncio.Queue(maxsize=256)
+            poll_tasks: list[asyncio.Task[None]] = []
+
+            async def _control_poll_worker(notifier_obj: Any) -> None:
+                try:
+                    agen = notifier_obj.commands()
+                    try:
+                        async for cmd in agen:
+                            if self._stop_event.is_set():
+                                break
+                            await cmd_queue.put(cmd)
+                    finally:
+                        if hasattr(agen, "aclose"):
+                            await agen.aclose()
+                except asyncio.CancelledError:
+                    pass
+                except NotSupported:
+                    pass
+                except Exception as exc:
+                    logger.warning("Control poller error (isolated): %s", exc)
+
+            if self._control_service is not None and self._command_notifiers:
+                for n_cmd in self._command_notifiers:
+                    poll_tasks.append(asyncio.create_task(_control_poll_worker(n_cmd)))
+            self._active_poll_tasks = poll_tasks
+
+            def _drain_control_commands() -> None:
+                if self._control_service is None:
+                    return
+                while not cmd_queue.empty():
+                    cmd = cmd_queue.get_nowait()
+                    self._control_service.handle(cmd)
+
             suspend_task: asyncio.Task[None] | None = None
-            if self.mode in (Mode.PAPER, Mode.LIVE) and not self._is_replay:
+            if (
+                self.mode in (Mode.PAPER, Mode.LIVE)
+                and not self._is_replay
+                and not isinstance(clock, SimClock)
+            ):
                 from algodesk.engine.suspend_watch import SuspendEvent, SuspendWatcher
 
                 thresh_sec = 30.0
@@ -2365,7 +2579,12 @@ class SessionRunner:
 
             try:
                 while True:
+                    _drain_control_commands()
                     if self._stop_event.is_set():
+                        if self._stop_reason == "end of session" and not queue.empty():
+                            while not queue.empty():
+                                await _dispatch_market_event(queue.get_nowait())
+                                _drain_control_commands()
                         break
                     if c.get("killswitch") is not None and c["killswitch"].is_active():
                         self.stop(reason="kill switch")
@@ -2374,6 +2593,10 @@ class SessionRunner:
                     try:
                         ev_item = await asyncio.wait_for(queue.get(), timeout=poll_timeout)
                     except TimeoutError:
+                        _drain_control_commands()
+                        if c.get("killswitch") is not None and c["killswitch"].is_active():
+                            self.stop(reason="kill switch")
+                            break
                         if feed_stopped.is_set() and queue.empty():
                             if isinstance(feed_error, FeedAuthError):
                                 oms = c.get("oms")
@@ -2421,11 +2644,29 @@ class SessionRunner:
                         continue
 
                     await _dispatch_market_event(ev_item)
+                    _drain_control_commands()
+                    if c.get("killswitch") is not None and c["killswitch"].is_active():
+                        self.stop(reason="kill switch")
+                        break
 
                 if feed_stopped.is_set() and queue.empty() and feed_error is not None:
                     raise feed_error
             finally:
                 self._stop_event.set()
+                for n_stop in list(getattr(self, "_notifiers", [])):
+                    if hasattr(n_stop, "stop_polling"):
+                        try:
+                            n_stop.stop_polling()
+                        except Exception:
+                            pass
+                for pt in poll_tasks:
+                    if not pt.done():
+                        pt.cancel()
+                    try:
+                        await pt
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                self._active_poll_tasks = []
                 if suspend_task is not None and not suspend_task.done():
                     suspend_task.cancel()
                     try:
@@ -3385,13 +3626,17 @@ class SessionRunner:
         liquid_rate_floor: int = int(reg_rate_val) if reg_rate_val is not None else 30
 
         feed_delay_p95_by_instrument: dict[str, float] = {}
+        feed_delay_p95_by_exchange: dict[str, float] = {}
+        delays_by_exchange: dict[str, list[float]] = {}
         liquid_instruments: list[str] = []
         for inst_str, count in self._tick_stats.items():
             if (count / duration_min) >= liquid_rate_floor:
                 liquid_instruments.append(inst_str)
 
         for inst_str, delays in self._feed_delays_by_inst.items():
+            exch = inst_str.split(":", 1)[0].strip().upper() if ":" in inst_str else "UNKNOWN"
             if delays:
+                delays_by_exchange.setdefault(exch, []).extend(delays)
                 s_d = sorted(delays)
                 n_d = len(s_d)
                 feed_delay_p95_by_instrument[inst_str] = round(
@@ -3399,6 +3644,13 @@ class SessionRunner:
                 )
             else:
                 feed_delay_p95_by_instrument[inst_str] = 0.0
+
+        for exch in sorted(delays_by_exchange):
+            s_ex = sorted(delays_by_exchange[exch])
+            n_ex = len(s_ex)
+            feed_delay_p95_by_exchange[exch] = round(
+                float(s_ex[min(n_ex - 1, int(n_ex * 0.95))]), 2
+            )
 
         liquid_delays: list[float] = []
         for inst in liquid_instruments:
@@ -3682,6 +3934,7 @@ class SessionRunner:
             "feed_delay_p95_ms": round(p95_fd, 2),
             "feed_delay_p95": round(p95_fd, 2),
             "feed_delay_p95_by_instrument": feed_delay_p95_by_instrument,
+            "feed_delay_p95_by_exchange": feed_delay_p95_by_exchange,
             "liquid_instruments": liquid_instruments,
             "platform_p50_ms": round(p50_plat, 2),
             "platform_p95_ms": round(p95_plat, 2),
@@ -3805,6 +4058,11 @@ class SessionRunner:
                 if k
                 not in (
                     "peak_rss_mb",
+                    "feed_delay_p50_ms",
+                    "feed_delay_p95_ms",
+                    "feed_delay_p95",
+                    "feed_delay_p95_by_instrument",
+                    "feed_delay_p95_by_exchange",
                     "platform_p50_ms",
                     "platform_p95_ms",
                     "platform_p95",

@@ -487,3 +487,14 @@ ADR-072 not used (numbering gap).
   - `ControlService` authorises only `secret:telegram_chat_id`, rate-limits (`control.max_commands_per_minute`), drops stale commands (`control.max_command_age_seconds`), requires `/confirm` within `control.confirm_seconds` for `/resume` (which lifts only manual `manual.pause` blocks, never monitor trips), and allows only tightening `/param set` changes.
   - Every accepted command is journaled `control.command` with `seq` for deterministic replay; ignored in backtest.
   - Small fixes: `session report` prints per-exchange `Feed Delay <EX> (p95)` when available; `results compare` validates both run directories before printing.
+
+## ADR-105: Telegram control runner wiring, runtime Notifier protocol, and exchange feed delay (M5-3b)
+- **Status:** Accepted (2026-12-06)
+- **Context:** M5-3 left `ControlService` unwired from `SessionRunner` and replay, defaulted `control.enabled` to `false`, omitted per-exchange feed delay from `metrics.json`/`SUMMARY.md`, and hid `Notifier.commands()` under `if TYPE_CHECKING:`. Additionally, `SuspendWatcher` mistook `SimClock` jumps for OS suspension under parallel test load.
+- **Decision:**
+  1. `SessionRunner` constructs `ControlService` and runs the inbound poll task in `paper` and `live` (including `observe` mode) after session start when `control.enabled` is `true` and both secrets exist, draining commands between events and stopping polling cleanly on shutdown, interrupt, and error. `control.enabled` defaults to `true`.
+  2. Replay loads and applies recorded `control.command` events at their recorded `seq` via an in-memory parameter overlay without polling or sending notifications; backtest ignores commands.
+  3. `Notifier.commands()` remains on the `@runtime_checkable` `Notifier` protocol at runtime (`API_VERSION` stays `1`). `notifier_problems()` requires `commands()` when capability `commands` is `true` and verifies `NotSupported` otherwise.
+  4. Transient poll errors and timeouts emit one `control.poll_error` and one alert per outage episode with jittered back-off, scrubbing tokens from all outputs.
+  5. `SessionRunner` computes `feed_delay_p95_by_exchange` into `metrics.json` (excluded from `result_hash`) and `ResultsWriter` renders per-exchange lines in `SUMMARY.md`. `SuspendWatcher` runs only with wall clocks (`not isinstance(clock, SimClock)`).
+- **Consequences:** Live and paper runs enable Telegram control out of the box once secrets are configured; replay reproduces mid-session `/pause` and `/killswitch on` deterministically; `TelegramClient.close()` joins its daemon thread cleanly so no background retries leak across tests.

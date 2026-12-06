@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,6 +16,7 @@ from algodesk.api import (
     Command,
     DoctorCheck,
     Message,
+    NotSupported,
     PluginBase,
     PluginContext,
     PluginManifest,
@@ -23,7 +24,7 @@ from algodesk.api import (
     resolve_secret_ref,
 )
 
-from .client import TelegramClient
+from .client import TelegramClient, scrub_telegram_token
 from .config_schema import TelegramNotifierConfig
 
 logger = logging.getLogger("algodesk.plugins.notifiers.telegram")
@@ -68,6 +69,10 @@ class TelegramNotifierPlugin(PluginBase):
 
             token_str = str(token).strip()
             chat_id_str = str(chat_id).strip()
+            scrubber = getattr(self.ctx, "scrubber", None)
+            if scrubber is not None and hasattr(scrubber, "register"):
+                scrubber.register(token_str)
+                scrubber.register(chat_id_str)
 
             if self._transport is None and (":" not in token_str or " " in token_str):
                 logger.debug("Invalid Telegram bot token format; notifications disabled")
@@ -111,27 +116,50 @@ class TelegramNotifierPlugin(PluginBase):
             logger.warning("Telegram send failed safely: %s", exc)
 
     def stop_polling(self) -> None:
-        """Signal the command poller to stop cleanly."""
+        """Signal the inbound command poller to stop cleanly."""
         self._polling_stopped = True
+
+    def close(self) -> None:
+        """Stop inbound polling and close outbound delivery client."""
+        self.stop_polling()
         if self._client is not None:
             self._client.close()
 
     def _record_poll_error(self, kind: str, detail: str) -> None:
+        token = self._client._bot_token if self._client is not None else ""
+        safe_detail = scrub_telegram_token(detail, token)
         journal = getattr(self.ctx, "journal", None)
         if journal is not None and hasattr(journal, "append"):
             try:
-                journal.append(kind, {"detail": detail})
+                journal.append(kind, {"detail": safe_detail})
             except Exception:
                 pass
-        logger.warning("Telegram poll %s: %s", kind, detail)
+        logger.warning("Telegram poll %s: %s", kind, safe_detail)
 
-    async def commands(
+    def commands(
         self,
         *,
         now_fn: Callable[[], datetime] | None = None,
         max_polls: int | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> AsyncIterator[Command]:
-        """Yield inbound Telegram commands via long polling. Never raises into the engine."""
+        """Yield inbound Telegram commands via long polling. Raises NotSupported if disabled."""
+        if not self.supports("commands"):
+            raise NotSupported(
+                what="Notifier does not declare 'commands' capability",
+                where="TelegramNotifierPlugin.commands",
+                fix="Enable capability 'commands = true' in plugin.toml",
+            )
+        return self._poll_commands(now_fn=now_fn, max_polls=max_polls, sleep_fn=sleep_fn)
+
+    async def _poll_commands(
+        self,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        max_polls: int | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[Command]:
+        """Internal async generator polling Telegram getUpdates with backoff."""
         if self._client is None and not self._client_init_attempted:
             self._init_client()
         if self._client is None:
@@ -144,12 +172,13 @@ class TelegramNotifierPlugin(PluginBase):
         backoff_base = float(self._param("telegram.retry_backoff_base_s", 1.0))
         jitter_s = float(self._param("telegram.retry_jitter_s", 0.5))
         clock_fn = now_fn or (lambda: datetime.now(UTC))
+        sleep = sleep_fn or asyncio.sleep
 
         offset: int | None = None
         seen_ids: set[int] = set()
         failures = 0
         polls = 0
-        fatal_alerted = False
+        episode_alerted = False
 
         while not self._polling_stopped:
             if max_polls is not None and polls >= max_polls:
@@ -169,13 +198,26 @@ class TelegramNotifierPlugin(PluginBase):
                 delay = min(60.0, backoff_base * (2 ** min(failures, 6))) + random.uniform(
                     0.0, jitter_s
                 )
-                logger.warning("Telegram getUpdates error (backoff %.2fs): %s", delay, exc)
-                await asyncio.sleep(delay)
+                safe_exc = scrub_telegram_token(str(exc), self._client._bot_token)
+                reason = f"Telegram poll error ({type(exc).__name__}): {safe_exc}"
+                if not episode_alerted:
+                    episode_alerted = True
+                    self._record_poll_error("control.poll_error", reason)
+                    self.send(
+                        Message(
+                            title="Telegram Poll Error",
+                            text=reason,
+                            severity="WARNING",
+                        )
+                    )
+                else:
+                    logger.warning("Telegram getUpdates error (backoff %.2fs): %s", delay, safe_exc)
+                await sleep(delay)
                 continue
 
             if status_code in (401, 409):
-                if not fatal_alerted:
-                    fatal_alerted = True
+                if not episode_alerted:
+                    episode_alerted = True
                     reason = (
                         "HTTP 401 unauthorized (check bot token)"
                         if status_code == 401
@@ -196,12 +238,30 @@ class TelegramNotifierPlugin(PluginBase):
                 delay = min(60.0, backoff_base * (2 ** min(failures, 6))) + random.uniform(
                     0.0, jitter_s
                 )
-                logger.warning("Telegram getUpdates HTTP %d (backoff %.2fs)", status_code, delay)
-                await asyncio.sleep(delay)
+                reason = f"Telegram getUpdates HTTP {status_code}"
+                if not episode_alerted:
+                    episode_alerted = True
+                    self._record_poll_error("control.poll_error", reason)
+                    self.send(
+                        Message(
+                            title="Telegram Poll Error",
+                            text=reason,
+                            severity="WARNING",
+                        )
+                    )
+                else:
+                    logger.warning(
+                        "Telegram getUpdates HTTP %d (backoff %.2fs)", status_code, delay
+                    )
+                await sleep(delay)
                 continue
 
             failures = 0
+            episode_alerted = False
             now = clock_fn()
+            if not updates and not self._polling_stopped and max_polls is None:
+                await sleep(0.01)
+                continue
             for update in updates:
                 if not isinstance(update, dict):
                     continue

@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from algodesk.api.errors import CalendarCoverageError, ConfigError
+from algodesk.api.errors import CalendarCoverageError, ConfigError, NotSupported
 from algodesk.api.protocols import Message
 
 
@@ -322,6 +322,37 @@ def notifier_problems(obj: Any) -> list[str]:
     problems = _check_methods(obj, ["send"], "Notifier")
     if problems:
         return problems
+
+    manifest = getattr(obj, "manifest", None)
+    if manifest is not None and hasattr(manifest, "supports"):
+        if manifest.supports("commands"):
+            cmd_probs = _check_methods(obj, ["commands"], "Notifier")
+            if cmd_probs:
+                problems.extend(cmd_probs)
+            else:
+                try:
+                    it = obj.commands()
+                    if inspect.iscoroutine(it):
+                        it.close()
+                except NotSupported as exc:
+                    problems.append(
+                        f"Notifier declares 'commands' capability but raised NotSupported: {exc}"
+                    )
+                except Exception:
+                    pass
+        elif hasattr(obj, "commands") and callable(obj.commands):
+            try:
+                it = obj.commands()
+                if inspect.iscoroutine(it):
+                    it.close()
+                problems.append("Notifier without 'commands' capability must raise NotSupported")
+            except NotSupported:
+                pass
+            except Exception as exc:
+                problems.append(
+                    f"Notifier without 'commands' raised {type(exc).__name__} "
+                    f"instead of NotSupported: {exc}"
+                )
 
     test_msg = Message(text="conformance test message")
     try:

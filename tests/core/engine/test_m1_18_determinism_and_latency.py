@@ -785,11 +785,14 @@ def test_fixture_crosses_exit_time_with_4_positions_paper_replay_equal(
         runner = SessionRunner(rt, mode="paper", clock=clock, dry_run=False)
 
         async def _feed_stream(c: dict[str, Any], clk: SimClock):
-            for ev in events:
+            for idx, ev in enumerate(events, start=1):
                 if ev.exch_ts > clk.now():
                     clk.set_time(ev.exch_ts)
                 yield ev
-                await asyncio.sleep(0.001)
+                for _ in range(200):
+                    if runner._dispatched_seq >= idx:
+                        break
+                    await asyncio.sleep(0.001)
 
             # Advance clock past stop_time (15:35:00 IST) to end cleanly
             stop_dt = t0 + timedelta(minutes=30)

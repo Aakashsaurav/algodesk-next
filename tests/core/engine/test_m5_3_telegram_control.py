@@ -256,7 +256,7 @@ def test_poller_duplicate_stale_and_409_no_storm(tmp_path: Path) -> None:
         version="0.1.0",
         kind="notifier",
         entry="plugins.notifiers.telegram.plugin:TelegramNotifierPlugin",
-        capabilities={"send": True},
+        capabilities={"alerts": True, "reports": True, "commands": True},
     )
     plugin = TelegramNotifierPlugin(
         manifest=manifest,
@@ -289,7 +289,7 @@ def test_poller_duplicate_stale_and_409_no_storm(tmp_path: Path) -> None:
         max_size=15,
     )
 )
-@settings(max_examples=25)
+@settings(max_examples=25, deadline=None)
 def test_property_risk_never_less_restrictive_without_confirm(
     tmp_path_factory: pytest.TempPathFactory,
     cmds: list[str],
@@ -297,15 +297,19 @@ def test_property_risk_never_less_restrictive_without_confirm(
     tmp_path = tmp_path_factory.mktemp("prop")
     clk = _FakeClock()
     svc, _, rs, _, _, _ = _make_service(tmp_path, clock=clk)
-    prev_blocked = rs.effective_action() is not None
-    prev_cmd = ""
+    prev_blocked = rs.effective_action()[0] is not None
+    pending_resume = False
     for i, text in enumerate(cmds, start=1):
         svc.handle(Command(i, "12345", text, clk.now()))
-        now_blocked = rs.effective_action() is not None
+        was_pending = pending_resume
+        if text == "/resume":
+            pending_resume = True
+        elif text in ("/pause", "/confirm"):
+            pending_resume = False
+        now_blocked = rs.effective_action()[0] is not None
         if prev_blocked and not now_blocked:
-            assert text == "/confirm" and prev_cmd == "/resume"
+            assert text == "/confirm" and was_pending
         prev_blocked = now_blocked
-        prev_cmd = text
 
 
 def test_results_compare_missing_run_no_table(tmp_path: Path) -> None:

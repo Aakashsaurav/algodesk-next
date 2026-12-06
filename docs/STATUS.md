@@ -1,6 +1,6 @@
 # Status
 
-Owner: Aakash · Version: 1.1 · Date: 26 November 2026
+Owner: Aakash · Version: 1.2 · Date: 6 December 2026
 
 ## Summary
 
@@ -41,4 +41,4 @@ Milestones M0–M4 are complete. AlgoDesk Next provides a layered core and plugi
 ## Optional Work & Next
 
 - Optional: speed to 3x, per-rebalance membership (M4-9), equivalence on flat bars at `exit_time`.
-- **Completed**: M5-1 (Trip policy, `RiskState`, daily/weekly/drawdown/order_rate/unfilled_order monitors, ADR-102); M5-2 (Health guards, `oversell_guard`, honest `venue_reject:*` counting, `outage_policy`, Risk block in reports, ADR-103).
+- **Completed**: M5-1 (Trip policy, `RiskState`, daily/weekly/drawdown/order_rate/unfilled_order monitors, ADR-102); M5-2 (Health guards, `oversell_guard`, honest `venue_reject:*` counting, `outage_policy`, Risk block in reports, ADR-103); M5-3 / M5-3b (Telegram remote control wired into `SessionRunner` and replay, runtime `Notifier.commands()`, per-exchange `feed_delay_p95_by_exchange`, ADR-104, ADR-105).

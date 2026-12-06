@@ -9,8 +9,9 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from algodesk.api.errors import NotSupported
 from algodesk.api.market import (
     ActionRecord,
     Bar,
@@ -285,11 +286,13 @@ class Notifier(Protocol):
 
     def send(self, message: Message) -> None: ...
 
-    if TYPE_CHECKING:
-
-        def commands(self) -> AsyncIterator[Command]:
-            """Yield inbound commands. Notifiers without command support raise NotSupported."""
-            ...
+    def commands(self) -> AsyncIterator[Command]:
+        """Yield inbound commands. Notifiers without command support raise NotSupported."""
+        raise NotSupported(
+            what=f"{type(self).__name__} does not support inbound commands",
+            where="Notifier.commands",
+            fix="Use a notifier plugin with capability 'commands = true'",
+        )
 
 
 @runtime_checkable

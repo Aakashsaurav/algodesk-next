@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import random
+import re
 import threading
 import time
 from typing import Any
@@ -12,6 +13,14 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger("algodesk.plugins.notifiers.telegram")
+
+
+def scrub_telegram_token(text: str, token: str = "") -> str:
+    """Remove bot token and /bot<token>/ URL segments from log/error text."""
+    out = re.sub(r"/bot[^/\s]+/", "/bot***/", text)
+    if token:
+        out = out.replace(token, "***")
+    return out
 
 
 class TelegramClient:
@@ -117,7 +126,7 @@ class TelegramClient:
     def _rate_limit(self) -> None:
         elapsed = time.monotonic() - self._last_send_mono
         if elapsed < self._min_interval_s:
-            time.sleep(self._min_interval_s - elapsed)
+            self._stop_event.wait(timeout=self._min_interval_s - elapsed)
         self._last_send_mono = time.monotonic()
 
     def _send_request(self, text: str) -> tuple[int, bool]:
@@ -131,7 +140,11 @@ class TelegramClient:
             resp = client.post(url, json=payload)
             if resp.status_code == 200:
                 return 200, True
-            logger.warning("Telegram API error %d: %s", resp.status_code, resp.text)
+            logger.warning(
+                "Telegram API error %d: %s",
+                resp.status_code,
+                scrub_telegram_token(resp.text, self._bot_token),
+            )
             return resp.status_code, False
 
     def send_direct(self, text: str) -> bool:
@@ -148,13 +161,18 @@ class TelegramClient:
                 if status_code in (400, 401, 403, 404):
                     return False
             except Exception as exc:
-                logger.warning("Telegram send attempt %d failed: %s", attempt + 1, exc)
+                logger.warning(
+                    "Telegram send attempt %d failed: %s",
+                    attempt + 1,
+                    scrub_telegram_token(str(exc), self._bot_token),
+                )
 
             if attempt < self._retry_max_attempts - 1:
                 backoff = (self._retry_backoff_base_s * (2**attempt)) + random.uniform(
                     0.0, self._retry_jitter_s
                 )
-                time.sleep(backoff)
+                if self._stop_event.wait(timeout=backoff):
+                    return False
         return False
 
     def get_updates(self, offset: int | None = None) -> list[dict[str, Any]]:
@@ -188,5 +206,8 @@ class TelegramClient:
             return resp.status_code, []
 
     def close(self) -> None:
-        """Signal background worker thread to stop."""
+        """Signal background worker thread to stop and wait briefly for clean exit."""
         self._stop_event.set()
+        if self._worker_thread.is_alive() and threading.current_thread() is not self._worker_thread:
+            wait_s = self._timeout_s / 20.0
+            self._worker_thread.join(wait_s)

@@ -15,7 +15,9 @@ Runtime behavior (queue capacity, dispatch rate limit, retry count, back-off par
 - **plugin.py**: Guarded client initialization and added whitespace/empty token validation to cleanly disable notifier dispatch when secrets are absent.
 
 
-## Command Polling (Verified 5 Dec 2026, core.telegram.org/bots/faq)
+## Command Polling (Verified 5 Dec 2026, core.telegram.org/bots/faq; updated 6 Dec 2026)
+- Capability `commands = true` in `plugin.toml`; plugins without `commands` capability raise `NotSupported` when `.commands()` is called.
 - Updates are fetched via `getUpdates` long polling (`allowed_updates=["message"]`), never alongside a webhook.
-- `getUpdates` returns the earliest 100 unconfirmed updates; passing `offset = last_processed_update_id + 1` confirms older updates.
+- `getUpdates` returns the earliest 100 unconfirmed updates; passing `offset = last_processed_update_id + 1` confirms older updates; stale messages (`> control.max_command_age_seconds`) are dropped and journaled `control.stale_dropped`.
 - HTTP 401 or 409 (webhook conflict) journals `control.poll_error`, sends one critical alert, and stops polling without a retry storm.
+- Transient poll errors/timeouts back off exponentially with jitter and emit one `control.poll_error` journal event and one warning alert per outage episode, scrubbing the bot token from all logs and alerts; `stop_polling()` and `close()` shut down the poller and outbound worker cleanly.

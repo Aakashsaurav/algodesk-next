@@ -2,7 +2,7 @@
 
 Auto-generated living documentation index for AlgoDesk Next.
 
-<!-- Owner: Aakash | Version: 1.1 -->
+<!-- Owner: Aakash | Version: 1.2 -->
 <!-- generated, do not edit -->
 
 ## Documents

@@ -195,6 +195,8 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 
 
 ## Telegram control
-- Configure `telegram_bot_token` and `telegram_chat_id` via `algodesk telegram setup`, then check `algodesk doctor --only control.telegram`.
+- Configure `telegram_bot_token` and `telegram_chat_id` via `algodesk telegram setup`, then verify `algodesk doctor --only control.telegram` (effective state is enabled when `control.enabled=true`, both secrets exist, and mode is `paper` or `live`).
 - Supported commands: `/status`, `/positions`, `/report`, `/pause [strategy]`, `/resume [strategy]` (follow with `/confirm` within `control.confirm_seconds`), `/killswitch on`, `/param show <prefix>`, `/param set <name> <value>` (tighten only).
+- Turn off remote control: `algodesk param set control.enabled false --reason "disable telegram control"`.
 - Loosening parameters and clearing the kill-switch are CLI-only (`algodesk param set`, `algodesk killswitch off`).
+- `session report` and `SUMMARY.md` display `Feed Delay <EX> (p95)` per exchange (NSE and MCX) when recorded.

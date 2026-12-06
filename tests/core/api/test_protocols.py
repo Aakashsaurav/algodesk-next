@@ -196,11 +196,23 @@ def test_risk_rule_protocol_runtime_check() -> None:
 
 
 def test_notifier_protocol_runtime_check() -> None:
+    from collections.abc import AsyncIterator
+
+    from algodesk.api import Command, NotSupported
+
     class FakeNotifier:
         def send(self, message: Message) -> None:
             pass
 
+        def commands(self) -> AsyncIterator[Command]:
+            raise NotSupported(what="not supported", where="FakeNotifier", fix="none")
+
+    class SendOnlyNotifier:
+        def send(self, message: Message) -> None:
+            pass
+
     assert isinstance(FakeNotifier(), Notifier)
+    assert not isinstance(SendOnlyNotifier(), Notifier)
 
 
 def test_calendar_protocol_runtime_check() -> None:
