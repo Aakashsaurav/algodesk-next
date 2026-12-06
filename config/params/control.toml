@@ -1,0 +1,42 @@
+[[param]]
+name = "control.enabled"
+type = "bool"
+default = false
+tighten = "none"
+description = "Enable Telegram remote control in paper/live when both secrets exist."
+
+[[param]]
+name = "control.poll_timeout_seconds"
+type = "int"
+default = 25
+min = 1
+max = 60
+tighten = "none"
+description = "Telegram getUpdates long-polling timeout in seconds."
+
+[[param]]
+name = "control.max_command_age_seconds"
+type = "int"
+default = 120
+min = 10
+max = 600
+tighten = "down"
+description = "Drop inbound Telegram commands older than this many seconds."
+
+[[param]]
+name = "control.confirm_seconds"
+type = "int"
+default = 60
+min = 5
+max = 300
+tighten = "down"
+description = "Seconds within which /confirm must follow /resume."
+
+[[param]]
+name = "control.max_commands_per_minute"
+type = "int"
+default = 10
+min = 1
+max = 60
+tighten = "down"
+description = "Maximum accepted Telegram commands per minute."

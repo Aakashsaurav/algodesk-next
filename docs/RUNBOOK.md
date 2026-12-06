@@ -192,3 +192,9 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 | `secrets scan` finding | Secret-like text in file | Replace with `secret:<name>`; never commit secrets |
 | `budget` FAIL | Too many dependencies | Remove dependency or approve change |
 | Agent ran out of tokens | Stopped mid-card | Read `tail -n 25 _workbench/handoff.md` and resume |
+
+
+## Telegram control
+- Configure `telegram_bot_token` and `telegram_chat_id` via `algodesk telegram setup`, then check `algodesk doctor --only control.telegram`.
+- Supported commands: `/status`, `/positions`, `/report`, `/pause [strategy]`, `/resume [strategy]` (follow with `/confirm` within `control.confirm_seconds`), `/killswitch on`, `/param show <prefix>`, `/param set <name> <value>` (tighten only).
+- Loosening parameters and clearing the kill-switch are CLI-only (`algodesk param set`, `algodesk killswitch off`).

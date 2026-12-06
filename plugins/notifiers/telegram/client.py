@@ -159,17 +159,33 @@ class TelegramClient:
 
     def get_updates(self, offset: int | None = None) -> list[dict[str, Any]]:
         """Fetch bot updates to inspect incoming commands (for telegram setup)."""
+        status_code, updates = self.poll_updates_raw(offset=offset, timeout=0)
+        return updates if status_code == 200 else []
+
+    def poll_updates_raw(
+        self,
+        offset: int | None = None,
+        timeout: int | None = None,
+        http_timeout: float | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Fetch bot updates via long polling, returning (status_code, updates)."""
         url = f"https://api.telegram.org/bot{self._bot_token}/getUpdates"
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"allowed_updates": ["message"]}
         if offset is not None:
             params["offset"] = offset
-        with httpx.Client(transport=self._transport, timeout=self._timeout_s) as client:
+        poll_t = timeout if timeout is not None else 0
+        if poll_t > 0:
+            params["timeout"] = poll_t
+        req_timeout = (
+            http_timeout if http_timeout is not None else max(self._timeout_s, float(poll_t) + 10.0)
+        )
+        with httpx.Client(transport=self._transport, timeout=req_timeout) as client:
             resp = client.get(url, params=params)
             if resp.status_code == 200:
                 data = resp.json()
                 res = data.get("result", [])
-                return res if isinstance(res, list) else []
-            return []
+                return 200, (res if isinstance(res, list) else [])
+            return resp.status_code, []
 
     def close(self) -> None:
         """Signal background worker thread to stop."""

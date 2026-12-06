@@ -477,3 +477,13 @@ ADR-072 not used (numbering gap).
 2. *Oversell Guard & Honest Rejects*: `RiskEngine` enforces `risk.<profile>.oversell_guard` (default `true` in both profiles), rejecting a SELL of a long position when `qty > held_qty - pending_sell_qty` (while reducing exits remain exempt from entry-only rules). `OrderManager` records `venue_reject:<reason>` on `REJECTED` transitions and `StrategyRuntime` records `oms_reject:<reason>`, merged into `metrics["rejects_by_rule"]` and rendered in `SUMMARY.md` and `session report`.
 3. *Health Guards on TripPolicy*: `HealthGuards` (`src/algodesk/risk/guards.py`, parameters `risk.monitor.<name>.*` in `config/params/risk_monitors.toml`) implements: `stale_receive` (per-exchange: NSE 5 s, MCX 90 s Proposed; `block_entries` per instrument, `auto` reset); `stale_exchange` (NSE 4 s, MCX 235 s Proposed from `ceil(1.5 * max daily p95)`; `warn` only); `feed_delay_p95` (5-min rolling window over `recv_ts - exch_ts`, same CP0 limits; `warn` only); `suspension` (global `block_entries` until ticks resume for `clear_seconds`); `strategy_errors` (halted strategy `block_entries` on `strategy` scope, `manual` reset). Guard transitions journal `guard.state` and send rate-limited, non-blocking Telegram alerts; wall-clock `risk_events` are excluded from `result_hash` for replay parity.
 4. *Outage Policy & Reporting*: Strategy parameter `outage_policy` (`hold_and_alert` default | `flatten_if_possible` | `manual_only`) is validated at start. After feed halts exceeding `outage.flatten_after_seconds` (Proposed 300 s), `flatten_if_possible` submits reducing `MARKET` orders through `RiskEngine` -> `OrderManager` once quotes return. `session report` and `SUMMARY.md` (<=150 words) include a `Risk` block.
+
+
+## ADR-104: Telegram remote control (M5-3)
+- **Status:** Accepted (2026-12-05)
+- **Context:** Operators need safe remote control in paper and live sessions without exposing secrets or allowing risk loosening.
+- **Decision:**
+  - `Notifier.commands()` yields `Command(update_id, chat_id, text, ts)` via `getUpdates` long polling (`offset = last_update_id + 1`, `allowed_updates=["message"]`).
+  - `ControlService` authorises only `secret:telegram_chat_id`, rate-limits (`control.max_commands_per_minute`), drops stale commands (`control.max_command_age_seconds`), requires `/confirm` within `control.confirm_seconds` for `/resume` (which lifts only manual `manual.pause` blocks, never monitor trips), and allows only tightening `/param set` changes.
+  - Every accepted command is journaled `control.command` with `seq` for deterministic replay; ignored in backtest.
+  - Small fixes: `session report` prints per-exchange `Feed Delay <EX> (p95)` when available; `results compare` validates both run directories before printing.

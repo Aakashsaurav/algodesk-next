@@ -421,6 +421,42 @@ class RiskState:
             )
         return len(cleared)
 
+    def pause_scope(
+        self,
+        strategy: str | None = None,
+        *,
+        who: str = "telegram",
+        reason: str = "manual pause",
+        now: datetime | None = None,
+    ) -> RiskBlock:
+        """Apply a manual block_entries pause on global or strategy scope."""
+        scope = Scope.STRATEGY if strategy else Scope.GLOBAL
+        target = strategy or ""
+        return self.add_block(
+            policy=TripPolicy(action=TripAction.BLOCK_ENTRIES, scope=scope, reset=ResetRule.MANUAL),
+            rule="manual.pause",
+            reason=reason,
+            target=target,
+            now=now,
+        )
+
+    def resume_scope(
+        self,
+        strategy: str | None = None,
+        *,
+        who: str = "telegram",
+        now: datetime | None = None,
+    ) -> int:
+        """Lift only manual.pause blocks for the given scope; never lifts monitor trips."""
+        target = strategy or ""
+        return self.clear_target(
+            "manual.pause",
+            target=target,
+            reason="manual resume",
+            by=who,
+            now=now,
+        )
+
     def effective_action(
         self,
         *,

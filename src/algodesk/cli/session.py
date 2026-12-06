@@ -135,7 +135,12 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
             )
     else:
         typer.echo("Risk:                 None")
-    typer.echo(f"Feed Delay (p95):     {feed_delay:.2f} ms")
+    by_ex = metrics.get("feed_delay_p95_by_exchange")
+    if isinstance(by_ex, dict) and by_ex:
+        for ex in sorted(by_ex):
+            typer.echo(f"Feed Delay {ex} (p95): {float(by_ex[ex]):.2f} ms")
+    else:
+        typer.echo(f"Feed Delay (p95):     {feed_delay:.2f} ms")
     typer.echo(f"Platform (p95):       {plat_lat:.2f} ms")
     typer.echo(f"Bar-Close Delay (p95):{bar_delay:.2f} ms")
     typer.echo(f"Peak RSS:             {float(metrics.get('peak_rss_mb', 0.0)):.1f} MB")

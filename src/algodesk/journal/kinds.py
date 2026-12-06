@@ -84,6 +84,11 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "data.validation",
     "data.write",
     "data.quarantine",
+    # Remote control events
+    "control.command",
+    "control.rejected",
+    "control.poll_error",
+    "control.stale_dropped",
 }
 
 

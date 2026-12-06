@@ -614,6 +614,13 @@ def results_compare_cmd(
     with _open_rt(ctx, ensure=True) as rt:
         dir_a = rt.root / "results" / run_a if not Path(run_a).is_dir() else Path(run_a)
         dir_b = rt.root / "results" / run_b if not Path(run_b).is_dir() else Path(run_b)
+        missing = [r for r, d in ((run_a, dir_a), (run_b, dir_b)) if not d.is_dir()]
+        if missing:
+            raise ConfigError(
+                what=f"Run directory not found: {', '.join(missing)}",
+                where="results compare",
+                fix="List available runs with 'algodesk results list'",
+            )
 
         mode_a = _detect_run_mode(dir_a)
         mode_b = _detect_run_mode(dir_b)

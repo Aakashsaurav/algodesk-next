@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from algodesk.api.market import (
     ActionRecord,
@@ -175,6 +175,16 @@ class Message:
     ts: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Command:
+    """Inbound command message from a notifier."""
+
+    update_id: int
+    chat_id: str
+    text: str
+    ts: datetime
+
+
 @runtime_checkable
 class AuthFlow(Protocol):
     """Authentication and session management flow."""
@@ -275,6 +285,12 @@ class Notifier(Protocol):
 
     def send(self, message: Message) -> None: ...
 
+    if TYPE_CHECKING:
+
+        def commands(self) -> AsyncIterator[Command]:
+            """Yield inbound commands. Notifiers without command support raise NotSupported."""
+            ...
+
 
 @runtime_checkable
 class Calendar(Protocol):
@@ -315,6 +331,7 @@ __all__ = [
     "AuthSession",
     "Calendar",
     "Clock",
+    "Command",
     "DataSource",
     "ExecutionVenue",
     "FeatureView",

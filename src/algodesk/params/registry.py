@@ -201,6 +201,20 @@ class ParamRegistry(ParamReader):
                     )
                 self._overrides.pop((spec.name, scope), None)
 
+    def classify_change(self, name: str, new_val: Any) -> str:
+        """Return 'tighten', 'loosen', or 'neutral' for a proposed parameter change."""
+        spec = self._specs.get(name)
+        if spec is None:
+            raise ParamError(
+                what=f"Unknown parameter '{name}'",
+                where="ParamRegistry.classify_change",
+                fix="Check parameter name with 'algodesk param show'",
+            )
+        parsed = validate_value(spec, new_val)
+        cur_pv = self.get(name)
+        current = getattr(cur_pv, "value", cur_pv)
+        return _calculate_direction(spec, current, parsed)
+
     def get(self, name: str, scope: str | None = None) -> ParamValue:
         """Resolve parameter value: scoped override -> global override -> default."""
         spec = self._specs.get(name)

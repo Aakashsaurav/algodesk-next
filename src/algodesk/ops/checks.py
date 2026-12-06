@@ -453,7 +453,82 @@ def _build_journal_and_disk_checks(runtime: Runtime) -> list[DoctorCheck]:
             severity=W,
             run=lambda: _check_journal_closed_cleanly(runtime),
         ),
+        DoctorCheck(
+            id="control.telegram",
+            severity=W,
+            run=lambda: _check_control_telegram(runtime),
+        ),
     ]
+
+
+def _resolve_doctor_secrets(runtime: Runtime) -> Any:
+    secrets = getattr(runtime, "secrets", None)
+    if secrets is not None:
+        return secrets
+    plugins = getattr(runtime, "plugins", None)
+    if plugins is None:
+        return None
+    p_name: str | None = None
+    eff = getattr(runtime, "effective", None)
+    run_cfg = getattr(eff, "run", None) if eff is not None else None
+    if run_cfg is not None and getattr(run_cfg, "secrets", None) is not None:
+        p_name = run_cfg.secrets.plugin
+    elif sys.platform == "darwin":
+        p_name = "keychain"
+    else:
+        p_name = "env"
+    try:
+        from algodesk.ops.context import build_context
+
+        p_ctx = build_context(Mode.RESEARCH, run_id="doctor_control")
+        return plugins.create("secrets", p_name, config={}, ctx=p_ctx)
+    except Exception:
+        return None
+
+
+def _has_secret(secrets: Any, names: set[str], key: str) -> bool:
+    if key in names:
+        return True
+    try:
+        val = secrets.get(key)
+        return bool(str(val).strip())
+    except Exception:
+        return False
+
+
+def _check_control_telegram(runtime: Runtime) -> CheckResult:
+    """Check Telegram control secrets and enabled state without network calls."""
+    secrets = _resolve_doctor_secrets(runtime)
+    has_token = False
+    has_chat = False
+    if secrets is not None:
+        names: set[str] = set()
+        try:
+            names = set(secrets.names())
+        except Exception:
+            pass
+        has_token = _has_secret(secrets, names, "telegram_bot_token")
+        has_chat = _has_secret(secrets, names, "telegram_chat_id")
+    enabled = False
+    params = getattr(runtime, "params", None)
+    if params is not None:
+        try:
+            raw_en = params.get("control.enabled")
+            enabled = bool(getattr(raw_en, "value", raw_en))
+        except Exception:
+            pass
+    if has_token and has_chat:
+        state = "enabled" if enabled else "disabled (control.enabled=false)"
+        return CheckResult(ok=True, message=f"Telegram control secrets present; {state}")
+    missing = [
+        n for n, ok in (("telegram_bot_token", has_token), ("telegram_chat_id", has_chat)) if not ok
+    ]
+    return CheckResult(
+        ok=False,
+        severity=Severity.WARNING,
+        message=f"Telegram control disabled; missing secrets: {', '.join(missing)}",
+        fix="Run 'algodesk telegram setup' to configure bot token and chat id",
+    )
 
 
 def _check_data_verify_quick(runtime: Runtime) -> CheckResult:

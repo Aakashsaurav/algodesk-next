@@ -13,3 +13,9 @@ Runtime behavior (queue capacity, dispatch rate limit, retry count, back-off par
 ## Changes after M1-6 (2026-10-30)
 - **client.py**: Refactored retry mechanism to abort immediately on permanent HTTP client errors (400, 401, 403, 404) rather than retrying futile requests.
 - **plugin.py**: Guarded client initialization and added whitespace/empty token validation to cleanly disable notifier dispatch when secrets are absent.
+
+
+## Command Polling (Verified 5 Dec 2026, core.telegram.org/bots/faq)
+- Updates are fetched via `getUpdates` long polling (`allowed_updates=["message"]`), never alongside a webhook.
+- `getUpdates` returns the earliest 100 unconfirmed updates; passing `offset = last_processed_update_id + 1` confirms older updates.
+- HTTP 401 or 409 (webhook conflict) journals `control.poll_error`, sends one critical alert, and stops polling without a retry storm.

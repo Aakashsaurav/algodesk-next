@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+import random
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
 from algodesk.api import (
     CheckResult,
+    Command,
     DoctorCheck,
     Message,
     PluginBase,
@@ -105,6 +109,134 @@ class TelegramNotifierPlugin(PluginBase):
             self._client.enqueue(formatted)
         except Exception as exc:
             logger.warning("Telegram send failed safely: %s", exc)
+
+    def stop_polling(self) -> None:
+        """Signal the command poller to stop cleanly."""
+        self._polling_stopped = True
+        if self._client is not None:
+            self._client.close()
+
+    def _record_poll_error(self, kind: str, detail: str) -> None:
+        journal = getattr(self.ctx, "journal", None)
+        if journal is not None and hasattr(journal, "append"):
+            try:
+                journal.append(kind, {"detail": detail})
+            except Exception:
+                pass
+        logger.warning("Telegram poll %s: %s", kind, detail)
+
+    async def commands(
+        self,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        max_polls: int | None = None,
+    ) -> AsyncIterator[Command]:
+        """Yield inbound Telegram commands via long polling. Never raises into the engine."""
+        if self._client is None and not self._client_init_attempted:
+            self._init_client()
+        if self._client is None:
+            return
+
+        self._polling_stopped = False
+        poll_timeout = int(self._param("control.poll_timeout_seconds", 25))
+        http_timeout = float(poll_timeout) + 10.0
+        max_age = float(self._param("control.max_command_age_seconds", 120))
+        backoff_base = float(self._param("telegram.retry_backoff_base_s", 1.0))
+        jitter_s = float(self._param("telegram.retry_jitter_s", 0.5))
+        clock_fn = now_fn or (lambda: datetime.now(UTC))
+
+        offset: int | None = None
+        seen_ids: set[int] = set()
+        failures = 0
+        polls = 0
+        fatal_alerted = False
+
+        while not self._polling_stopped:
+            if max_polls is not None and polls >= max_polls:
+                break
+            polls += 1
+            try:
+                status_code, updates = await asyncio.to_thread(
+                    self._client.poll_updates_raw,
+                    offset=offset,
+                    timeout=poll_timeout,
+                    http_timeout=http_timeout,
+                )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                failures += 1
+                delay = min(60.0, backoff_base * (2 ** min(failures, 6))) + random.uniform(
+                    0.0, jitter_s
+                )
+                logger.warning("Telegram getUpdates error (backoff %.2fs): %s", delay, exc)
+                await asyncio.sleep(delay)
+                continue
+
+            if status_code in (401, 409):
+                if not fatal_alerted:
+                    fatal_alerted = True
+                    reason = (
+                        "HTTP 401 unauthorized (check bot token)"
+                        if status_code == 401
+                        else "HTTP 409 webhook conflict (deleteWebhook required)"
+                    )
+                    self._record_poll_error("control.poll_error", reason)
+                    self.send(
+                        Message(
+                            title="Telegram Poller Stopped",
+                            text=reason,
+                            severity="CRITICAL",
+                        )
+                    )
+                break
+
+            if status_code != 200:
+                failures += 1
+                delay = min(60.0, backoff_base * (2 ** min(failures, 6))) + random.uniform(
+                    0.0, jitter_s
+                )
+                logger.warning("Telegram getUpdates HTTP %d (backoff %.2fs)", status_code, delay)
+                await asyncio.sleep(delay)
+                continue
+
+            failures = 0
+            now = clock_fn()
+            for update in updates:
+                if not isinstance(update, dict):
+                    continue
+                update_id = update.get("update_id")
+                if not isinstance(update_id, int):
+                    continue
+                offset = max(offset or 0, update_id + 1)
+                if update_id in seen_ids:
+                    continue
+                seen_ids.add(update_id)
+
+                msg = update.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                text = msg.get("text")
+                chat = msg.get("chat")
+                chat_id = str(chat.get("id", "")) if isinstance(chat, dict) else ""
+                date_unix = msg.get("date")
+                if (
+                    not isinstance(text, str)
+                    or not chat_id
+                    or not isinstance(date_unix, (int, float))
+                ):
+                    continue
+
+                ts = datetime.fromtimestamp(date_unix, tz=UTC)
+                age_s = (now - ts).total_seconds()
+                if age_s > max_age:
+                    self._record_poll_error(
+                        "control.stale_dropped",
+                        f"update_id={update_id} age_s={age_s:.1f} > max_age={max_age}",
+                    )
+                    continue
+
+                yield Command(update_id=update_id, chat_id=chat_id, text=text, ts=ts)
 
     def _format_message(self, msg: Message) -> str:
         icon = "ℹ️"
