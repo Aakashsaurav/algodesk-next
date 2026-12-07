@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import importlib.util
 import sys
 import types
@@ -306,6 +307,16 @@ class PluginRegistry:
         cfg = config or {}
         self._check_mode_and_safety(info.manifest, ctx, k, name)
         self._validate_config(info, cfg, k, name)
+        req_translator = (
+            info.manifest.requires.get("translator")
+            if isinstance(info.manifest.requires, Mapping)
+            else None
+        )
+        if req_translator and getattr(ctx, "translator", None) is None:
+            translator = self.create(PluginKind.TRANSLATOR, str(req_translator), config={}, ctx=ctx)
+            ctx = dataclasses.replace(ctx, translator=translator)
+        if info.kind == PluginKind.VENUE and getattr(ctx, "state_dir", None) is None:
+            ctx = dataclasses.replace(ctx, state_dir=self.state_dir)
         return self._load_and_instantiate(info, cfg, ctx, k, name)
 
 

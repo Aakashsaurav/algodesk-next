@@ -208,3 +208,10 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 - `Verdict: STOPPED` with `Stop Reason: kill switch (operator)` indicates a manual `/killswitch on` or CLI `killswitch on` stop (no Fail Reason). A risk-rule kill (`drawdown_halt`, `daily_loss`) reports `Verdict: FAIL` and names the rule and values.
 - `Timer Latency (p95)` in `session report` is labelled `(scheduled-exit gap, not platform latency)` and is omitted from the Telegram daily summary.
 
+## Zerodha login and token
+- Set `zerodha_api_key` and `zerodha_api_secret` via `algodesk secrets set`; never whitelist a non-live home IP in the Kite developer console.
+- Verify credentials without storing a token (`zerodha.token_storage=none` default): `algodesk login zerodha --check-only` (add `--revoke` to invalidate immediately).
+- For daily reuse (`zerodha.token_storage=day`, valid until `06:00 IST` next day): `algodesk login zerodha` (use `--manual` to paste the redirect URL or `request_token`, `--force` to re-login).
+- Check token & redirect port status without printing secrets: `algodesk login status`, `algodesk doctor --only zerodha.redirect`, `algodesk doctor --only zerodha.token`.
+
+

@@ -1,0 +1,53 @@
+name = "zerodha"
+kind = "venue"
+version = "0.1.0"
+api_version = 1
+entry = "plugin:ZerodhaVenuePlugin"
+modes_allowed = ["live"]
+order_capable = true
+config_schema = "config_schema:ZerodhaVenueConfig"
+verified_on = "2026-12-06"
+sources = [
+  "https://kite.trade/docs/connect/v3/user/",
+  "https://kite.trade/docs/connect/v3/orders/",
+  "https://kite.trade/docs/connect/v3/exceptions/",
+  "https://kite.trade/docs/connect/v3/portfolio/",
+]
+
+[requires]
+translator = "zerodha"
+packages = ["httpx", "pydantic", "pytest"]
+
+[limits]
+orders_per_second = 10
+orders_per_minute = 400
+orders_per_day = 5000
+modifications_per_order = 25
+
+[limits.orders]
+requests_per_second = 10
+requests_per_minute = 400
+
+[limits.other]
+requests_per_second = 10
+
+[capabilities]
+live_trading = true
+market_orders = true
+limit_orders = true
+stop_orders = true
+stop_market_orders = true
+validity_day = true
+validity_ioc = true
+product_cnc = true
+product_mis = true
+product_nrml = true
+validity_ttl = false
+iceberg_orders = false
+cover_orders = false
+amo_orders = false
+auction_orders = false
+gtt_orders = false
+bracket_orders = false
+autoslice = false
+product_mtf = false

@@ -525,5 +525,16 @@ ADR-072 not used (numbering gap).
   5. Operator kill-switch (`/killswitch on`, `killswitch on`) ends with `Verdict: STOPPED`, `Stop Reason: kill switch (operator)`, and no fail reason; risk-rule kills stay `FAIL` naming the rule and values; `"Feed halted"` appears only when the feed actually halted; Telegram daily summary omits `Timer Latency (p95)` while `session report` labels it `(scheduled-exit gap, not platform latency)`.
 - **Consequences:** Normal ~7 s tick batching produces zero guard noise; `session report` Risk block stays concise; operator stops are clearly distinguished from risk breaches.
 
+## ADR-109: Zerodha live execution venue (`venues/zerodha`, M6-2)
+- **Status:** Accepted (2026-12-07)
+- **Context:** AlgoDesk Next needs a live-only, order-capable Zerodha Kite Connect v3 `ExecutionVenue` that reuses `translators/zerodha` (ADR-107), enforces INV-1 (never loadable outside `live`), supports daily browser login with manual fallback, and operates on the free Personal plan (polling only, no WebSocket).
+- **Decision:**
+  1. Inject `requires.translator` (and `rate_limiter`, `state_dir`, `on_auth_lost`) into `PluginContext` inside `PluginRegistry.create` so `venues/zerodha` never imports `translators/zerodha` directly.
+  2. `venues/zerodha` (`order_capable = true`, `modes_allowed = ["live"]`) implements login (`127.0.0.1:5010/` loopback capture with `redirect_params` state, SHA-256 checksum exchange, `--manual` and `--check-only` support), `zerodha.token_storage` = `none` (default) | `day` (06:00 IST expiry, one login per day unless `--force`, `GET /user/profile` check on start), and doctor checks (`zerodha.token`, `zerodha.redirect`, `run.safety.no_order_capable_credentials`).
+  3. Transport uses `httpx`, core `RateLimiter` keyed `("zerodha", "orders" | "other")`, and an atomic IST-date daily counter (`data/state/zerodha_orders_today.json`, fail-closed on corrupt file); 429 pauses all workers and journals.
+  4. Order updates poll `GET /orders` adaptively (`venue.poll_interval_s` 1.0 s to `venue.poll_max_interval_s` 5.0 s) only while local orders are open, behind an `OrderUpdateSource` interface, calling `GET /trades` once per filled-quantity change. Unknown `place` outcomes resolve by `tag`; 403 `TokenException` locks the venue, journals `venue.auth`, alerts, and trips global `block_entries`.
+- **Consequences:** All live order placement, modification, cancellation, polling, and recovery are verified against `httpx.MockTransport` with zero network calls; a future WebSocket source can drop in behind `OrderUpdateSource`.
+
+
 
 

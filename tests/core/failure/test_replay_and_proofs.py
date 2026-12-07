@@ -347,9 +347,9 @@ def test_architecture_only_order_manager_calls_venue_place_cancel() -> None:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in ("place", "cancel"):
+                if node.func.attr in ("place", "modify", "cancel"):
                     recv = ast.unparse(node.func.value).lower()
-                    # Check receivers referencing a venue directly (venue.place / venue.cancel)
+                    # Check receivers referencing a venue directly (place/modify/cancel)
                     if "venue" in recv:
                         violations.append(f"{path}:{node.lineno} -> {recv}.{node.func.attr}()")
 

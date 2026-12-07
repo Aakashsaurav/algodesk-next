@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import typer
 
-from algodesk.api import InstrumentId, resolve_secret_ref
+from algodesk.api import ConfigError, InstrumentId, resolve_secret_ref
 from algodesk.api.kinds import Mode
 from algodesk.cli.common import _open_rt, format_table, handle_cli_errors
 from algodesk.cli.secrets import _resolve_secrets_provider
@@ -53,6 +56,136 @@ def login_upstox(
                 typer.echo("Successfully authenticated with Upstox! Access token stored.")
 
 
+def _load_zerodha_auth_flow(rt: Any, p_ctx: Any) -> Any:
+    """Load ZerodhaAuthFlow from plugins/venues/zerodha without loading the order-capable plugin."""
+    info = rt.plugins.info("venue", "zerodha")
+    pkg_name = "_algodesk_zerodha_auth_pkg"
+    if pkg_name not in sys.modules:
+        pkg_spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            str(info.directory / "__init__.py")
+            if (info.directory / "__init__.py").is_file()
+            else None,
+            submodule_search_locations=[str(info.directory)],
+        )
+        if pkg_spec is None:
+            raise ConfigError(
+                what="Failed to locate Zerodha venue package for auth",
+                where="cli.login_zerodha",
+                fix="Ensure plugins/venues/zerodha exists",
+            )
+        pkg_mod = importlib.util.module_from_spec(pkg_spec)
+        pkg_mod.__path__ = [str(info.directory)]
+        sys.modules[pkg_name] = pkg_mod
+
+    for sub in ("config_schema", "auth"):
+        full_name = f"{pkg_name}.{sub}"
+        if full_name not in sys.modules:
+            sub_spec = importlib.util.spec_from_file_location(
+                full_name, str(info.directory / f"{sub}.py")
+            )
+            if sub_spec is None or sub_spec.loader is None:
+                raise ConfigError(
+                    what=f"Failed to load Zerodha {sub} module",
+                    where="cli.login_zerodha",
+                    fix=f"Ensure plugins/venues/zerodha/{sub}.py is valid",
+                )
+            sub_mod = importlib.util.module_from_spec(sub_spec)
+            sys.modules[full_name] = sub_mod
+            sub_spec.loader.exec_module(sub_mod)
+
+    cfg_cls = sys.modules[f"{pkg_name}.config_schema"].ZerodhaVenueConfig
+    auth_cls = sys.modules[f"{pkg_name}.auth"].ZerodhaAuthFlow
+    parse_fn = sys.modules[f"{pkg_name}.auth"].parse_manual_token_input
+    cfg = cfg_cls()
+    return auth_cls(cfg, p_ctx), parse_fn
+
+
+@login_app.command("zerodha")
+@handle_cli_errors
+def login_zerodha(
+    ctx: typer.Context,
+    manual: bool = typer.Option(False, "--manual", help="Force manual browser login URL flow"),
+    force: bool = typer.Option(
+        False, "--force", help="Force re-login even if today's token is valid"
+    ),
+    check_only: bool = typer.Option(
+        False,
+        "--check-only",
+        help="Login, verify profile/margins, and discard token without storing",
+    ),
+    revoke: bool = typer.Option(
+        False, "--revoke", help="Revoke the temporary session after --check-only"
+    ),
+    run: str | None = typer.Option(None, "--run", help="Run configuration name"),
+) -> None:
+    """Authenticate with Zerodha Kite Connect v3 via loopback capture or manual URL."""
+    with _open_rt(ctx, ensure=False) as rt:
+        sec_prov = _resolve_secrets_provider(rt, run=run)
+        p_ctx = build_context(
+            Mode.RESEARCH, run_id="login_zerodha", params=rt.params, secrets=sec_prov
+        )
+        auth_flow, parse_manual = _load_zerodha_auth_flow(rt, p_ctx)
+        storage_mode = auth_flow.token_storage_mode()
+
+        if not check_only and storage_mode == "none":
+            raise ConfigError(
+                what="zerodha.token_storage is 'none'; storing access_token is disabled",
+                where="cli.login_zerodha",
+                fix=(
+                    "Pass --check-only to verify credentials without storing, or explicitly set "
+                    "zerodha.token_storage=day"
+                ),
+            )
+
+        if not check_only and not force:
+            valid_local, existing = auth_flow.is_stored_session_valid_locally()
+            if valid_local and existing is not None and existing.expires_at is not None:
+                exp_ist = existing.expires_at.astimezone(ZoneInfo("Asia/Kolkata"))
+                typer.echo(
+                    f"Already logged in until {exp_ist.strftime('%Y-%m-%d %H:%M IST')} "
+                    "(use --force to re-login)."
+                )
+                return
+
+        store_token = (not check_only) and (storage_mode == "day")
+        if manual:
+            req = auth_flow.begin()
+            typer.echo("Open the following URL in your browser to authorize AlgoDesk:")
+            typer.echo(f"\n  {req.url}\n")
+            raw_tok = typer.prompt("Paste redirected URL or bare request_token")
+            req_token = parse_manual(raw_tok, expected_state=req.state)
+            session = auth_flow.complete(req_token, store=store_token)
+        else:
+            typer.echo("Opening browser for Zerodha Kite login...")
+            try:
+                session = auth_flow.begin_auto(store=store_token)
+            except Exception as exc:
+                typer.echo(f"Automated flow failed ({exc}). Falling back to manual flow...")
+                req = auth_flow.begin()
+                typer.echo("Open the following URL in your browser to authorize AlgoDesk:")
+                typer.echo(f"\n  {req.url}\n")
+                raw_tok = typer.prompt("Paste redirected URL or bare request_token")
+                req_token = parse_manual(raw_tok, expected_state=req.state)
+                session = auth_flow.complete(req_token, store=store_token)
+
+        if check_only:
+            report = auth_flow.check_only_verify(session, revoke=revoke)
+            rev_note = "revoked" if report.revoked else "discarded locally (not stored)"
+            typer.echo(
+                f"Zerodha check-only OK: user={report.user_id} "
+                f"margins={'ok' if report.margins_available else 'empty'} ({rev_note})"
+            )
+            return
+
+        exp_str = (
+            session.expires_at.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M IST")
+            if session.expires_at
+            else "06:00 IST"
+        )
+        typer.echo(f"Successfully authenticated with Zerodha! Access token stored until {exp_str}.")
+
+
 @login_app.command("status")
 @handle_cli_errors
 def login_status(
@@ -62,7 +195,9 @@ def login_status(
     """Show authentication status and token validity for configured brokers."""
     with _open_rt(ctx, ensure=False) as rt:
         sec_prov = _resolve_secrets_provider(rt, run=run)
-        p_ctx = build_context(Mode.RESEARCH, run_id="login_status", secrets=sec_prov)
+        p_ctx = build_context(
+            Mode.RESEARCH, run_id="login_status", params=rt.params, secrets=sec_prov
+        )
         broker: Any = rt.plugins.create("broker", "upstox", config={}, ctx=p_ctx)
 
         headers = ["PROVIDER", "AUTH_TYPE", "CONFIGURED", "VALID", "EXPIRES"]
@@ -101,6 +236,24 @@ def login_status(
             rows.append(["upstox", "oauth", "yes", "valid" if valid else "invalid", exp_str])
         else:
             rows.append(["upstox", "oauth", "no", "-", "-"])
+
+        # Zerodha Kite v3 token check (never prints token)
+        try:
+            z_auth, _ = _load_zerodha_auth_flow(rt, p_ctx)
+            z_valid, z_sess = z_auth.is_stored_session_valid_locally()
+            if z_sess is not None:
+                z_exp = (
+                    z_sess.expires_at.astimezone(ZoneInfo("Asia/Kolkata")).strftime(
+                        "%Y-%m-%d %H:%M IST"
+                    )
+                    if z_sess.expires_at
+                    else "unknown"
+                )
+                rows.append(["zerodha", "kite_v3", "yes", "valid" if z_valid else "expired", z_exp])
+            else:
+                rows.append(["zerodha", "kite_v3", "no", "-", "-"])
+        except Exception:
+            rows.append(["zerodha", "kite_v3", "no", "-", "-"])
 
     typer.echo(format_table(headers, rows))
 

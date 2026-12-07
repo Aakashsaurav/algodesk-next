@@ -90,6 +90,11 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "control.rejected",
     "control.poll_error",
     "control.stale_dropped",
+    # Venue transport & auth events
+    "venue.request",
+    "venue.response",
+    "venue.resolve",
+    "venue.auth",
 }
 
 

@@ -16,7 +16,7 @@ Milestones M0–M5 are complete. AlgoDesk Next provides a layered core and plugi
 | M3 | Indicators and screens | Done |
 | M4 | Backtester and reports | Done |
 | M5 | Risk and control | Done |
-| M6 | Zerodha plugin and shadow | In progress (M6-1 done: `translator` kind & `translators/zerodha` Stage 1) |
+| M6 | Zerodha plugin and shadow | In progress (M6-1 translator & M6-2 `venues/zerodha` done; M6-3 recon/flatten next) |
 | M7 to M9 | Remote, extended paper, live | Planned |
 
 ## M4 & M5 Evidence
@@ -34,3 +34,7 @@ Milestones M0–M5 are complete. AlgoDesk Next provides a layered core and plugi
 3. Monitor and guard thresholds are `Proposed` until calibrated across more live sessions.
 4. MCX gold delay cause is not verified.
 5. A halted backtest stays halted by design (`swing_nohalt` is for unhalted research comparisons only).
+
+## Backlog
+- Extract shared loopback helper (consolidate the one-shot 127.0.0.1 redirect capture server duplicated between `brokers/upstox` and `venues/zerodha`).
+

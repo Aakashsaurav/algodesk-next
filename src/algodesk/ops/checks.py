@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import sys
 import tomllib
+import urllib.parse
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1062,6 +1064,192 @@ def _check_risk_state(runtime: Runtime) -> CheckResult:
     return CheckResult(ok=True, message="Risk state clear (no active blocks)")
 
 
+def _is_zerodha_token_storage_explicit_day(params: Any) -> bool:
+    """Return True if zerodha.token_storage == 'day' was explicitly set."""
+    if params is None:
+        return False
+    try:
+        val = str(params.get("zerodha.token_storage") or "none").strip().lower()
+    except Exception:
+        return False
+    if val != "day":
+        return False
+    overrides = getattr(params, "_overrides", None)
+    if isinstance(overrides, dict):
+        return any(k[0] == "zerodha.token_storage" for k in overrides)
+    return True
+
+
+def _check_zerodha_token(runtime: Runtime, *, run_mode: str = "research") -> CheckResult:
+    """Check Zerodha access token presence, expiry, and storage-mode safety."""
+    secrets = _resolve_doctor_secrets(runtime)
+    names: set[str] = set()
+    if secrets is not None and hasattr(secrets, "names"):
+        try:
+            names = set(secrets.names())
+        except Exception:
+            names = set()
+
+    has_tok = _has_secret(secrets, names, "zerodha_access_token")
+    storage = "none"
+    params_obj = getattr(runtime, "params", None)
+    if params_obj is not None:
+        try:
+            storage = str(params_obj.get("zerodha.token_storage") or "none").strip().lower()
+        except Exception:
+            storage = "none"
+
+    is_live = run_mode == "live"
+    if not has_tok:
+        sev = Severity.CRITICAL if is_live else Severity.WARNING
+        msg = (
+            "Zerodha access token missing in live mode"
+            if is_live
+            else "Zerodha access token not configured (non-live mode)"
+        )
+        fix = (
+            "Run 'algodesk login zerodha'"
+            if is_live
+            else "Run 'algodesk login zerodha --check-only' to verify credentials"
+        )
+        return CheckResult(ok=False, severity=sev, message=msg, fix=fix)
+
+    exp_raw = ""
+    if secrets is not None:
+        try:
+            exp_raw = str(secrets.get("zerodha_access_token_expires") or "")
+        except Exception:
+            exp_raw = ""
+
+    hours_left: float | None = None
+    expired = False
+    if exp_raw:
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            delta_s = (exp_dt - datetime.now(UTC)).total_seconds()
+            hours_left = delta_s / 3600.0
+            expired = delta_s <= 0
+        except Exception:
+            expired = True
+    else:
+        expired = True
+
+    if expired:
+        sev = Severity.CRITICAL if is_live else Severity.WARNING
+        return CheckResult(
+            ok=False,
+            severity=sev,
+            message="Zerodha access token expired or missing expiry",
+            fix="Run 'algodesk login zerodha' to refresh token",
+        )
+
+    assert hours_left is not None
+    if not is_live:
+        if storage == "none":
+            return CheckResult(
+                ok=False,
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Zerodha order-capable token stored on non-live machine with "
+                    f"zerodha.token_storage=none ({hours_left:.1f}h left)"
+                ),
+                fix="Delete zerodha_access_token or set zerodha.token_storage=day explicitly",
+            )
+        return CheckResult(
+            ok=False,
+            severity=Severity.WARNING,
+            message=(
+                f"Zerodha order-capable token present on non-live machine "
+                f"(token_storage=day, {hours_left:.1f}h left)"
+            ),
+            fix="Ensure home IP is not whitelisted in Zerodha developer console",
+        )
+
+    return CheckResult(
+        ok=True,
+        message=f"Zerodha token valid ({hours_left:.1f}h left)",
+    )
+
+
+def _check_zerodha_redirect(runtime: Runtime) -> CheckResult:
+    """Validate zerodha.redirect_uri and check that its loopback port is free."""
+    uri = "http://127.0.0.1:5010/"
+    params_obj = getattr(runtime, "params", None)
+    if params_obj is not None:
+        try:
+            uri = str(params_obj.get("zerodha.redirect_uri") or uri)
+        except Exception:
+            pass
+    parsed = urllib.parse.urlparse(uri.strip())
+    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
+        return CheckResult(
+            ok=False,
+            severity=Severity.CRITICAL,
+            message=f"Invalid zerodha.redirect_uri '{uri}': must be http://127.0.0.1:<port>/",
+            fix="Set zerodha.redirect_uri to http://127.0.0.1:5010/",
+        )
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None or port == 80:
+        return CheckResult(
+            ok=False,
+            severity=Severity.CRITICAL,
+            message=f"Invalid zerodha.redirect_uri port ({port}) in '{uri}'",
+            fix="Use an explicit non-80 port such as http://127.0.0.1:5010/",
+        )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            return CheckResult(
+                ok=False,
+                severity=Severity.WARNING,
+                message=f"Zerodha redirect URI '{uri}' valid, but port {port} is busy ({exc})",
+                fix=f"Free port {port} or use 'algodesk login zerodha --manual'",
+            )
+    return CheckResult(
+        ok=True,
+        message=f"Zerodha redirect URI '{uri}' valid and port {port} is free",
+    )
+
+
+def _check_paper_credentials(runtime: Runtime) -> CheckResult:
+    """Verify no order-capable credentials are active in paper/backtest."""
+    secrets = _resolve_doctor_secrets(runtime)
+    names: set[str] = set()
+    if secrets is not None and hasattr(secrets, "names"):
+        try:
+            names = set(secrets.names())
+        except Exception:
+            names = set()
+    if _has_secret(secrets, names, "zerodha_access_token"):
+        if _is_zerodha_token_storage_explicit_day(getattr(runtime, "params", None)):
+            return CheckResult(
+                ok=True,
+                message=(
+                    "No blocking order-capable credentials in paper "
+                    "(zerodha_access_token ignored: zerodha.token_storage=day explicitly set)"
+                ),
+            )
+        return CheckResult(
+            ok=False,
+            severity=Severity.CRITICAL,
+            message=(
+                "Order-capable credential 'zerodha_access_token' present in paper/backtest "
+                "without explicit zerodha.token_storage=day"
+            ),
+            fix="Delete zerodha_access_token or explicitly set zerodha.token_storage=day",
+        )
+    return CheckResult(
+        ok=True,
+        message="No order-capable credentials present in paper/backtest",
+    )
+
+
 def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
     """Build all diagnostic doctor checks for the platform runtime (read-only)."""
     from algodesk.ops.power import check_power
@@ -1084,6 +1272,20 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
     checks.extend(registry_doctor_checks(runtime.plugins))
     checks.extend(_build_journal_and_disk_checks(runtime))
     checks.extend(_build_data_doctor_checks(runtime))
+    checks.append(
+        DoctorCheck(
+            id="zerodha.token",
+            severity=Severity.WARNING,
+            run=lambda: _check_zerodha_token(runtime, run_mode="research"),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            id="zerodha.redirect",
+            severity=Severity.WARNING,
+            run=lambda: _check_zerodha_redirect(runtime),
+        )
+    )
     return checks
 
 
@@ -1278,6 +1480,29 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
                 run=_check_paper_safety,
             )
         )
+        checks.append(
+            DoctorCheck(
+                id="run.safety.no_order_capable_credentials",
+                severity=Severity.CRITICAL,
+                run=lambda: _check_paper_credentials(runtime),
+            )
+        )
+
+    mode_str = str(run_mode or "research")
+    checks.append(
+        DoctorCheck(
+            id="zerodha.token",
+            severity=Severity.CRITICAL if mode_str == "live" else Severity.WARNING,
+            run=lambda: _check_zerodha_token(runtime, run_mode=mode_str),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            id="zerodha.redirect",
+            severity=Severity.WARNING,
+            run=lambda: _check_zerodha_redirect(runtime),
+        )
+    )
 
     def _check_plugins_conformance() -> CheckResult:
         from algodesk.registry import get_run_config_plugins

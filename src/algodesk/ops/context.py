@@ -112,6 +112,9 @@ def build_context(
     journal: JournalWriter | None = None,
     secrets: SecretReader | None = None,
     scrubber: Scrubber | None = None,
+    state_dir: Any = None,
+    rate_limiter: Any = None,
+    on_auth_lost: Any = None,
 ) -> PluginContext:
     """Build a PluginContext with mode and services, defaulting to null implementations."""
     if scrubber is None:
@@ -123,12 +126,43 @@ def build_context(
 
     raw_secrets = secrets if secrets is not None else DenySecrets()
     wrapped_secrets = ScrubbingSecretReader(raw_secrets, scrubber)
+    eff_params = params if params is not None else EmptyParamReader()
+    eff_journal = journal if journal is not None else NullJournal()
+
+    limiter_obj = rate_limiter
+    if limiter_obj is None and mode == Mode.LIVE:
+        from algodesk.data.limiter import RateLimiter
+
+        limiter_obj = RateLimiter(params=eff_params, journal=eff_journal)
+
+    auth_lost_cb = on_auth_lost
+    if auth_lost_cb is None and state_dir is not None:
+        from pathlib import Path
+
+        def _default_on_auth_lost(reason: str, _exc: Any = None) -> None:
+            from algodesk.risk.state import ResetRule, RiskState, Scope, TripAction, TripPolicy
+
+            rs = RiskState(state_file=Path(state_dir) / "risk_state.json")
+            rs.add_block(
+                policy=TripPolicy(
+                    action=TripAction.BLOCK_ENTRIES,
+                    scope=Scope.GLOBAL,
+                    reset=ResetRule.MANUAL,
+                ),
+                rule="venue.auth_lost",
+                reason=reason,
+            )
+
+        auth_lost_cb = _default_on_auth_lost
 
     return PluginContext(
         mode=mode,
         run_id=run_id,
-        params=params if params is not None else EmptyParamReader(),
-        journal=journal if journal is not None else NullJournal(),
+        params=eff_params,
+        journal=eff_journal,
         secrets=wrapped_secrets,
         scrubber=scrubber,
+        rate_limiter=limiter_obj,
+        state_dir=state_dir,
+        on_auth_lost=auth_lost_cb,
     )

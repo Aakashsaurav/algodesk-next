@@ -58,6 +58,13 @@ ALLOWED_NON_PARAM_NAMES = {
     "control.rejected": "Journal event type for rejected Telegram control command",
     "control.stale_dropped": "Journal event type for dropped stale Telegram command",
     "control.telegram": "Doctor diagnostic check ID for Telegram control readiness",
+    "requires.translator": "Plugin manifest dependency key for translator injection",
+    "run.safety.no_order_capable_credentials": (
+        "Doctor check ID for paper/backtest credential isolation"
+    ),
+    "venue.auth": "Journal event kind for venue authentication state changes",
+    "zerodha.redirect": "Doctor diagnostic check ID for Zerodha redirect URI and port",
+    "zerodha.token": "Doctor diagnostic check ID for Zerodha access token state",
     "manual.pause": "Risk state block rule name for manual Telegram pause",
     "registry.snapshot": "Journal event type for registry snapshot",
     "instruments.loaded": "Journal event type for instruments loaded",

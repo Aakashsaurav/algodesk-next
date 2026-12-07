@@ -85,3 +85,9 @@ class PluginContext:
     journal: JournalWriter
     secrets: SecretReader
     scrubber: Any = None
+    translator: Any = None
+    rate_limiter: Any = None
+    state_dir: Any = None
+    http_transport: Any = None
+    on_auth_lost: Any = None
+    on_alert: Any = None

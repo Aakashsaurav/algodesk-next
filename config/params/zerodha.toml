@@ -1,4 +1,4 @@
-# Zerodha translator parameters (Stage 1)
+# Zerodha translator and venue parameters
 
 [[param]]
 name = "zerodha.market_protection"
@@ -19,4 +19,179 @@ default = false
 scope = "global"
 tighten = "none"
 description = "Proposed: whether IOC validity is permitted on MCX (to re-check against Kite Connect docs)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.redirect_uri"
+type = "str"
+default = "http://127.0.0.1:5010/"
+scope = "global"
+tighten = "none"
+description = "Local redirect URI registered in Kite Connect developer console for login callback"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.login_timeout_s"
+type = "int"
+default = 180
+min = 10
+max = 600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Proposed: timeout in seconds for automatic browser-based Kite login callback"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.token_storage"
+type = "enum"
+default = "none"
+choices = ["none", "day"]
+scope = "global"
+tighten = "none"
+description = "Zerodha access token persistence mode: none (default, --check-only only) or day (until 06:00 IST)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.orders_per_second"
+type = "int"
+default = 8
+min = 1
+max = 10
+unit = "req/s"
+scope = "global"
+tighten = "down"
+description = "Proposed: self-imposed Zerodha order placement/modification/cancel rate limit per second (verified 10)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.orders_per_minute"
+type = "int"
+default = 300
+min = 1
+max = 400
+unit = "req/min"
+scope = "global"
+tighten = "down"
+description = "Proposed: self-imposed Zerodha order rate limit per minute (verified 400)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.orders_per_day"
+type = "int"
+default = 4000
+min = 1
+max = 5000
+unit = "orders/day"
+scope = "global"
+tighten = "down"
+description = "Proposed: self-imposed Zerodha daily order limit (verified 5000)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.other_per_second"
+type = "int"
+default = 8
+min = 1
+max = 10
+unit = "req/s"
+scope = "global"
+tighten = "down"
+description = "Proposed: self-imposed Zerodha non-order REST request rate limit per second (verified 10)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.modifications_per_order"
+type = "int"
+default = 20
+min = 1
+max = 25
+unit = "mods"
+scope = "global"
+tighten = "down"
+description = "Proposed: maximum modifications per order before refusing locally (verified 25)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.request_timeout_s"
+type = "float"
+default = 10.0
+min = 1.0
+max = 60.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "HTTP request timeout in seconds for Kite Connect REST API calls"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.backoff_base_s"
+type = "float"
+default = 1.0
+min = 0.1
+max = 30.0
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Base backoff duration in seconds on HTTP 429 rate-limit responses"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.backoff_max_s"
+type = "float"
+default = 30.0
+min = 1.0
+max = 300.0
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Maximum backoff duration in seconds on HTTP 429 rate-limit responses"
+owner = "zerodha"
+
+[[param]]
+name = "venue.poll_interval_s"
+type = "float"
+default = 1.0
+min = 0.1
+max = 60.0
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Proposed: initial polling interval in seconds for GET /orders while orders are open"
+owner = "zerodha"
+
+[[param]]
+name = "venue.poll_max_interval_s"
+type = "float"
+default = 5.0
+min = 0.5
+max = 60.0
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Proposed: maximum adaptive polling interval in seconds for GET /orders when unchanged"
+owner = "zerodha"
+
+[[param]]
+name = "venue.resolve_attempts"
+type = "int"
+default = 3
+min = 1
+max = 10
+unit = "attempts"
+scope = "global"
+tighten = "none"
+description = "Proposed: number of GET /orders lookup attempts to resolve an UNKNOWN place outcome"
+owner = "zerodha"
+
+[[param]]
+name = "venue.resolve_interval_s"
+type = "float"
+default = 2.0
+min = 0.2
+max = 30.0
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Proposed: interval in seconds between unknown-outcome resolution attempts"
 owner = "zerodha"
