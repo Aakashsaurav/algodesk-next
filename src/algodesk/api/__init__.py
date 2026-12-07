@@ -19,6 +19,7 @@ from algodesk.api.conformance import (
     screen_problems,
     secrets_problems,
     strategy_problems,
+    translator_problems,
     venue_problems,
 )
 from algodesk.api.errors import (
@@ -130,6 +131,21 @@ from algodesk.api.trading import (
     VenueEvent,
     VenueGrossFill,
     check_transition,
+)
+from algodesk.api.translator import (
+    AuthorisationRequired,
+    GeneralError,
+    HoldingError,
+    InputError,
+    MarginError,
+    NetworkError,
+    OrderError,
+    OrderTranslator,
+    RateLimited,
+    TokenError,
+    TranslationError,
+    VenueError,
+    WireRequest,
 )
 
 __all__ = [
@@ -268,5 +284,20 @@ __all__ = [
     "screen_problems",
     "secrets_problems",
     "strategy_problems",
+    "translator_problems",
     "venue_problems",
+    # translator
+    "AuthorisationRequired",
+    "GeneralError",
+    "HoldingError",
+    "InputError",
+    "MarginError",
+    "NetworkError",
+    "OrderError",
+    "OrderTranslator",
+    "RateLimited",
+    "TokenError",
+    "TranslationError",
+    "VenueError",
+    "WireRequest",
 ]

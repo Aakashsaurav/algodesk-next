@@ -1,0 +1,22 @@
+# Zerodha translator parameters (Stage 1)
+
+[[param]]
+name = "zerodha.market_protection"
+type = "int"
+default = -1
+min = -1
+max = 100
+unit = "percent"
+scope = "global"
+tighten = "none"
+description = "Kite Connect market_protection for MARKET and SL-M orders (-1 automatic, or 1 to 100)"
+owner = "zerodha"
+
+[[param]]
+name = "zerodha.mcx_ioc_allowed"
+type = "bool"
+default = false
+scope = "global"
+tighten = "none"
+description = "Proposed: whether IOC validity is permitted on MCX (to re-check against Kite Connect docs)"
+owner = "zerodha"

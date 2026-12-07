@@ -160,6 +160,7 @@ def _normalize_kind(folder: str) -> str:
         "models": "model",
         "reports": "report",
         "references": "reference",
+        "translators": "translator",
     }
     return mapping.get(folder, folder)
 

@@ -505,3 +505,13 @@ ADR-072 not used (numbering gap).
 - **Decision:** Close M5 based on the 83-test `tests/core/failure/` suite, AST venue-path proof, parameter bounds/loosening property proofs, replay equality proof (`equal: True`), and updated docs (`RISK.md`, `ARCHITECTURE.md`, `PRD.md` v2.12, `STATUS.md`, `RUNBOOK.md`). Added research-only `risk.swing_nohalt.*` (`drawdown_halt_pct = 100.0`).
 - **Constraints:** Halted `swing` runs remain honest baselines; M5 thresholds stay `Proposed` pending calibration; kill-switch exit flattening moves to M6.
 
+## ADR-107: Pure translator plugin kind and Zerodha Stage 1 translator (M6-1)
+- **Status:** Accepted (2026-12-07)
+- **Context:** Shadow mode and `venues/zerodha` both require the exact Kite Connect v3 wire format, status mapping, error mapping, and deterministic order tag scheme, while INV-1 forbids loading any `order_capable` plugin in `research`, `backtest`, or `paper` modes.
+- **Decision:**
+  1. Add pure plugin kind `translator` (`PluginKind.TRANSLATOR`, `order_capable = false` enforced by manifest validation) and `OrderTranslator` protocol (`build`, `parse_order`, `parse_trade`, `map_error`, `supports`), `WireRequest`, `TranslationError` (collecting all validation problems), and typed `VenueError` subclasses (`TokenError`, `MarginError`, `HoldingError`, `InputError`, `OrderError`, `NetworkError`, `RateLimited`, `AuthorisationRequired`, `GeneralError`) in `algodesk.api` (`API_VERSION` stays `1`).
+  2. Add `translator_problems()` conformance checks verifying AST purity (no network, socket, subprocess, or secrets imports), determinism, `NotSupported` on unsupported combinations, and fixture round-tripping, plus `algodesk new plugin translator <name>` scaffolding.
+  3. Implement `plugins/translators/zerodha` (Stage 1: `regular` variety, `MARKET`/`LIMIT`/`SL`/`SL-M`, `CNC`/`MIS`/`NRML`, `DAY`/`IOC`, `zerodha.market_protection` default `-1`, `zerodha.mcx_ioc_allowed` default `false`, derivative symbols strictly from `Instrument.broker_keys["zerodha"]`, fail-closed status map, and `A` + base-36 run + base-36 counter tags `<= 20` chars).
+- **Consequences:** Shadow mode can load `translators/zerodha` in `paper` without any network or credential capability; `venues/zerodha` (M6-2) will reuse the single wire-format implementation via the registry.
+
+

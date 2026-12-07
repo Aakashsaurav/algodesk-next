@@ -120,6 +120,13 @@ class PluginManifest(BaseModel):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _check_translator_not_order_capable(self) -> PluginManifest:
+        if self.kind == PluginKind.TRANSLATOR and self.order_capable:
+            msg = "translator plugins must have order_capable=False"
+            raise ValueError(msg)
+        return self
+
     # ------------------------------------------------------------------
     # Public methods
     # ------------------------------------------------------------------

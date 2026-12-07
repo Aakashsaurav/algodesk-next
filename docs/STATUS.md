@@ -16,7 +16,8 @@ Milestones M0–M5 are complete. AlgoDesk Next provides a layered core and plugi
 | M3 | Indicators and screens | Done |
 | M4 | Backtester and reports | Done |
 | M5 | Risk and control | Done |
-| M6 to M9 | Zerodha, remote, extended paper, live | Planned |
+| M6 | Zerodha plugin and shadow | In progress (M6-1 done: `translator` kind & `translators/zerodha` Stage 1) |
+| M7 to M9 | Remote, extended paper, live | Planned |
 
 ## M4 & M5 Evidence
 

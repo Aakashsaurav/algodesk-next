@@ -151,6 +151,17 @@ _VALID_TEMPLATES: dict[PluginKind, str] = {
         [limits.corporate_actions]
         requests_per_second = 1
     """,
+    PluginKind.TRANSLATOR: """
+        name = "test_translator"
+        kind = "translator"
+        version = "0.1.0"
+        api_version = 1
+        entry = "plugins.translators.test_tr:TestTr"
+        modes_allowed = ["research", "backtest", "paper", "live"]
+        order_capable = false
+        [capabilities]
+        market_orders = true
+    """,
 }
 
 

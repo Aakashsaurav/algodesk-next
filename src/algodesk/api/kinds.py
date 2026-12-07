@@ -25,6 +25,7 @@ class PluginKind(StrEnum):
     MODEL = "model"
     REPORT = "report"
     REFERENCE = "reference"
+    TRANSLATOR = "translator"
 
 
 class Mode(StrEnum):

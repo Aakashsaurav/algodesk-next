@@ -1,0 +1,44 @@
+name = "zerodha"
+kind = "translator"
+version = "0.1.0"
+api_version = 1
+entry = "plugin:ZerodhaTranslator"
+modes_allowed = ["research", "backtest", "paper", "live"]
+order_capable = false
+verified_on = "2026-12-06"
+sources = [
+  "https://kite.trade/docs/connect/v3/orders/",
+  "https://kite.trade/docs/connect/v3/user/",
+  "https://kite.trade/docs/connect/v3/exceptions/",
+  "https://kite.trade/docs/connect/v3/postbacks/",
+  "https://kite.trade/docs/connect/v3/portfolio/",
+]
+
+[limits]
+orders_per_second = 10
+orders_per_minute = 400
+orders_per_day = 5000
+modifications_per_order = 25
+
+[capabilities]
+# Stage 1 (verified 2026-12-06)
+market_orders = true
+limit_orders = true
+stop_orders = true
+stop_market_orders = true
+validity_day = true
+validity_ioc = true
+product_cnc = true
+product_mis = true
+product_nrml = true
+
+# Stage 2 (deferred)
+validity_ttl = false        # Stage 2
+iceberg_orders = false      # Stage 2
+cover_orders = false        # Stage 2
+amo_orders = false          # Stage 2
+auction_orders = false      # Stage 2
+gtt_orders = false          # Stage 2
+bracket_orders = false      # Stage 2
+autoslice = false           # Stage 2
+product_mtf = false         # Stage 2

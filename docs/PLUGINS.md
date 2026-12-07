@@ -22,6 +22,7 @@ Plugins implement domain protocols defined in `algodesk.api.protocols` (re-expor
 | `notifier` | `Notifier` | Operational messaging and alerts (`send`) |
 | `calendar` | `Calendar` | Trading days, sessions, holidays, and special sessions |
 | `secrets` | `SecretsProvider` | Secret resolution (`get`, `names`) |
+| `translator` | `OrderTranslator` | Pure neutral-to-broker wire request, status, and error mapping |
 | `transport` | Transport interface | Low-level network connections |
 
 ## Shipped Plugins
@@ -41,6 +42,7 @@ Plugins implement domain protocols defined in `algodesk.api.protocols` (re-expor
 | `strategies/sma_cross` | `strategy` | `signals`, `lifecycle`, `intraday_exit`, `daily_1d` | Demo dual-SMA crossover strategy (`research`, `backtest`, `paper`; `verified_on = 2026-10-27`) exercising bar processing, warmup, exit timers, stop-loss, and daily `1d` CNC execution. |
 | `strategies/screen_rotation` | `strategy` | `screen_rotation`, `rebalances`, `daily_1d`, `ranking` | Long-only screen rotation strategy (`research`, `backtest`; `verified_on = 2026-11-21`): evaluates `ctx.screen()` point-in-time every `rebalance_every` sessions, executes two-step rebalance (sell departing at close, buy top `top_n` from freed cash on next bar), and logs `rebalances.csv`. |
 | `notifiers/telegram` | `notifier` | `alerts`, `heartbeats`, `rate_limiting` | Asynchronous Telegram operational notifier with leaky-bucket rate limiting, circuit breaking, and retry jitter. |
+| `translators/zerodha` | `translator` | `market_orders`, `limit_orders`, `stop_orders`, `stop_market_orders`, `validity_day`, `validity_ioc`, `product_cnc`, `product_mis`, `product_nrml` | Pure Stage 1 Kite Connect v3 wire-format translator (`order_capable = false`, `verified_on = 2026-12-06`): request builder, fail-closed order/trade parser, typed error map, and `<= 20`-char base-36 tags. |
 
 ## Manifest (`plugin.toml`)
 

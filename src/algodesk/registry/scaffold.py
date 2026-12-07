@@ -21,6 +21,10 @@ def _write_scaffold_files(target_dir: Path, k: str, name: str, class_name: str) 
             "[limits.corporate_actions]\n"
             "requests_per_second = 1\n"
         )
+    elif k == "translator":
+        extra_manifest = (
+            '\nmodes_allowed = ["research", "backtest", "paper", "live"]\norder_capable = false\n'
+        )
 
     manifest_content = (
         f'name = "{name}"\n'
@@ -133,6 +137,59 @@ def _write_scaffold_files(target_dir: Path, k: str, name: str, class_name: str) 
             "        return []\n"
         )
         extra_imports = "from typing import Any\n"
+    elif k == "translator":
+        stubs = (
+            "    def build(self, spec: Any, client_ref: str, instrument: Any) -> WireRequest:\n"
+            "        if not self.supports(spec.type, spec.validity, spec.product):\n"
+            "            raise NotSupported(\n"
+            "                what=f'Unsupported order type {spec.type}',\n"
+            f"                where='translators/{name}',\n"
+            "                fix='Use a supported order type',\n"
+            "            )\n"
+            "        return WireRequest(\n"
+            "            method='POST', path='/orders', form={'client_ref': client_ref}\n"
+            "        )\n\n"
+            "    def parse_order(self, payload: Mapping[str, Any]) -> VenueEvent:\n"
+            "        return VenueEvent(\n"
+            "            kind='unknown',\n"
+            "            client_ref=str(payload.get('tag') or 'unknown'),\n"
+            "            ts=datetime.now(UTC),\n"
+            "        )\n\n"
+            "    def parse_trade(self, payload: Mapping[str, Any]) -> Fill:\n"
+            "        return Fill(\n"
+            "            fill_id=str(payload['trade_id']),\n"
+            "            client_ref=str(payload.get('tag') or 'unknown'),\n"
+            "            qty=int(payload['quantity']),\n"
+            "            price=Decimal(str(payload['average_price'])),\n"
+            "            ts=datetime.now(UTC),\n"
+            "        )\n\n"
+            "    def map_error(self, http_status: int, body: Any) -> VenueError:\n"
+            "        return GeneralError(\n"
+            "            what=str(body),\n"
+            f"            where='translators/{name}',\n"
+            "            fix='Check broker status',\n"
+            "            http_status=http_status,\n"
+            "        )\n\n"
+            "    def supports(\n"
+            "        self,\n"
+            "        order_type: Any,\n"
+            "        validity: Any = None,\n"
+            "        product: Any = None,\n"
+            "    ) -> bool:\n"
+            "        if validity is None and product is None and isinstance(order_type, str):\n"
+            "            if order_type in self.manifest.capabilities:\n"
+            "                return super().supports(order_type)\n"
+            "        return str(order_type) == 'MARKET'\n"
+        )
+        extra_imports = (
+            "from collections.abc import Mapping\n"
+            "from datetime import UTC, datetime\n"
+            "from decimal import Decimal\n"
+            "from typing import Any\n"
+            "from algodesk.api.errors import NotSupported\n"
+            "from algodesk.api.trading import Fill, VenueEvent\n"
+            "from algodesk.api.translator import GeneralError, VenueError, WireRequest\n"
+        )
 
     plugin_code = (
         f'"""{name} {k} plugin implementation."""\n\n'
@@ -145,14 +202,15 @@ def _write_scaffold_files(target_dir: Path, k: str, name: str, class_name: str) 
     )
     (target_dir / "plugin.py").write_text(plugin_code, encoding="utf-8")
 
-    if k == "screen":
+    if k in ("screen", "translator"):
+        fn_name = "screen_problems" if k == "screen" else "translator_problems"
         test_code = (
-            f'"""Tests for {name} screen plugin."""\n\n'
-            f"from algodesk.api.conformance import screen_problems\n"
-            f"from algodesk.api.manifest import parse_manifest\n"
+            f'"""Tests for {name} {k} plugin."""\n\n'
             f"from pathlib import Path\n"
             f"import importlib.util\n"
-            f"import tomllib\n\n"
+            f"import tomllib\n"
+            f"from algodesk.api.conformance import {fn_name}\n"
+            f"from algodesk.api.manifest import parse_manifest\n\n"
             f"def test_{name}_conformance() -> None:\n"
             f"    p_dir = Path(__file__).parent.parent\n"
             f"    p_toml = p_dir / 'plugin.toml'\n"
@@ -165,8 +223,8 @@ def _write_scaffold_files(target_dir: Path, k: str, name: str, class_name: str) 
             f"    mod = importlib.util.module_from_spec(spec)\n"
             f"    spec.loader.exec_module(mod)\n"
             f"    cls = getattr(mod, '{class_name}')\n"
-            f"    plugin = cls(manifest=manifest)\n"
-            f"    problems = screen_problems(plugin)\n"
+            f"    plugin = cls(manifest=manifest, config={{}}, ctx=None)\n"
+            f"    problems = {fn_name}(plugin)\n"
             f"    assert not problems, f'Conformance problems: {{problems}}'\n"
         )
     else:

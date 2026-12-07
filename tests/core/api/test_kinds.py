@@ -19,6 +19,7 @@ _EXPECTED_KINDS = [
     "model",
     "report",
     "reference",
+    "translator",
 ]
 
 _EXPECTED_MODES = ["research", "backtest", "paper", "live"]
@@ -29,7 +30,7 @@ def test_api_version_is_one() -> None:
 
 
 def test_plugin_kind_count() -> None:
-    assert len(PluginKind) == 14
+    assert len(PluginKind) == 15
 
 
 def test_plugin_kind_values() -> None:

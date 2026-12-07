@@ -671,6 +671,161 @@ def screen_problems(obj: Any) -> list[str]:
     return problems
 
 
+_FORBIDDEN_TRANSLATOR_MODULES = frozenset(
+    {
+        "socket",
+        "subprocess",
+        "httpx",
+        "requests",
+        "urllib",
+        "aiohttp",
+        "http",
+        "ssl",
+        "ftplib",
+        "smtplib",
+        "telnetlib",
+        "xmlrpc",
+        "secrets",
+        "keyring",
+    }
+)
+
+
+def _translator_ast_problems(obj: Any) -> list[str]:
+    problems: list[str] = []
+    try:
+        src_file = inspect.getsourcefile(type(obj))
+    except Exception:
+        src_file = None
+    if not src_file:
+        return problems
+
+    pkg_dir = Path(src_file).resolve().parent
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if "tests" in py_file.parts or "__pycache__" in py_file.parts:
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        except Exception as exc:
+            problems.append(f"Failed to parse AST of {py_file.name}: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top in _FORBIDDEN_TRANSLATOR_MODULES or alias.name.startswith(
+                        "algodesk.secrets"
+                    ):
+                        problems.append(
+                            f"Forbidden import '{alias.name}' in pure translator ({py_file.name})"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".", 1)[0]
+                if top in _FORBIDDEN_TRANSLATOR_MODULES or (
+                    node.module.startswith("algodesk.")
+                    and not node.module.startswith("algodesk.api")
+                ):
+                    problems.append(
+                        f"Forbidden import from '{node.module}' in pure translator ({py_file.name})"
+                    )
+    return problems
+
+
+def translator_problems(obj: Any) -> list[str]:
+    """Verify OrderTranslator protocol conformance, purity, determinism, and fixtures."""
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from algodesk.api.market import Instrument
+    from algodesk.api.trading import Fill, OrderSpec, OrderType, Product, Side, Validity, VenueEvent
+    from algodesk.api.translator import VenueError, WireRequest
+
+    problems = _check_methods(
+        obj,
+        ["build", "parse_order", "parse_trade", "map_error", "supports"],
+        "OrderTranslator",
+    )
+
+    manifest = getattr(obj, "manifest", None)
+    if manifest is not None and getattr(manifest, "order_capable", False):
+        problems.append("Translator plugin must have order_capable=False")
+
+    problems.extend(_translator_ast_problems(obj))
+    if problems:
+        return problems
+
+    inst = Instrument(
+        exchange="NSE",
+        segment="EQ",
+        symbol="SBIN",
+        lot_size=1,
+        tick_size=Decimal("0.05"),
+    )
+    if obj.supports(OrderType.MARKET, Validity.DAY, Product.CNC):
+        spec = OrderSpec(
+            instrument=inst.id,
+            side=Side.BUY,
+            qty=1,
+            type=OrderType.MARKET,
+            product=Product.CNC,
+            validity=Validity.DAY,
+        )
+        try:
+            r1 = obj.build(spec, "conf-1", inst)
+            r2 = obj.build(spec, "conf-1", inst)
+            if not isinstance(r1, WireRequest):
+                problems.append(f"build() must return WireRequest, got {type(r1).__name__}")
+            elif r1 != r2:
+                problems.append("build() is not deterministic across identical calls")
+        except Exception as exc:
+            problems.append(f"build() failed on supported MARKET/DAY/CNC order: {exc}")
+
+    # Unsupported combination must raise NotSupported
+    unsupported_spec = SimpleNamespace(
+        instrument=inst.id,
+        side=Side.BUY,
+        qty=1,
+        type="__UNSUPPORTED_ORDER_TYPE__",
+        price=None,
+        trigger_price=None,
+        product=Product.CNC,
+        validity=Validity.DAY,
+        tag="",
+        extensions={},
+    )
+    try:
+        obj.build(unsupported_spec, "conf-unsup", inst)
+        problems.append("build() did not raise NotSupported for unsupported order type")
+    except NotSupported:
+        pass
+    except Exception as exc:
+        problems.append(f"build() raised {type(exc).__name__} instead of NotSupported: {exc}")
+
+    # Round-trip own fixtures if exposed
+    fixtures_fn = getattr(obj, "conformance_fixtures", None)
+    if callable(fixtures_fn):
+        try:
+            fx = fixtures_fn()
+            for item in fx.get("orders", []):
+                ev = obj.parse_order(item)
+                if not isinstance(ev, VenueEvent):
+                    problems.append(
+                        f"parse_order() must return VenueEvent, got {type(ev).__name__}"
+                    )
+            for item in fx.get("trades", []):
+                fill = obj.parse_trade(item)
+                if not isinstance(fill, Fill):
+                    problems.append(f"parse_trade() must return Fill, got {type(fill).__name__}")
+            for status, body in fx.get("errors", []):
+                err = obj.map_error(status, body)
+                if not isinstance(err, VenueError):
+                    problems.append(f"map_error() must return VenueError, got {type(err).__name__}")
+        except Exception as exc:
+            problems.append(f"Fixture round-trip failed: {exc}")
+
+    return problems
+
+
 def kind_problems(plugin: Any) -> list[str]:
     """Dispatch plugin conformance verification based on manifest.kind."""
     if not hasattr(plugin, "manifest"):
@@ -706,6 +861,8 @@ def kind_problems(plugin: Any) -> list[str]:
         return clock_problems(plugin)
     if kind_str == "reference":
         return reference_problems(plugin)
+    if kind_str == "translator":
+        return translator_problems(plugin)
 
     return []
 

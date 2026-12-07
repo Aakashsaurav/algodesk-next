@@ -440,6 +440,12 @@ class VenueEvent:
     venue_fill_id: str | None = None
     qty: int = 0
     price: Decimal = Decimal("0.00")
+    state: OrderState | None = None
+    modify_pending: bool = False
+    cancelled_qty: int = 0
+    filled_qty: int = 0
+    pending_qty: int = 0
+    avg_price: Decimal = Decimal("0.00")
 
     def __post_init__(self) -> None:
         if not self.client_ref:
