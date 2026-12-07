@@ -58,8 +58,8 @@ Configured in `config/params/risk_monitors.toml`, `config/params/runtime.toml`, 
 | `order_rate` | `global` | `block_entries` | `auto` | Profile `max_orders_per_minute` (`20`), `window = 60 s`, `clear = 60 s` | Proposed |
 | `unfilled_order` (MARKET) | `instrument` | `warn` (+OMS cancel) | `auto` | `warn = 30 s`, `cancel = 120 s` (late fills still applied) | Proposed |
 | `oversell_guard` | `instrument` | `block_entries` (reject) | N/A | Reject SELL exceeding `held_qty - pending_sell_qty` | Verified |
-| `stale_receive` | `instrument` | `block_entries` | `auto` | NSE `5.0 s`, MCX `90.0 s`, default `5.0 s`, `clear = 15 s` | Proposed |
-| `stale_exchange` | `global`/`instrument` | `warn` | `auto` | NSE `4.0 s`, MCX `235.0 s`, default `4.0 s`, `clear = 30 s` | Proposed |
+| `stale_receive` | `instrument` | `block_entries` | `auto` | Transient NSE `5.0 s` / MCX `90.0 s` (stats only); sustained `30.0 s` / `120.0 s` (`Proposed`), `clear = 15 s` | Proposed |
+| `stale_exchange` | `instrument` | `warn` | `auto` | Per-tick `recv - exch`: NSE `4.0 s`, MCX `235.0 s`, default `4.0 s`, `min_ticks = 3` (`Proposed`), `clear = 30 s` | Proposed |
 | `feed_delay_p95` | `global` | `warn` | `auto` | Rolling `300 s`, NSE `4.0 s`, MCX `235.0 s`, `clear = 60 s` | Proposed |
 | `suspension` | `global` | `block_entries` | `auto` | Wall/mono jump `> 30.0 s`, `clear = 30 s` after ticks resume | Proposed |
 | `strategy_errors` | `strategy` | `block_entries` | `manual` | `strategy.max_consecutive_errors = 3` | Proposed |
@@ -81,6 +81,7 @@ Configured via `config/params/control.toml` (`control.enabled = true`, `control.
 - **Stale commands**: Commands older than `max_command_age_seconds` are dropped and logged.
 - **Commands**: `/status`, `/positions`, `/report`, `/pause [strategy]`, `/resume [strategy]` (requires `/confirm` within `confirm_seconds`; clears `manual.pause` only), `/killswitch on`, `/param show <prefix>`, `/param set <name> <value>` (tighten only; loosening refused).
 - **Non-blocking**: Telegram delivery failures and poll timeouts never block order routing or strategy execution.
+- **Alerting & digest**: `warn`-level guards buffer into a periodic digest every `risk.digest_minutes` (`15 min`, `Proposed`); `block_entries` and `kill` transitions send immediately, rate-limited per `(rule, instrument)` by `risk.alert_cooldown_seconds` (`60 s`, `Proposed`).
 - **CLI-only**: Parameter loosening and clearing the kill-switch (`algodesk killswitch off`) are refused over Telegram.
 
 ## Known Limits

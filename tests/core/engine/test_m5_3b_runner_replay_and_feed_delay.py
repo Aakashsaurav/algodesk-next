@@ -713,7 +713,7 @@ def test_replay_equality_with_injected_killswitch_on_mid_session(
         paper_dir = asyncio.run(runner.run())
 
     p_metrics = json.loads((paper_dir / "metrics.json").read_text(encoding="utf-8"))
-    assert p_metrics["stop_reason"] == "kill switch"
+    assert p_metrics["stop_reason"] == "kill switch (operator)"
     assert p_metrics["kill_switch_rule"] == "telegram.killswitch"
 
     replay_polls = 0

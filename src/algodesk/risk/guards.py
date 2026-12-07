@@ -80,6 +80,11 @@ class HealthGuards:
         self._last_alert_ts: dict[tuple[str, str, str], datetime] = {}
         self._suspend_active: bool = False
         self._ticks_resumed_at: datetime | None = None
+        self._stale_exchange_streak: dict[str, int] = {}
+        self._in_transient_rx: set[str] = set()
+        self._transient_rx_counts: dict[str, int] = {}
+        self._warn_digest_counts: dict[tuple[str, str], int] = {}
+        self._last_digest_ts: datetime | None = None
 
     def _get_param(self, key: str, default: Any = None) -> Any:
         if hasattr(self.params, "get"):
@@ -116,6 +121,20 @@ class HealthGuards:
             val = self._get_param(f"risk.monitor.{guard_name}.default_seconds", default)
         return float(val) if val is not None else default
 
+    def _sustained_receive_limit(self, exchange: str) -> float:
+        if exchange == "mcx":
+            val = self._get_param("risk.monitor.stale_receive.sustained_mcx_seconds", None)
+            if val is not None:
+                return float(val)
+            val = self._get_param("risk.monitor.stale_receive.sustained_seconds", None)
+            return float(val) if val is not None else 120.0
+        val = self._get_param("risk.monitor.stale_receive.sustained_seconds", None)
+        return float(val) if val is not None else 30.0
+
+    def transient_receive_counts(self) -> dict[str, int]:
+        """Return per-instrument count of transient stale_receive gaps (below sustained)."""
+        return dict(self._transient_rx_counts)
+
     def _journal_guard(self, kind: str, payload: dict[str, Any]) -> None:
         if self.journal is not None and hasattr(self.journal, "append"):
             try:
@@ -126,20 +145,73 @@ class HealthGuards:
     def _send_transition_alert(
         self, rule: str, target: str, phase: str, action: str, message: str, now_dt: datetime
     ) -> None:
+        if action == TripAction.WARN.value:
+            if phase == "start":
+                dkey = (rule, target)
+                self._warn_digest_counts[dkey] = self._warn_digest_counts.get(dkey, 0) + 1
+                if self._last_digest_ts is None:
+                    self._last_digest_ts = now_dt
+                digest_mins = max(1.0, float(self._get_param("risk.digest_minutes", 15)))
+                if (now_dt - self._last_digest_ts).total_seconds() >= digest_mins * 60.0:
+                    self.flush_warn_digest(now_dt)
+            return
+
         if self.notify is None:
             return
+        cooldown_s = max(0.0, float(self._get_param("risk.alert_cooldown_seconds", 60)))
         key = (rule, target, phase)
         last = self._last_alert_ts.get(key)
-        if last is not None and (now_dt - last).total_seconds() < 60.0:
+        if last is not None and (now_dt - last).total_seconds() < cooldown_s:
             return
         self._last_alert_ts[key] = now_dt
         try:
             if hasattr(self.notify, "notify_risk_state"):
-                self.notify.notify_risk_state(rule=rule, action=f"{action}:{phase}", reason=message)
+                try:
+                    self.notify.notify_risk_state(
+                        rule=rule,
+                        action=f"{action}:{phase}",
+                        reason=message,
+                        target=target,
+                        cooldown_seconds=cooldown_s,
+                    )
+                except TypeError:
+                    self.notify.notify_risk_state(
+                        rule=rule, action=f"{action}:{phase}", reason=message
+                    )
             elif hasattr(self.notify, "notify_error"):
                 self.notify.notify_error(message, source="risk.guard")
         except Exception:
             pass
+
+    def flush_warn_digest(self, now_dt: datetime | None = None) -> bool:
+        """Send one digest message for buffered warn-level guard events, if any."""
+        if not self._warn_digest_counts:
+            return False
+        now_utc = (now_dt or self.clock.now()).astimezone(UTC)
+        self._last_digest_ts = now_utc
+        by_rule: dict[str, dict[str, int]] = {}
+        for (rule, target), cnt in self._warn_digest_counts.items():
+            by_rule.setdefault(rule, {})[target or "global"] = cnt
+        self._warn_digest_counts.clear()
+        if self.notify is None:
+            return False
+        lines = ["Warn guard digest:"]
+        for rule in sorted(by_rule):
+            tmap = by_rule[rule]
+            total = sum(tmap.values())
+            worst_inst, worst_cnt = max(tmap.items(), key=lambda kv: (kv[1], kv[0]))
+            lines.append(f"• {rule}: {total} events (worst: {worst_inst} x{worst_cnt})")
+        text = "\n".join(lines)
+        try:
+            if hasattr(self.notify, "notify_risk_digest"):
+                self.notify.notify_risk_digest(text)
+            elif hasattr(self.notify, "notify_risk_state"):
+                self.notify.notify_risk_state(rule="digest", action="warn:digest", reason=text)
+            elif hasattr(self.notify, "notify_error"):
+                self.notify.notify_error(text, source="risk.digest")
+        except Exception:
+            return False
+        return True
 
     def _start_guard(
         self,
@@ -257,6 +329,7 @@ class HealthGuards:
         exch = _exchange_of(inst_str)
         self._last_recv_ts[inst_str] = recv_ts.astimezone(UTC)
         self._last_exch_ts[inst_str] = exch_ts.astimezone(UTC)
+        self._in_transient_rx.discard(inst_str)
 
         # Clear stale_receive if fresh tick arrived
         if ("stale_receive", inst_str) in self._active:
@@ -266,13 +339,43 @@ class HealthGuards:
                     rule="stale_receive", target=inst_str, ended_by="recovered", now_dt=now
                 )
 
-        # Clear stale_exchange if fresh exchange timestamp arrived
-        if ("stale_exchange", inst_str) in self._active:
-            lim = self._exchange_limit("stale_exchange", exch, 4.0 if exch != "mcx" else 235.0)
-            if (now - self._last_exch_ts[inst_str]).total_seconds() <= lim:
-                self._end_guard(
-                    rule="stale_exchange", target=inst_str, ended_by="recovered", now_dt=now
-                )
+        # Evaluate stale_exchange on tick arrival (recv_ts - exch_ts, consecutive ticks)
+        en_ex, ex_policy = self._policy(
+            "stale_exchange", Scope.INSTRUMENT, TripAction.WARN, ResetRule.AUTO, 30
+        )
+        if en_ex:
+            ex_lim = self._exchange_limit("stale_exchange", exch, 4.0 if exch != "mcx" else 235.0)
+            min_ticks = max(1, int(self._get_param("risk.monitor.stale_exchange.min_ticks", 3)))
+            tick_lag_s = max(
+                0.0, (recv_ts.astimezone(UTC) - exch_ts.astimezone(UTC)).total_seconds()
+            )
+            if tick_lag_s > ex_lim:
+                streak = self._stale_exchange_streak.get(inst_str, 0) + 1
+                self._stale_exchange_streak[inst_str] = streak
+                if streak >= min_ticks:
+                    self._start_guard(
+                        policy=ex_policy,
+                        rule="stale_exchange",
+                        target=inst_str,
+                        reason=(
+                            f"Exchange lag {tick_lag_s:.2f}s exceeds {ex_lim:.1f}s "
+                            f"({exch.upper()}, {streak} ticks)"
+                        ),
+                        values={
+                            "instrument": inst_str,
+                            "exchange": exch,
+                            "lag_s": round(tick_lag_s, 3),
+                            "limit_s": ex_lim,
+                            "ticks": streak,
+                        },
+                        now_dt=now,
+                    )
+            else:
+                self._stale_exchange_streak[inst_str] = 0
+                if ("stale_exchange", inst_str) in self._active:
+                    self._end_guard(
+                        rule="stale_exchange", target=inst_str, ended_by="recovered", now_dt=now
+                    )
 
         # Suspension recovery: clear once ticks resume for clear_seconds
         if self._suspend_active:
@@ -320,54 +423,43 @@ class HealthGuards:
                 )
 
     def check_staleness(self, now_dt: datetime | None = None) -> None:
-        """Evaluate stale_receive and stale_exchange across tracked instruments."""
+        """Evaluate stale_receive across tracked instruments (two-tier: transient vs sustained)."""
         now = (now_dt or self.clock.now()).astimezone(UTC)
         en_rx, rx_policy = self._policy(
             "stale_receive", Scope.INSTRUMENT, TripAction.BLOCK_ENTRIES, ResetRule.AUTO, 15
-        )
-        en_ex, ex_policy = self._policy(
-            "stale_exchange", Scope.INSTRUMENT, TripAction.WARN, ResetRule.AUTO, 30
         )
 
         if en_rx:
             for inst_str, recv_ts in self._last_recv_ts.items():
                 exch = _exchange_of(inst_str)
-                lim = self._exchange_limit("stale_receive", exch, 5.0 if exch != "mcx" else 90.0)
+                transient_lim = self._exchange_limit(
+                    "stale_receive", exch, 5.0 if exch != "mcx" else 90.0
+                )
+                sustained_lim = self._sustained_receive_limit(exch)
                 age_s = (now - recv_ts).total_seconds()
-                if age_s > lim:
+                if age_s >= sustained_lim:
                     self._start_guard(
                         policy=rx_policy,
                         rule="stale_receive",
                         target=inst_str,
-                        reason=f"Receive age {age_s:.2f}s exceeds {lim:.1f}s ({exch.upper()})",
+                        reason=(
+                            f"Sustained receive gap {age_s:.2f}s >= {sustained_lim:.1f}s "
+                            f"({exch.upper()})"
+                        ),
                         values={
                             "instrument": inst_str,
                             "exchange": exch,
                             "age_s": round(age_s, 3),
-                            "limit_s": lim,
+                            "limit_s": sustained_lim,
                         },
                         now_dt=now,
                     )
-
-        if en_ex:
-            for inst_str, exch_ts in self._last_exch_ts.items():
-                exch = _exchange_of(inst_str)
-                lim = self._exchange_limit("stale_exchange", exch, 4.0 if exch != "mcx" else 235.0)
-                lag_s = (now - exch_ts).total_seconds()
-                if lag_s > lim:
-                    self._start_guard(
-                        policy=ex_policy,
-                        rule="stale_exchange",
-                        target=inst_str,
-                        reason=f"Exchange lag {lag_s:.2f}s exceeds {lim:.1f}s ({exch.upper()})",
-                        values={
-                            "instrument": inst_str,
-                            "exchange": exch,
-                            "lag_s": round(lag_s, 3),
-                            "limit_s": lim,
-                        },
-                        now_dt=now,
-                    )
+                elif age_s >= transient_lim:
+                    if inst_str not in self._in_transient_rx:
+                        self._in_transient_rx.add(inst_str)
+                        self._transient_rx_counts[inst_str] = (
+                            self._transient_rx_counts.get(inst_str, 0) + 1
+                        )
 
     def on_suspend(self, seconds: float, now_dt: datetime | None = None) -> None:
         """Trigger global suspension guard until ticks resume for clear_seconds."""

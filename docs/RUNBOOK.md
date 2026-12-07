@@ -201,3 +201,10 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 - Turn off remote control: `algodesk param set control.enabled false --reason "disable telegram control"`.
 - Loosening parameters and clearing the kill-switch are CLI-only (`algodesk param set`, `algodesk killswitch off`).
 - `session report` and `SUMMARY.md` display `Feed Delay <EX> (p95)` per exchange (NSE and MCX) when recorded.
+
+## Reading the Risk block
+- `session report` prints an aggregated `Risk:` block (at most 10 rule lines plus `see journal for full events`): each row shows `[action] rule: events=N, instruments=K, total=Xs, max=Ys, first=..., last=...`.
+- Full per-event `guard.state` transitions remain in the session journal (`events.jsonl` / SQLite) for drill-down.
+- `Verdict: STOPPED` with `Stop Reason: kill switch (operator)` indicates a manual `/killswitch on` or CLI `killswitch on` stop (no Fail Reason). A risk-rule kill (`drawdown_halt`, `daily_loss`) reports `Verdict: FAIL` and names the rule and values.
+- `Timer Latency (p95)` in `session report` is labelled `(scheduled-exit gap, not platform latency)` and is omitted from the Telegram daily summary.
+

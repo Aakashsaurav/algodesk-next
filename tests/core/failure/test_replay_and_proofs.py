@@ -142,13 +142,13 @@ def test_replay_equality_with_stall_daily_loss_and_pause(
             await asyncio.sleep(0.002)
         await asyncio.sleep(0.02)
 
-        # Inject feed disconnect/gap + 7s receive stall via TCS ticks (stale_receive > 5s)
+        # Inject feed disconnect/gap + 35s sustained receive stall via TCS ticks
         t_disc = t_phase1_end + timedelta(seconds=2)
         clk.set_time(t_disc)
         yield FeedStatus(state="disconnected", ts=t_disc, details="Injected WS disconnect")
         await asyncio.sleep(0.01)
 
-        t_stall = t_disc + timedelta(seconds=7)
+        t_stall = t_disc + timedelta(seconds=35)
         clk.set_time(t_stall)
         yield Tick(instrument=tcs, exch_ts=t_stall, recv_ts=t_stall, ltp=3500.0, ltq=1, volume=50)
         yield Quote(

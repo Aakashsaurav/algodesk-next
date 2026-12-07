@@ -104,9 +104,10 @@ def test_guard_state_journal_kind_registered() -> None:
     ("inst", "age_s", "should_block"),
     [
         ("NSE:EQ:TCS", 4.0, False),
-        ("NSE:EQ:TCS", 6.0, True),
-        ("MCX:FUT:GOLD:2026-12-04", 60.0, False),
-        ("MCX:FUT:GOLD:2026-12-04", 95.0, True),
+        ("NSE:EQ:TCS", 10.0, False),
+        ("NSE:EQ:TCS", 35.0, True),
+        ("MCX:FUT:GOLD:2026-12-04", 95.0, False),
+        ("MCX:FUT:GOLD:2026-12-04", 125.0, True),
     ],
 )
 def test_stale_receive_per_exchange_pass_and_fail(
@@ -139,7 +140,7 @@ def test_stale_receive_auto_resets_on_fresh_tick_and_after_clear_seconds(tmp_pat
     guards = HealthGuards(params=_default_params(), risk_state=rs, clock=clock, notify=notify)
     inst = "NSE:EQ:TCS"
     guards.on_tick(inst, clock.now(), clock.now())
-    clock.advance(10.0)
+    clock.advance(35.0)
     guards.check_staleness(clock.now())
     assert rs.effective_action(instrument=inst, now=clock.now())[0] == TripAction.BLOCK_ENTRIES
     # Fresh tick recovers immediately
@@ -149,7 +150,7 @@ def test_stale_receive_auto_resets_on_fresh_tick_and_after_clear_seconds(tmp_pat
     assert len(sr_alerts) == 2  # start and end
 
     # Also test auto expiry via clear_seconds when no fresh tick arrives
-    clock.advance(10.0)
+    clock.advance(35.0)
     guards.check_staleness(clock.now())
     assert rs.effective_action(instrument=inst, now=clock.now())[0] == TripAction.BLOCK_ENTRIES
     clock.advance(16.0)
@@ -171,12 +172,11 @@ def test_stale_exchange_per_exchange_warn_only(
     clock = _FakeClock(datetime(2026, 11, 26, 9, 0, tzinfo=UTC))
     rs = RiskState(state_file=tmp_path / "rs.json", clock=clock, in_memory=True)
     guards = HealthGuards(params=_default_params(), risk_state=rs, clock=clock)
-    exch_ts = clock.now()
-    guards.on_tick(inst, exch_ts, clock.now())
-    clock.advance(lag_s)
-    # Keep recv_ts fresh so only exchange lag triggers
-    guards.on_tick(inst, exch_ts, clock.now())
-    guards.check_staleness(clock.now())
+    for _ in range(3):
+        clock.advance(1.0)
+        recv_ts = clock.now()
+        exch_ts = recv_ts - timedelta(seconds=lag_s)
+        guards.on_tick(inst, exch_ts, recv_ts)
     act, _blk = rs.effective_action(instrument=inst, now=clock.now())
     if should_warn:
         assert act == TripAction.WARN

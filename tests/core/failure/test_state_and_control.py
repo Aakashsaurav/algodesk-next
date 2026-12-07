@@ -66,7 +66,7 @@ def test_killswitch_survives_restart(tmp_project: Path, monkeypatch: pytest.Monk
     assert_no_order_outside_oms(venue_calls, events1)
     assert comps1["components"]["killswitch"].is_active()
     m1 = json.loads((res1 / "metrics.json").read_text(encoding="utf-8"))
-    assert m1["stop_reason"] == "kill switch"
+    assert m1["stop_reason"] == "kill switch (operator)"
     assert any(e.get("kind") == "control.command" for e in events1)
     assert any(
         e.get("kind") == "killswitch.change" and e["payload"].get("active") is True for e in events1
@@ -98,7 +98,7 @@ def test_killswitch_survives_restart(tmp_project: Path, monkeypatch: pytest.Monk
     assert_no_order_outside_oms(venue_calls, events2)
     assert comps2["components"]["killswitch"].is_active()
     m2 = json.loads((res2 / "metrics.json").read_text(encoding="utf-8"))
-    assert m2["stop_reason"] == "kill switch"
+    assert m2["stop_reason"] == "kill switch (operator)"
     assert [e for e in events2 if e.get("kind") == "order.created"] == []
 
 

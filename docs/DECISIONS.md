@@ -514,4 +514,16 @@ ADR-072 not used (numbering gap).
   3. Implement `plugins/translators/zerodha` (Stage 1: `regular` variety, `MARKET`/`LIMIT`/`SL`/`SL-M`, `CNC`/`MIS`/`NRML`, `DAY`/`IOC`, `zerodha.market_protection` default `-1`, `zerodha.mcx_ioc_allowed` default `false`, derivative symbols strictly from `Instrument.broker_keys["zerodha"]`, fail-closed status map, and `A` + base-36 run + base-36 counter tags `<= 20` chars).
 - **Consequences:** Shadow mode can load `translators/zerodha` in `paper` without any network or credential capability; `venues/zerodha` (M6-2) will reuse the single wire-format implementation via the registry.
 
+## ADR-108: Quiet and meaningful M5 health guards, aggregated reporting, and operator-kill verdict (M5-5)
+- **Status:** Accepted (2026-12-07)
+- **Context:** Live paper session `demo_paper_fast_paper_20261207_060423_8248b6` produced ~500 Risk lines in `session report`, warn-level START/END Telegram spam, and `Verdict: FAIL` ("Feed halted / risk breach") on Telegram `/killswitch on`. CP0 analysis of 2026-12-07 NSE ticks confirmed per-tick `recv_ts - exch_ts` p95 = 1.066 s (p99 = 1.685 s, `ceil(1.5 * p99) = 3 s`), whereas `stale_exchange` measured `now - last_exch_ts` between ticks (p99 up to 3.94 s, max 8.91 s), and ICICIBANK had ~6–7.5 s inter-arrival gaps (hypothesis: ~7 s tick batching).
+- **Decision:**
+  1. `stale_exchange` evaluates per-tick `recv_ts - exch_ts` on arrival (not continuously between ticks) and warns only after `risk.monitor.stale_exchange.min_ticks` consecutive ticks above the limit (Proposed `3`; NSE limit stays `4.0 s`, Proposed).
+  2. `stale_receive` uses two tiers: transient gaps (`>= nse_seconds` 5 s / `mcx_seconds` 90 s, `< sustained_seconds`) are counted in statistics only (no `guard.state`, no Telegram; `data_integrity` stale-quote check still rejects entries at intent time); sustained gaps (`>= risk.monitor.stale_receive.sustained_seconds`, Proposed NSE `30.0 s`, MCX `120.0 s`) raise `block_entries` with Telegram.
+  3. `session report`, `SUMMARY.md`, and `metrics.json` aggregate guard events per rule (`risk_summary`: events, instruments affected, total/max duration, first/last time), capped at 10 lines + `see journal`.
+  4. Warn-level guards buffer into a Telegram digest every `risk.digest_minutes` (Proposed `15`, flushed at session end if non-empty); `block_entries`/`kill` transitions rate-limit per `(rule, instrument, phase)` by `risk.alert_cooldown_seconds` (Proposed `60 s`).
+  5. Operator kill-switch (`/killswitch on`, `killswitch on`) ends with `Verdict: STOPPED`, `Stop Reason: kill switch (operator)`, and no fail reason; risk-rule kills stay `FAIL` naming the rule and values; `"Feed halted"` appears only when the feed actually halted; Telegram daily summary omits `Timer Latency (p95)` while `session report` labels it `(scheduled-exit gap, not platform latency)`.
+- **Consequences:** Normal ~7 s tick batching produces zero guard noise; `session report` Risk block stays concise; operator stops are clearly distinguished from risk breaches.
+
+
 

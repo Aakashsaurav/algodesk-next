@@ -277,6 +277,30 @@ tighten = "up"
 description = "Auto-clear duration in seconds for stale receive block"
 owner = "core"
 
+[[param]]
+name = "risk.monitor.stale_receive.sustained_seconds"
+type = "float"
+default = 30.0
+min = 1.0
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Sustained receive-gap threshold in seconds before raising stale_receive block_entries (NSE/default, Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_receive.sustained_mcx_seconds"
+type = "float"
+default = 120.0
+min = 1.0
+max = 3600.0
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Sustained receive-gap threshold in seconds before raising stale_receive block_entries for MCX (Proposed)"
+owner = "core"
+
 # --- stale_exchange (M5-2, ADR-103) ---
 [[param]]
 name = "risk.monitor.stale_exchange.enabled"
@@ -353,6 +377,17 @@ unit = "s"
 scope = "global"
 tighten = "up"
 description = "Auto-clear duration in seconds for stale exchange guard"
+owner = "core"
+
+[[param]]
+name = "risk.monitor.stale_exchange.min_ticks"
+type = "int"
+default = 3
+min = 1
+max = 100
+scope = "global"
+tighten = "up"
+description = "Consecutive ticks above exchange lag limit before warning (Proposed)"
 owner = "core"
 
 # --- feed_delay_p95 (M5-2, ADR-103) ---
@@ -528,4 +563,29 @@ unit = "s"
 scope = "global"
 tighten = "down"
 description = "Feed halt duration in seconds before outage policy triggers (Proposed)"
+owner = "core"
+
+# --- risk alerting & digest (M5-5, ADR-108) ---
+[[param]]
+name = "risk.digest_minutes"
+type = "int"
+default = 15
+min = 1
+max = 1440
+unit = "min"
+scope = "global"
+tighten = "down"
+description = "Interval in minutes for warn-level guard Telegram digest (Proposed)"
+owner = "core"
+
+[[param]]
+name = "risk.alert_cooldown_seconds"
+type = "int"
+default = 60
+min = 0
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Per-rule, per-instrument cooldown in seconds for block_entries/kill Telegram alerts (Proposed)"
 owner = "core"

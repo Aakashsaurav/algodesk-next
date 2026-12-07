@@ -2172,10 +2172,6 @@ class SessionRunner:
                     self._health_guards.on_tick(
                         str(ev.instrument), ev.exch_ts, ev.recv_ts, now_dt=clock.now()
                     )
-                if self._health_guards is not None and not is_bt_mode:
-                    self._health_guards.on_tick(
-                        str(ev.instrument), ev.exch_ts, ev.recv_ts, now_dt=clock.now()
-                    )
                 if ev.instrument not in self._first_tick_logged:
                     self._first_tick_logged.add(ev.instrument)
                     logger.info(
@@ -3797,12 +3793,27 @@ class SessionRunner:
 
         ks_obj = c.get("killswitch")
         ks_active = bool(ks_obj is not None and hasattr(ks_obj, "is_active") and ks_obj.is_active())
+        ks_by = ""
+        if ks_obj is not None and hasattr(ks_obj, "status"):
+            ks_st_cur = ks_obj.status()
+            ks_by = str(ks_st_cur.get("by") or "")
         if (ks_active or self._killswitch_tripped) and self._kill_switch_tripped_date is None:
             ks_st = ks_obj.status() if ks_obj is not None and hasattr(ks_obj, "status") else {}
             now_dt = clock.now()
             self._kill_switch_tripped_date = format_ist(now_dt)[:10]
-            self._kill_switch_rule = ks_st.get("rule") or "daily_loss_limit_pct"
+            ks_by = str(ks_st.get("by") or ks_by)
+            raw_rule = str(ks_st.get("rule") or "")
+            is_op = ks_by in ("telegram", "cli", "manual") or raw_rule == "telegram.killswitch"
+            self._kill_switch_rule = raw_rule if is_op else (raw_rule or "daily_loss_limit_pct")
             self._kill_switch_values = ks_st.get("values") or {}
+
+        is_operator_ks = bool(
+            (self._killswitch_tripped or ks_active or self._killswitch_events > 0)
+            and (
+                ks_by in ("telegram", "cli", "manual")
+                or self._kill_switch_rule == "telegram.killswitch"
+            )
+        )
 
         if self._stop_reason == "feed_auth":
             stop_reason = "feed_auth"
@@ -3824,6 +3835,9 @@ class SessionRunner:
                 else:
                     stop_reason = "kill-switch tripped"
                     is_fail = False
+            elif is_operator_ks:
+                stop_reason = "kill switch (operator)"
+                is_fail = False
             else:
                 stop_reason = "kill switch"
                 is_fail = True
@@ -3852,8 +3866,10 @@ class SessionRunner:
             stop_reason = "end of session"
             is_fail = False
 
-        if (self._interrupted and (not self._is_replay or self._user_interrupted)) or (
-            self._stop_reason and "replay data ended" in self._stop_reason
+        if (
+            is_operator_ks
+            or (self._interrupted and (not self._is_replay or self._user_interrupted))
+            or (self._stop_reason and "replay data ended" in self._stop_reason)
         ):
             verdict_base = "STOPPED"
         elif is_fail:
@@ -3907,21 +3923,30 @@ class SessionRunner:
                 },
             )
 
-        fail_reason_str = (
-            str(self._run_error)
-            if is_fail and self._run_error
-            else (
-                None
-                if self.mode == Mode.BACKTEST
-                else ("Feed halted / risk breach" if is_fail else None)
+        if not is_fail or self.mode == Mode.BACKTEST:
+            fail_reason_str = str(self._run_error) if is_fail and self._run_error else None
+        elif self._run_error:
+            fail_reason_str = str(self._run_error)
+        elif self._feed_halted:
+            fail_reason_str = "Feed halted"
+        elif self._kill_switch_rule:
+            vals_str = ", ".join(
+                f"{k}={v}" for k, v in sorted((self._kill_switch_values or {}).items())
             )
-        )
+            fail_reason_str = (
+                f"{self._kill_switch_rule} ({vals_str})" if vals_str else self._kill_switch_rule
+            )
+        else:
+            fail_reason_str = "Risk breach"
         if c.get("risk_engine") is not None and hasattr(c["risk_engine"], "rejects_by_rule"):
             for r, count in c["risk_engine"].rejects_by_rule.items():
                 self._rejects_by_rule[r] = max(self._rejects_by_rule.get(r, 0), count)
         if c.get("oms") is not None and hasattr(c["oms"], "rejects_by_reason"):
             for r, count in c["oms"].rejects_by_reason.items():
                 self._rejects_by_rule[r] = max(self._rejects_by_rule.get(r, 0), count)
+        from algodesk.results.writer import aggregate_risk_events
+
+        risk_ev_list = self._health_guards.all_events() if self._health_guards is not None else []
         metrics = {
             "date": date_str,
             "mode": mode_str,
@@ -3953,8 +3978,12 @@ class SessionRunner:
             "kill_switch_tripped_date": self._kill_switch_tripped_date,
             "kill_switch_rule": self._kill_switch_rule,
             "kill_switch_values": self._kill_switch_values,
-            "risk_events": (
-                self._health_guards.all_events() if self._health_guards is not None else []
+            "risk_events": risk_ev_list,
+            "risk_summary": aggregate_risk_events(risk_ev_list),
+            "transient_stale_receive": (
+                self._health_guards.transient_receive_counts()
+                if self._health_guards is not None
+                else {}
             ),
             "first_tick_ist": first_tick_ist_str,
             "last_tick_ist": last_tick_ist_str,
@@ -4120,6 +4149,8 @@ class SessionRunner:
                     "suspended_events",
                     "suspended_seconds",
                     "risk_events",
+                    "risk_summary",
+                    "transient_stale_receive",
                 )
             },
             "trades": normalized_trades,
@@ -4223,8 +4254,16 @@ class SessionRunner:
             except Exception as exc:
                 logger.warning("Failed to save warmup_bars.parquet: %s", exc)
 
+        if self._health_guards is not None:
+            self._health_guards.flush_warn_digest(clock.now())
+
         if notify is not None:
-            notify.notify_daily_summary(session_md_text)
+            tg_lines = [
+                ln
+                for ln in session_md_text.splitlines()
+                if not ln.startswith("Timer Latency (p95):")
+            ]
+            notify.notify_daily_summary("\n".join(tg_lines) + "\n")
 
         if journal is not None and hasattr(journal, "flush"):
             try:

@@ -35,6 +35,62 @@ def compute_max_drawdown(equity_curve: Sequence[float]) -> float:
     return dd
 
 
+def aggregate_risk_events(risk_events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate guard events per rule with counts, instruments, durations, and time span."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for ev in risk_events:
+        rule = str(ev.get("rule") or "unknown")
+        target = str(ev.get("target") or "")
+        action = str(ev.get("action") or "")
+        start_t = str(ev.get("start_time") or "")
+        end_t = str(ev.get("end_time") or start_t)
+        dur = ev.get("duration_s")
+        dur_f = float(dur) if dur is not None else 0.0
+
+        bucket = grouped.get(rule)
+        if bucket is None:
+            bucket = {
+                "rule": rule,
+                "action": action,
+                "events": 0,
+                "instruments": set(),
+                "total_duration_s": 0.0,
+                "max_duration_s": 0.0,
+                "first_time": start_t,
+                "last_time": end_t,
+            }
+            grouped[rule] = bucket
+        bucket["events"] += 1
+        if target:
+            bucket["instruments"].add(target)
+        bucket["total_duration_s"] += dur_f
+        if dur_f > bucket["max_duration_s"]:
+            bucket["max_duration_s"] = dur_f
+        if start_t and (not bucket["first_time"] or start_t < bucket["first_time"]):
+            bucket["first_time"] = start_t
+        if end_t and (not bucket["last_time"] or end_t > bucket["last_time"]):
+            bucket["last_time"] = end_t
+
+    rows: list[dict[str, Any]] = []
+    for bucket in grouped.values():
+        insts = sorted(bucket["instruments"])
+        rows.append(
+            {
+                "rule": bucket["rule"],
+                "action": bucket["action"],
+                "events": bucket["events"],
+                "instruments_affected": len(insts),
+                "instruments": insts,
+                "total_duration_s": round(bucket["total_duration_s"], 3),
+                "max_duration_s": round(bucket["max_duration_s"], 3),
+                "first_time": bucket["first_time"],
+                "last_time": bucket["last_time"],
+            }
+        )
+    rows.sort(key=lambda r: (-int(r["events"]), str(r["rule"])))
+    return rows
+
+
 class ResultsWriter:
     """Writes run artifacts to results/<run_id>/ directory conforming to ADR-031 and ADR-082."""
 
@@ -472,20 +528,21 @@ class ResultsWriter:
             reject_clause = "Rejections: 0. "
 
         risk_events = metrics.get("risk_events") or []
+        risk_summary = metrics.get("risk_summary")
+        if not risk_summary and risk_events:
+            risk_summary = aggregate_risk_events(risk_events)
         ks_rule = metrics.get("kill_switch_rule")
         risk_parts: list[str] = []
         if ks_rule:
             risk_parts.append(f"killswitch:{ks_rule}")
-        for ev in risk_events[:2]:
-            dur = f"{ev['duration_s']:.0f}s" if ev.get("duration_s") is not None else "active"
-            ended = ev.get("ended_by") or "active"
-            vals = ev.get("values") or {}
-            val_str = ",".join(f"{k}={v}" for k, v in list(vals.items())[:2])
+        for row in (risk_summary or [])[:3]:
             risk_parts.append(
-                f"{ev.get('rule', '')}@{ev.get('start_time', '')[:19]}({val_str},{dur},{ended})"
+                f"{row.get('rule', '')}({row.get('events', 0)}x,"
+                f"{row.get('instruments_affected', 0)}i,"
+                f"max={float(row.get('max_duration_s', 0.0)):.0f}s)"
             )
-        if len(risk_events) > 2:
-            risk_parts.append(f"+{len(risk_events) - 2} more")
+        if risk_summary and len(risk_summary) > 3:
+            risk_parts.append(f"+{len(risk_summary) - 3} rules")
         risk_clause = f"Risk: {'; '.join(risk_parts)}. " if risk_parts else ""
 
         main_clause = (

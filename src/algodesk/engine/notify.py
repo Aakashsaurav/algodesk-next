@@ -191,14 +191,34 @@ class NotifyBridge:
         self._rate_limit_ts[key] = now_s
         return True
 
-    def notify_risk_state(self, *, rule: str, action: str, reason: str) -> None:
-        if not self._rate_ok(f"risk_state:{rule}:{action}"):
+    def notify_risk_state(
+        self,
+        *,
+        rule: str,
+        action: str,
+        reason: str,
+        target: str = "",
+        cooldown_seconds: float | None = None,
+    ) -> None:
+        if not self._rate_ok(
+            f"risk_state:{rule}:{target}:{action}", min_interval_s=cooldown_seconds
+        ):
             return
         sev = "critical" if action == "kill" else "warning"
         msg = Message(
             title=f"Risk {action.upper()}: {rule}",
             text=reason,
             severity=sev,
+            channel="alerts",
+            ts=self._clock.now(),
+        )
+        self.send(msg)
+
+    def notify_risk_digest(self, summary_text: str) -> None:
+        msg = Message(
+            title="Risk Warn Digest",
+            text=summary_text,
+            severity="warning",
             channel="alerts",
             ts=self._clock.now(),
         )

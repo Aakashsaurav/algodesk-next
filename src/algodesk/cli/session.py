@@ -118,21 +118,36 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
     rej = metrics.get("rejects_by_rule", {})
     typer.echo(f"Rejects by Rule:      {rej if rej else 'None'}")
     risk_events = metrics.get("risk_events") or []
+    risk_summary = metrics.get("risk_summary")
+    if not risk_summary and risk_events:
+        from algodesk.results.writer import aggregate_risk_events
+
+        risk_summary = aggregate_risk_events(risk_events)
     ks_rule = metrics.get("kill_switch_rule")
-    if ks_rule or risk_events:
+    if ks_rule or risk_summary:
         typer.echo("Risk:")
+        lines_left = 10
         if ks_rule:
             ks_dt = metrics.get("kill_switch_tripped_date") or ""
             ks_vals = metrics.get("kill_switch_values") or {}
             typer.echo(f"  - [killswitch] {ks_rule} (date={ks_dt}, values={ks_vals})")
-        for ev in risk_events:
-            dur = f"{ev['duration_s']:.1f}s" if ev.get("duration_s") is not None else "active"
-            ended = ev.get("ended_by") or "active"
+            lines_left -= 1
+        rows = list(risk_summary or [])
+        for row in rows[:lines_left]:
+            first_t = str(row.get("first_time") or "")[:19]
+            last_t = str(row.get("last_time") or "")[:19]
             typer.echo(
-                f"  - [{ev.get('action', '')}] {ev.get('rule', '')} "
-                f"at {ev.get('start_time', '')} values={ev.get('values', {})} "
-                f"duration={dur} ended={ended}"
+                f"  - [{row.get('action', '')}] {row.get('rule', '')}: "
+                f"events={row.get('events', 0)}, "
+                f"instruments={row.get('instruments_affected', 0)}, "
+                f"total={float(row.get('total_duration_s', 0.0)):.1f}s, "
+                f"max={float(row.get('max_duration_s', 0.0)):.1f}s, "
+                f"first={first_t}, last={last_t}"
             )
+        if len(rows) > lines_left:
+            typer.echo(f"  ... +{len(rows) - lines_left} more rules; see journal for full events")
+        else:
+            typer.echo("  see journal for full events")
     else:
         typer.echo("Risk:                 None")
     by_ex = metrics.get("feed_delay_p95_by_exchange")
@@ -142,6 +157,11 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
     else:
         typer.echo(f"Feed Delay (p95):     {feed_delay:.2f} ms")
     typer.echo(f"Platform (p95):       {plat_lat:.2f} ms")
+    timer_lat = float(metrics.get("timer_latency_p95", metrics.get("timer_latency_p95_ms", 0.0)))
+    if timer_lat > 0:
+        typer.echo(
+            f"Timer Latency (p95):  {timer_lat:.2f} ms (scheduled-exit gap, not platform latency)"
+        )
     typer.echo(f"Bar-Close Delay (p95):{bar_delay:.2f} ms")
     typer.echo(f"Peak RSS:             {float(metrics.get('peak_rss_mb', 0.0)):.1f} MB")
     typer.echo(f"Recorder Written:     {rec_rows} rows ({rec_bytes} bytes)")

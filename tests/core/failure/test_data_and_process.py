@@ -85,8 +85,8 @@ def test_stale_receive_per_exchange_nse_and_mcx(
             )
         await asyncio.sleep(0.01)
 
-        # Advance +7s: NSE (>5s) trips stale_receive; MCX (7s <= 90s) stays healthy
-        t1 = t0 + timedelta(seconds=7)
+        # Advance +35s: NSE (>=30s sustained) trips stale_receive; MCX (35s < 120s) stays healthy
+        t1 = t0 + timedelta(seconds=35)
         clk.set_time(t1)
         yield Tick(instrument=mcx_inst, exch_ts=t1, recv_ts=t1, ltp=75010.0, ltq=1, volume=20)
         yield Quote(
@@ -159,8 +159,8 @@ def test_stale_receive_per_exchange_nse_and_mcx(
         )
         decisions.append(("nse_recovered", d_nse_rec.allow, d_nse_rec.rule))
 
-        # Advance +95s with NSE ticks only -> MCX (>90s) trips stale_receive!
-        t3 = t2 + timedelta(seconds=95)
+        # Advance +125s with NSE ticks only -> MCX (>=120s sustained) trips stale_receive!
+        t3 = t2 + timedelta(seconds=125)
         clk.set_time(t3)
         yield Tick(instrument=nse_inst, exch_ts=t3, recv_ts=t3, ltp=2502.0, ltq=1, volume=30)
         await asyncio.sleep(0.05)
