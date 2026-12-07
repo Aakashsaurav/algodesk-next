@@ -49,6 +49,7 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "feed.gap",
     "feed.late_tick",
     "recorder.file",
+    "recorder.disk_low",
     "tick.stats",
     "bar.stats",
     "proc.stats",

@@ -55,7 +55,7 @@ from algodesk.api.market import FeedStatus, MarketEvent
 from algodesk.api.protocols import Clock
 from algodesk.data.catalog import resolve_selector
 from algodesk.data.manifest import DataManifest
-from algodesk.data.recorder import Recorder
+from algodesk.data.recorder import Recorder, RecorderEvent
 from algodesk.data.replay import ReplayFeed, save_warmup_bars_parquet
 from algodesk.engine.bars import BarBuilder
 from algodesk.engine.bus import EventBus
@@ -429,6 +429,7 @@ class SessionRunner:
         self._notifiers: list[Any] = []
         self._command_notifiers: list[Any] = []
         self._active_poll_tasks: list[asyncio.Task[None]] = []
+        self._clock_skew_ms: float | None = None
 
     @property
     def mode_name(self) -> str:
@@ -476,6 +477,14 @@ class SessionRunner:
         registry = DoctorRegistry()
         registry.register_many(checks)
         report = registry.run()
+        self._clock_skew_ms = None
+        for res in report.results:
+            if res.id == "clock.sntp_offset" and not res.ok:
+                import re
+
+                m = re.search(r"Clock offset\s+([0-9]+(?:\.[0-9]+)?)\s*ms", res.message)
+                if m:
+                    self._clock_skew_ms = float(m.group(1))
         if report.critical > 0:
             crit_res = [r for r in report.results if not r.ok and r.severity == Severity.CRITICAL]
             first = crit_res[0] if crit_res else None
@@ -569,6 +578,13 @@ class SessionRunner:
                     "run.start",
                     {"run_id": self.run_id, "mode": self.mode_name, "run_name": self.run_name},
                 )
+                if (
+                    self.mode in (Mode.PAPER, Mode.LIVE)
+                    and not self._is_replay
+                    and self._clock_skew_ms is not None
+                    and self._health_guards is not None
+                ):
+                    self._health_guards.on_clock_skew(self._clock_skew_ms, now_dt=clock.now())
                 if self.mode in (Mode.PAPER, Mode.LIVE) and not self._is_replay:
                     keep_awake_val = True
                     if self.runtime.params is not None:
@@ -702,6 +718,10 @@ class SessionRunner:
                     pass
             if results_path is None:
                 results_path = self._finalize_session(components, clock, journal)
+            try:
+                journal.close()
+            except Exception:
+                pass
             for n in list(getattr(self, "_notifiers", [])):
                 if hasattr(n, "close"):
                     try:
@@ -887,6 +907,18 @@ class SessionRunner:
         notify = NotifyBridge(notifiers, bus=bus, journal=journal, clock=clock)
         monitor.notify = notify
         oms.notify = notify
+        if self._health_guards is not None:
+            self._health_guards.notify = notify
+
+        def _on_recorder_event(rev: RecorderEvent) -> None:
+            if getattr(journal, "_current_run_id", None) is not None:
+                journal.append(
+                    rev.kind,
+                    {"message": rev.message, "ts": rev.ts.isoformat()},
+                )
+            notify.notify_error(rev.message, "recorder")
+
+        bus.subscribe(RecorderEvent, _on_recorder_event)
 
         self._command_notifiers = [
             n
@@ -1639,11 +1671,18 @@ class SessionRunner:
         manifest_db.parent.mkdir(parents=True, exist_ok=True)
         try:
             manifest = DataManifest(manifest_db)
+            p_reg = self.runtime.params
+            flush_s = int(p_reg.get("recorder.flush_seconds")) if p_reg else None
+            max_rows = int(p_reg.get("recorder.max_buffer_rows")) if p_reg else None
+            min_disk = int(p_reg.get("recorder.min_free_disk_gb")) if p_reg else None
             return Recorder(
                 data_dir=data_dir,
                 manifest=manifest,
                 bus=bus,
                 scheduler=scheduler,
+                flush_seconds=flush_s,
+                max_buffer_rows=max_rows,
+                min_free_disk_gb=min_disk,
                 source="live",
                 session_id=self.run_id,
             )
@@ -2641,6 +2680,8 @@ class SessionRunner:
                         c["scheduler"].fire_due()
                         await c["oms"].check_timeouts()
                         await c["oms"].check_unfilled_orders()
+                        if not is_bt_mode and self._health_guards is not None:
+                            self._health_guards.check_staleness(clock.now())
                         continue
 
                     await _dispatch_market_event(ev_item)
@@ -2700,6 +2741,9 @@ class SessionRunner:
         sess_date = format_ist(now_dt)[:10]
         if getattr(self, "_last_bt_session_date", None) != sess_date:
             self._last_bt_session_date = sess_date
+            ledger = c.get("ledger")
+            if ledger is not None and hasattr(ledger, "set_start_of_day_baseline"):
+                ledger.set_start_of_day_baseline()
             if c.get("monitor") is not None:
                 c["monitor"].on_session_start(sess_date, now=now_dt)
         if is_bar:
@@ -2722,8 +2766,6 @@ class SessionRunner:
             "drawdown": max_dd,
         }
         self._equity_curve.append(pt_dict)
-        if hasattr(ledger, "set_start_of_day_baseline"):
-            ledger.set_start_of_day_baseline()
         journal.append(
             "portfolio.snapshot",
             {

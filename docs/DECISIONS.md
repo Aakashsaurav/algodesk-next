@@ -498,3 +498,10 @@ ADR-072 not used (numbering gap).
   4. Transient poll errors and timeouts emit one `control.poll_error` and one alert per outage episode with jittered back-off, scrubbing tokens from all outputs.
   5. `SessionRunner` computes `feed_delay_p95_by_exchange` into `metrics.json` (excluded from `result_hash`) and `ResultsWriter` renders per-exchange lines in `SUMMARY.md`. `SuspendWatcher` runs only with wall clocks (`not isinstance(clock, SimClock)`).
 - **Consequences:** Live and paper runs enable Telegram control out of the box once secrets are configured; replay reproduces mid-session `/pause` and `/killswitch on` deterministically; `TelegramClient.close()` joins its daemon thread cleanly so no background retries leak across tests.
+
+## ADR-106: M5 close
+- **Status:** Accepted (2026-12-06)
+- **Context:** M5-1 to M5-3b delivered trip policies, persisted `RiskState`, post-fill/order-age monitors, per-exchange health guards, outage policies, and Telegram control. M5-4 tested all cases through `SessionRunner` with fake feed, venue, clock, and Telegram.
+- **Decision:** Close M5 based on the 83-test `tests/core/failure/` suite, AST venue-path proof, parameter bounds/loosening property proofs, replay equality proof (`equal: True`), and updated docs (`RISK.md`, `ARCHITECTURE.md`, `PRD.md` v2.12, `STATUS.md`, `RUNBOOK.md`). Added research-only `risk.swing_nohalt.*` (`drawdown_halt_pct = 100.0`).
+- **Constraints:** Halted `swing` runs remain honest baselines; M5 thresholds stay `Proposed` pending calibration; kill-switch exit flattening moves to M6.
+

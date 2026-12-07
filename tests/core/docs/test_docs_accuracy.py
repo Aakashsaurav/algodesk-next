@@ -111,6 +111,11 @@ ALLOWED_NON_PARAM_NAMES = {
     "equity_daily.csv": "Daily mark-to-market equity curve CSV filename",
     "orders.csv": "Backtest orders log CSV filename",
     "round_trips.csv": "Closed round trips CSV filename",
+    "killswitch.change": "Journal event type for kill-switch state transition",
+    "killswitch.json": "Persisted kill-switch JSON state filename",
+    "risk_state.json": "Persisted risk state JSON filename",
+    "risk_profiles.toml": "Risk profile parameter defaults TOML filename",
+    "test_replay_and_proofs.py": "Failure suite replay and architecture proof test module",
 }
 
 KNOWN_RUNTIME_PREFIXES = (
@@ -298,7 +303,7 @@ def test_documented_check_sh_steps_match_scripts_check_sh() -> None:
 
 
 def test_docs_index_lists_exactly_all_docs_files() -> None:
-    """Step 9: docs/INDEX.md lists exactly the files in docs/ (and exactly 7 files)."""
+    """Step 9: docs/INDEX.md lists exactly the files in docs/ (8 files incl. RISK.md)."""
     root = find_project_root()
     docs_dir = root / "docs"
     actual_files = {f.name for f in docs_dir.glob("*.md")}
@@ -309,11 +314,12 @@ def test_docs_index_lists_exactly_all_docs_files() -> None:
         "INDEX.md",
         "PLUGINS.md",
         "PRD.md",
+        "RISK.md",
         "RUNBOOK.md",
         "STATUS.md",
     }
     assert actual_files == expected_exact, (
-        f"docs/ must contain exactly 7 files. Found: {sorted(actual_files)}"
+        f"docs/ must contain exactly 8 files. Found: {sorted(actual_files)}"
     )
 
     index_text = (docs_dir / "INDEX.md").read_text(encoding="utf-8")

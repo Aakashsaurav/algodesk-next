@@ -1,6 +1,6 @@
 # Architecture
 
-Owner: Aakash · Version: 1.1 · Date: 26 November 2026
+Owner: Aakash · Version: 1.2 · Date: 6 December 2026
 
 ## Summary
 
@@ -113,10 +113,17 @@ Secrets providers (`keychain`, `env`) expose name-based lookup via `SecretReader
 
 `run`, `replay`, and `feed probe` initialize daily-rotating scrubbed JSON logs (`logs/algodesk.log`), record lifecycle/latency/resource events in SQLite, emit periodic console status lines, and generate `algodesk session report` summaries. In paper/live on macOS, `ops.keep_awake` spawns `caffeinate -i -w <pid>` and `SuspendWatcher` detects sleep jumps.
 
-## 14. Current state & planned milestones
+## 14. Risk and Control
 
-Milestones **M0–M4 are complete** (foundations, walking skeleton, data layer, indicators/screens, backtester/reports). Remaining milestones:
-- **M5 Risk and control**: Risk profiles in registry, monitors, health guards, Telegram commands, outage policies.
+Pre-trade rules, post-fill monitors, runtime health guards, and Telegram control share a layered safety core:
+- **Order-path invariant**: Strategies emit `PlaceOrder`/`CancelOrder` intents checked by `RiskEngine.evaluate()`; `OrderManager` is the sole caller of venue `place()` and `cancel()`, enforcing duplicate-entry and `oversell_guard` protections plus unfilled `MARKET` order warn (30 s) and cancel (120 s) timers with late fills still applied.
+- **Trip policy & state**: `TripPolicy(scope, action, reset, clear_seconds)` separates operational blocks (`RiskState` persisted atomically to `data/state/risk_state.json`, failing closed on corruption) from the emergency `KillSwitch` (`data/state/killswitch.json`). Most-restrictive active block wins; resets follow `auto`, `next_session`, `next_week`, or `manual`.
+- **Health guards & outage policy**: `HealthGuards` monitors per-exchange `stale_receive`, `stale_exchange`, rolling `feed_delay_p95`, `suspension`, `strategy_errors`, and SNTP `clock_skew`; `OutagePolicyManager` executes per-strategy `hold_and_alert`, `manual_only`, or reducing `flatten_if_possible` via `RiskEngine -> OrderManager`.
+- **Remote control**: `ControlService` consumes outbound `Notifier.commands()` long-polls from `secret:telegram_chat_id`, journaling `control.command` with `seq` for identical `replay`, refusing loosening and kill-switch clears (CLI-only). See [Risk and Control](RISK.md).
+
+## 15. Current state & planned milestones
+
+Milestones **M0–M5 are complete** (foundations, walking skeleton, data layer, indicators/screens, backtester/reports, risk and control). Remaining milestones:
 - **M6 Zerodha plugin and shadow**: Zerodha venue (disabled by default), full order types, reconciliation, shadow mode.
 - **M7 Remote runner**: Profile B on static-IP host, login ceremony, supervisor, backups.
 - **M8 Extended paper** & **M9 Micro-live**: Multi-day paper campaigns and supervised live gates (§8.5).

@@ -193,7 +193,11 @@ class RiskEngine:
         stale_key = f"risk.{profile}.stale_data_seconds"
         stale_limit_s: float | None = None
         if hasattr(view.params, "get"):
-            exch = str(getattr(inst_id, "exchange", "") or "").lower()
+            inst_str = str(inst_id)
+            exch = getattr(inst_id, "exchange", None) or (
+                inst_str.split(":", 1)[0] if ":" in inst_str else ""
+            )
+            exch = str(exch).lower()
             if exch:
                 try:
                     ex_val: Any = view.params.get(f"risk.monitor.stale_receive.{exch}_seconds")

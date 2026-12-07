@@ -66,10 +66,10 @@ def test_runbook_cli_commands_failing_case_detects_bogus() -> None:
 
 
 def test_prd_and_status_milestones_consistent() -> None:
-    """PRD §12 milestone table and STATUS.md agree that M0-M4 are Done."""
+    """PRD §12 milestone table and STATUS.md agree that M0-M5 are Done."""
     prd = (ROOT / "docs" / "PRD.md").read_text(encoding="utf-8")
     status = (ROOT / "docs" / "STATUS.md").read_text(encoding="utf-8")
-    for m in ("M0", "M1", "M2", "M3", "M4"):
+    for m in ("M0", "M1", "M2", "M3", "M4", "M5"):
         assert re.search(rf"\|\s*{m}\s*\|.*\|\s*Done\s*\|", prd), f"{m} not Done in PRD.md"
         assert re.search(rf"\|\s*{m}\s*\|.*\|\s*Done\s*\|", status), f"{m} not Done in STATUS.md"
     assert "### M4 Requirement Status" in prd
@@ -78,12 +78,12 @@ def test_prd_and_status_milestones_consistent() -> None:
 
 
 def test_no_not_built_yet_for_built_items() -> None:
-    """ARCHITECTURE.md and STATUS.md must not claim M4 is unbuilt or in progress."""
+    """ARCHITECTURE.md and STATUS.md must not claim M4/M5 are unbuilt or in progress."""
     arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
     status = (ROOT / "docs" / "STATUS.md").read_text(encoding="utf-8")
     assert "Not built yet" not in arch
     assert "M4 in progress" not in status
-    assert "M0–M4 are complete" in arch or "M0-M4 are complete" in arch
+    assert "M0–M5 are complete" in arch or "M0-M5 are complete" in arch
 
 
 def test_doc_word_and_line_limits() -> None:

@@ -1,11 +1,11 @@
-# AlgoDesk Next — Product Requirements Document v2.11 (Platform)
+# AlgoDesk Next — Product Requirements Document v2.12 (Platform)
 
-Owner: Aakash · Version: 2.11 · Date: 26 November 2026
+Owner: Aakash · Version: 2.12 · Date: 6 December 2026
 
 | Field | Value |
 |---|---|
-| **Status** | Living requirements document (M0–M4 complete; M5 next). |
-| **Version / date** | 2.11 (repository edition), 26 November 2026. Supersedes v2.10 and earlier. M0–M4 complete; 12–25 Nov decisions recorded. |
+| **Status** | Living requirements document (M0–M5 complete; M6 next). |
+| **Version / date** | 2.12 (repository edition), 6 December 2026. Supersedes v2.11 and earlier. M0–M5 complete; failure-injection exit suite passes. |
 | **Owner** | Aakash (sole human supervisor) |
 | **Author** | Claude, acting as Product Manager and lead architect. AI coding agents report to this role. |
 | **Documentation rule** | This document follows its own rule (§9): summary first, short sections, one home per fact. |
@@ -795,7 +795,7 @@ Not reused: the duplicate broker clients, the second (live) order path, stub che
 | M2 | Data layer | Cache, gap-fill, validation, quarantine, instrument mapping and diffs, accumulation job, `data verify`, BSE and MCX calendars | FR-DAT P1 acceptance passes | Done |
 | M3 | Indicators and screens | Full built-in set, custom-indicator scaffold, TOML and Python screens, saved screen runs | A real screen runs on 500 symbols within budget | Done |
 | M4 | Backtester and reports | Backtest mode (bar and tick level), models, portfolio mode, results store, compare | Replay-equivalence test passes; reports reproducible | Done |
-| M5 | Risk and control | Risk profiles in the registry, monitors, health guards, Telegram commands, outage policies | Failure-injection suite passes | Planned |
+| M5 | Risk and control | Risk profiles in the registry, monitors, health guards, Telegram commands, outage policies | Failure-injection suite passes | Done |
 | M6 | Zerodha plugin and shadow | Zerodha venue (disabled by default), all order types, reconciliation, fee schedules, shadow mode | Conformance suite passes; shadow run reviewed | Planned |
 | M7 | Remote runner | Profile B on the static-IP host, login ceremony, probe, supervisor, backups | Latency numbers measured; recovery drills pass | Planned |
 | M8 | Extended paper | Campaign per promoted strategy | Plan criteria met | Planned |
@@ -824,6 +824,22 @@ Not reused: the duplicate broker clients, the second (live) order path, stub che
 | FR-SCR-6 | Done | `tests/core/screens/test_m3_4_screens_integration.py`, `tests/core/engine/test_m4_5_screen_context_and_service.py` |
 | FR-FEE-2 | Done | `tests/core/fees/test_m4_1d_dated_fees.py`, `tests/core/fees/test_m4_6_mcx_commodity_fees.py` |
 | FR-OPS | Partial | `FR-OPS-1,3,6,7` Done (`tests/core/ops/test_m1_20_power_and_suspend.py`, `tests/core/ops/test_doctor.py`, `tests/core/devtools/test_docs.py`); `FR-OPS-2,4,5` Later (M7) |
+
+### M5 Requirement Status
+
+| ID | Status | Evidence / Notes |
+|---|---|---|
+| FR-RSK-2 | Partial | Profiles (`conservative`, `swing`, `swing_nohalt`) in central registry (`config/params/risk_profiles.toml`), most-restrictive `RiskState` wins (`tests/core/failure/test_state_and_control.py`, `test_replay_and_proofs.py`); custom `RiskRule` plugins Later (M6+) |
+| FR-RSK-3 | Partial | Daily/weekly loss, drawdown halt, exposure, margin buffer, order rate, unfilled MARKET timer Done (`tests/core/failure/test_loss_and_limits.py`); `max_unhedged_seconds` multi-leg timer Later (M6 spreads) |
+| FR-RSK-4 | Partial | `stale_receive`, `stale_exchange`, `feed_delay_p95`, `suspension`, `strategy_errors`, `clock_skew` Done (`tests/core/failure/test_data_and_process.py`); broker error rate and reconciliation mismatch guards Later (M6 Zerodha) |
+| FR-RSK-5 | Done | Persistent atomic `KillSwitch`, survives restart, Telegram clear refused, CLI-only clear (`tests/core/failure/test_loss_and_limits.py::test_drawdown_halt_kills_and_survives_restart`, `tests/core/failure/test_state_and_control.py::test_killswitch_survives_restart`, `test_killswitch_cannot_be_cleared_from_telegram`) |
+| FR-RSK-6 | Done | Strategies cannot bypass risk; AST & stack proofs show only `OrderManager` calls venues (`tests/core/failure/test_replay_and_proofs.py::test_architecture_no_monitor_guard_command_calls_venue`, `test_architecture_only_order_manager_calls_venue_place_cancel`) |
+| FR-RSK-7 | Done | Per-strategy `outage_policy` (`hold_and_alert`, `flatten_if_possible`, `manual_only`) validated and routed via `OrderManager` (`tests/core/failure/test_state_and_control.py::test_outage_policies_through_runner`) |
+| FR-NTF-3 | Partial | Authorized `chat_id` commands (`/status`, `/positions`, `/report`, `/pause`, `/resume` + `/confirm`, `/killswitch on`, `/param show/set`), foreign chat ignored Done (`tests/core/failure/test_state_and_control.py`); `/approve` and `/reject` Later (M9 L1) |
+| FR-NTF-4 | Done | Outbound HTTP `getUpdates` long polling with zero inbound ports (`plugins/notifiers/telegram/client.py`, `tests/core/failure/test_state_and_control.py`) |
+| FR-NTF-6 | Later | Dedicated heartbeat / dead-man check deferred (session stats & `stale_receive` cover live monitoring in M5) |
+| FR-REG-3 | Done | `algodesk param set` & Telegram `/param set` validate bounds and journal actor, timestamps, old/new values, and reason (`tests/core/failure/test_state_and_control.py::test_telegram_param_set_loosening_refused`, `tests/core/params/`) |
+| FR-REG-4 | Done | Hot-reload between events; tightening applies immediately; loosening while armed in live mode requires typed confirmation and stages for next session start (`tests/core/failure/test_replay_and_proofs.py::test_action_toward_warn_is_always_loosen_across_all_monitors`) |
 
 **Schedule.** Today is Saturday 17 October 2026. My earlier drafts had the date wrong (they said 12 and 13 October), so the "Friday 16 October" aim had already passed; it is dropped. Quality comes first and dates are aims, not promises. Aims: the M0 design was approved on Sat 17 Oct and T0-1 starts now; M0 is done about Fri 23 Oct; the M1 walking skeleton about Fri 30 Oct. NSE holidays in this window must be checked (N-7). M0 plus M1 is roughly 8–10 working days with AI agents.
 
@@ -1127,7 +1143,16 @@ heartbeat_minutes = 15
 
 ---
 
-## Appendix F — Changes from v2.10
+## Appendix F — Changes from v2.11
+
+| Topic | v2.11 | v2.12 |
+|---|---|---|
+| Milestone table (§12) | M5 `Planned` | M5 marked `Done` (failure-injection exit suite `tests/core/failure/` passes) |
+| M5 requirement status (§12) | Not present | Added M5 requirement status table (`FR-RSK-2..7`, `FR-NTF-3,4,6`, `FR-REG-3,4`) with `Done`/`Partial`/`Later` and test evidence |
+| Research profile (`risk_profiles.toml`) | `conservative` and `swing` only | Documented `swing_nohalt` (exploratory unhalted research comparison only; halted `swing` remains honest baseline) |
+| M5 close decision | ADR-105 | Recorded ADR-106 M5 close (`docs/DECISIONS.md`) and new `docs/RISK.md` |
+
+### Previous changes (from v2.10 to v2.11)
 
 | Topic | v2.10 | v2.11 |
 |---|---|---|

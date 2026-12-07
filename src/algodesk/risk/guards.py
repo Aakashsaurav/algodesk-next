@@ -417,6 +417,30 @@ class HealthGuards:
             now_dt=now,
         )
 
+    def on_clock_skew(self, offset_ms: float, now_dt: datetime | None = None) -> bool:
+        """Block entries globally when clock offset exceeds ops.max_clock_offset_ms."""
+        now = (now_dt or self.clock.now()).astimezone(UTC)
+        max_ms = float(self._get_param("ops.max_clock_offset_ms", 500))
+        if abs(float(offset_ms)) > max_ms:
+            policy = TripPolicy(
+                scope=Scope.GLOBAL,
+                action=TripAction.BLOCK_ENTRIES,
+                reset=ResetRule.NEXT_SESSION,
+            )
+            self._start_guard(
+                policy=policy,
+                rule="clock_skew",
+                target="",
+                reason=f"Clock offset {offset_ms:.1f} ms exceeds {max_ms:.0f} ms",
+                values={"offset_ms": round(float(offset_ms), 1), "max_ms": max_ms},
+                now_dt=now,
+                wall_clock=True,
+            )
+            return True
+        if ("clock_skew", "") in self._active:
+            self._end_guard(rule="clock_skew", target="", ended_by="recovered", now_dt=now)
+        return False
+
     def all_events(self) -> list[dict[str, Any]]:
         """Return all guard events (completed + still active) as dictionaries."""
         out = [ev.to_dict() for ev in self._history]

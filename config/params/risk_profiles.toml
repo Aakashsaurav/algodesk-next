@@ -374,3 +374,192 @@ tighten = "up"
 description = "Reject SELL of a long position when qty exceeds held qty minus pending SELL qty"
 owner = "core"
 
+# Research comparison profile: copy of swing with drawdown halt disabled (100%)
+
+[[param]]
+name = "risk.swing_nohalt.per_trade_risk_pct"
+type = "float"
+default = 0.5
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Maximum loss if a trade's stop is hit as a percentage of capital"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_position_pct"
+type = "float"
+default = 20.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Largest single position as a percentage of capital"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_open_positions"
+type = "int"
+default = 5
+min = 1
+max = 100
+unit = "count"
+scope = "profile"
+tighten = "down"
+description = "Maximum concurrent open positions or position groups"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_gross_exposure_pct"
+type = "float"
+default = 100.0
+min = 0.0
+max = 1000.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Total gross market exposure allowed as a percentage of capital"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.margin_buffer_pct"
+type = "float"
+default = 25.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "up"
+description = "Minimum free cash percentage kept for exchange margin demands"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.daily_loss_limit_pct"
+type = "float"
+default = 4.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Daily realized loss threshold percentage to stop entering new positions"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.weekly_loss_limit_pct"
+type = "float"
+default = 8.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Weekly realized loss threshold percentage to stop entering new positions"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.drawdown_halt_pct"
+type = "float"
+default = 100.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Research-only unhalted drawdown ceiling (100% disables drawdown halt in backtest comparisons)"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_order_value_pct"
+type = "float"
+default = 25.0
+min = 0.0
+max = 100.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Fat-finger order size guard limiting any single order value"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.price_deviation_pct"
+type = "float"
+default = 2.0
+min = 0.0
+max = 50.0
+unit = "pct"
+scope = "profile"
+tighten = "down"
+description = "Maximum price deviation percentage allowed from last traded price"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_orders_per_minute"
+type = "int"
+default = 20
+min = 1
+max = 1000
+unit = "count/min"
+scope = "profile"
+tighten = "down"
+description = "Self-imposed order rate throttle per minute below broker limits"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_daily_trades"
+type = "int"
+default = 20
+min = 1
+max = 1000
+unit = "count/day"
+scope = "profile"
+tighten = "down"
+description = "Overtrading guard capping maximum completed trades in a day"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.stale_data_seconds"
+type = "float"
+default = 5.0
+min = 0.1
+max = 300.0
+unit = "s"
+scope = "profile"
+tighten = "down"
+description = "Maximum feed staleness in seconds allowed before blocking new entries"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.max_unhedged_seconds"
+type = "float"
+default = 5.0
+min = 0.1
+max = 300.0
+unit = "s"
+scope = "profile"
+tighten = "down"
+description = "Maximum duration in seconds a multi-leg order group may stay unhedged"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.prevent_duplicate_entry"
+type = "bool"
+default = true
+scope = "profile"
+tighten = "up"
+description = "Reject new entry intents when an entry order is pending or position exists for instrument and strategy"
+owner = "core"
+
+[[param]]
+name = "risk.swing_nohalt.oversell_guard"
+type = "bool"
+default = true
+scope = "profile"
+tighten = "up"
+description = "Reject SELL of a long position when qty exceeds held qty minus pending SELL qty"
+owner = "core"
+
+

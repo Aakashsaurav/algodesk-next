@@ -145,6 +145,7 @@ head -n 10 results/<run_id>/rebalances.csv
 - Backtests isolate state in `results/<run_id>/killswitch.json` and never touch `data/state/killswitch.json`.
 - `backtest.on_kill_switch = "continue"` (default) blocks new entries after breach while allowing reducing exits; `"stop"` halts immediately.
 - Swing strategies use `risk_profile = "swing"` (`daily_loss_limit_pct = 4.0`, `weekly_loss_limit_pct = 8.0`, `drawdown_halt_pct = 15.0`).
+- **Unhalted research comparison (`swing_nohalt`)**: Use `risk_profile = "swing_nohalt"` (exact copy of `swing` with `drawdown_halt_pct = 100.0`) only in exploratory backtests to compare signal behavior without a permanent drawdown halt; **the halted `swing` run is always the honest baseline**, and `swing_nohalt` must never be used for paper/live runs or acceptance decisions.
 
 ## Risk state and monitors
 
