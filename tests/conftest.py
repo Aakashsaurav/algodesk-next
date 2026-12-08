@@ -2,14 +2,43 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import os
 import shutil
 import socket
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+
+class RealRepoAccessError(RuntimeError):
+    """Raised immediately when a test attempts to resolve or write to real repository state."""
+
+
+_REAL_ROOT: Path = Path(__file__).resolve().parent.parent
+_REAL_STATE_DIRS: tuple[Path, ...] = (
+    _REAL_ROOT / "data",
+    _REAL_ROOT / "results",
+    _REAL_ROOT / "logs",
+    _REAL_ROOT / ".algodesk",
+)
+
+
+def _assert_not_real_repo_state(path: Path | str, *, allow_root: bool = False) -> Path:
+    """Raise RealRepoAccessError if path resolves to the real repo root or its state dirs."""
+    resolved = Path(path).resolve()
+    if not allow_root and resolved == _REAL_ROOT:
+        raise RealRepoAccessError(f"Real repository root access blocked during tests: {resolved}")
+    for state_dir in _REAL_STATE_DIRS:
+        if resolved == state_dir or state_dir in resolved.parents:
+            raise RealRepoAccessError(
+                f"Real repository state access blocked during tests: {resolved}"
+            )
+    return resolved
+
 
 _ORIGINAL_CONNECT = socket.socket.connect
 _ORIGINAL_CONNECT_EX = socket.socket.connect_ex
@@ -75,10 +104,131 @@ def _guarded_connect_ex(self: socket.socket, address: Any) -> int:
     )
 
 
+_ISOLATION_GUARDS_INSTALLED = False
+
+
+def _install_real_repo_guards() -> None:
+    """Install point-of-access guards against real repository state before test imports."""
+    global _ISOLATION_GUARDS_INSTALLED
+    if _ISOLATION_GUARDS_INSTALLED:
+        return
+    _ISOLATION_GUARDS_INSTALLED = True
+
+    import algodesk.cli.recon as cli_recon
+    import algodesk.cli.risk as cli_risk
+    import algodesk.engine.runner as engine_runner
+    import algodesk.journal.writer as journal_writer
+    import algodesk.ops as ops_pkg
+    import algodesk.ops.paths as ops_paths
+    import algodesk.ops.runtime as ops_runtime
+    import algodesk.params.registry as params_registry
+    import algodesk.risk.killswitch as risk_ks
+    import algodesk.risk.state as risk_state
+
+    orig_find_root = ops_paths.find_project_root
+    orig_open_rt = ops_runtime.open_runtime
+    orig_ks_init = risk_ks.KillSwitch.__init__
+    orig_ks_write = risk_ks.KillSwitch._write_atomic
+    orig_rs_init = risk_state.RiskState.__init__
+    orig_pr_init = params_registry.ParamRegistry.__init__
+    orig_j_init = journal_writer.Journal.__init__
+    orig_sr_init = engine_runner.SessionRunner.__init__
+    orig_path_mkdir = Path.mkdir
+    orig_path_write_text = Path.write_text
+    orig_path_write_bytes = Path.write_bytes
+
+    @functools.wraps(orig_find_root)
+    def _guarded_find_root(start: Path | str | None = None) -> Path:
+        res = orig_find_root(start)
+        if res.resolve() == _REAL_ROOT:
+            raise RealRepoAccessError(
+                f"find_project_root() resolved to real repository: {res} (use tmp_project)"
+            )
+        return res
+
+    @functools.wraps(orig_open_rt)
+    def _guarded_open_rt(root: Path | str | None = None, **kwargs: Any) -> Any:
+        if root is not None:
+            _assert_not_real_repo_state(root)
+        return orig_open_rt(root, **kwargs)
+
+    @functools.wraps(orig_ks_init)
+    def _guarded_ks_init(
+        self: Any, state_file: Path | str | None = None, *a: Any, **kw: Any
+    ) -> None:
+        if not kw.get("in_memory", False):
+            target = Path(state_file or "data/state/killswitch.json")
+            _assert_not_real_repo_state(target)
+        orig_ks_init(self, state_file, *a, **kw)
+
+    @functools.wraps(orig_ks_write)
+    def _guarded_ks_write(self: Any, data: dict[str, Any]) -> None:
+        if not getattr(self, "in_memory", False):
+            _assert_not_real_repo_state(self.state_file)
+        orig_ks_write(self, data)
+
+    @functools.wraps(orig_rs_init)
+    def _guarded_rs_init(
+        self: Any, state_file: Path | str | None = None, *a: Any, **kw: Any
+    ) -> None:
+        target = Path(state_file or "data/state/risk_state.json")
+        _assert_not_real_repo_state(target)
+        orig_rs_init(self, state_file, *a, **kw)
+
+    @functools.wraps(orig_pr_init)
+    def _guarded_pr_init(self: Any, db_path: Path | str, *a: Any, **kw: Any) -> None:
+        if str(db_path) != ":memory:":
+            _assert_not_real_repo_state(db_path)
+        orig_pr_init(self, db_path, *a, **kw)
+
+    @functools.wraps(orig_j_init)
+    def _guarded_j_init(self: Any, db_path: Path | str, *a: Any, **kw: Any) -> None:
+        _assert_not_real_repo_state(db_path)
+        orig_j_init(self, db_path, *a, **kw)
+
+    @functools.wraps(orig_sr_init)
+    def _guarded_sr_init(self: Any, runtime: Any, *a: Any, **kw: Any) -> None:
+        if getattr(runtime, "root", None) is not None:
+            _assert_not_real_repo_state(runtime.root)
+        orig_sr_init(self, runtime, *a, **kw)
+
+    @functools.wraps(orig_path_mkdir)
+    def _guarded_mkdir(self: Path, *a: Any, **kw: Any) -> None:
+        _assert_not_real_repo_state(self, allow_root=True)
+        orig_path_mkdir(self, *a, **kw)
+
+    @functools.wraps(orig_path_write_text)
+    def _guarded_write_text(self: Path, *a: Any, **kw: Any) -> int:
+        _assert_not_real_repo_state(self, allow_root=True)
+        return orig_path_write_text(self, *a, **kw)
+
+    @functools.wraps(orig_path_write_bytes)
+    def _guarded_write_bytes(self: Path, *a: Any, **kw: Any) -> int:
+        _assert_not_real_repo_state(self, allow_root=True)
+        return orig_path_write_bytes(self, *a, **kw)
+
+    ops_paths.find_project_root = _guarded_find_root
+    ops_pkg.find_project_root = _guarded_find_root
+    ops_runtime.find_project_root = _guarded_find_root
+    cli_risk.find_project_root = _guarded_find_root
+    cli_recon.find_project_root = _guarded_find_root
+    ops_runtime.open_runtime = _guarded_open_rt
+    risk_ks.KillSwitch.__init__ = _guarded_ks_init  # type: ignore[method-assign]
+    risk_ks.KillSwitch._write_atomic = _guarded_ks_write  # type: ignore[method-assign]
+    risk_state.RiskState.__init__ = _guarded_rs_init  # type: ignore[method-assign]
+    params_registry.ParamRegistry.__init__ = _guarded_pr_init  # type: ignore[method-assign]
+    journal_writer.Journal.__init__ = _guarded_j_init  # type: ignore[method-assign]
+    engine_runner.SessionRunner.__init__ = _guarded_sr_init  # type: ignore[method-assign]
+    Path.mkdir = _guarded_mkdir  # type: ignore[method-assign]
+    Path.write_text = _guarded_write_text  # type: ignore[method-assign]
+    Path.write_bytes = _guarded_write_bytes  # type: ignore[method-assign]
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     socket.socket.connect = _guarded_connect  # type: ignore[assignment]
     socket.socket.connect_ex = _guarded_connect_ex  # type: ignore[assignment]
+    _install_real_repo_guards()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
@@ -275,6 +425,46 @@ def tmp_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.chdir(proj)
     return proj
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_session_root(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Isolate the default project root and guard real repository state paths at point of access."""
+    session_root = tmp_path_factory.mktemp("algodesk_session_root")
+    shutil.copyfile(_REAL_ROOT / "pyproject.toml", session_root / "pyproject.toml")
+    if (_REAL_ROOT / ".importlinter").is_file():
+        shutil.copyfile(_REAL_ROOT / ".importlinter", session_root / ".importlinter")
+    if (_REAL_ROOT / "README.md").is_file():
+        shutil.copyfile(_REAL_ROOT / "README.md", session_root / "README.md")
+    if (_REAL_ROOT / "config").is_dir():
+        shutil.copytree(_REAL_ROOT / "config", session_root / "config")
+    if (_REAL_ROOT / "plugins").is_dir():
+        shutil.copytree(_REAL_ROOT / "plugins", session_root / "plugins")
+    for folder in ("src", "scripts", "docs", "tests"):
+        src_folder = _REAL_ROOT / folder
+        if src_folder.is_dir():
+            try:
+                os.symlink(src_folder, session_root / folder)
+            except OSError:
+                shutil.copytree(src_folder, session_root / folder)
+    for state_sub in ("data/state", "logs", "results", ".algodesk", ".local", "_workbench"):
+        (session_root / state_sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+    real_local_py = _REAL_ROOT / ".local" / "python"
+    if real_local_py.is_dir():
+        try:
+            os.symlink(real_local_py, session_root / ".local" / "python")
+        except OSError:
+            pass
+    real_conf = _REAL_ROOT / ".algodesk" / "conformance.json"
+    if real_conf.is_file():
+        shutil.copyfile(real_conf, session_root / ".algodesk" / "conformance.json")
+
+    prev_cwd = os.getcwd()
+    os.chdir(session_root)
+    try:
+        yield session_root
+    finally:
+        os.chdir(prev_cwd)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:

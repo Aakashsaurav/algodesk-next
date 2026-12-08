@@ -62,10 +62,24 @@ def test_indicators_show_unknown() -> None:
     assert "not found" in res.output
 
 
-def test_indicators_compute_sma_reliance() -> None:
+def _link_bar_cache(tmp_project: Path) -> None:
+    import os
+
+    real_root = Path(__file__).resolve().parents[3]
+    for sub in ("bars", "instruments"):
+        src = real_root / "data" / sub
+        dst = tmp_project / "data" / sub
+        if src.is_dir() and not dst.exists():
+            os.symlink(src, dst)
+
+
+def test_indicators_compute_sma_reliance(tmp_project: Path) -> None:
+    _link_bar_cache(tmp_project)
     res = runner.invoke(
         app,
         [
+            "--root",
+            str(tmp_project),
             "indicators",
             "compute",
             "sma",
@@ -91,10 +105,13 @@ def test_indicators_compute_sma_reliance() -> None:
     assert len(lines) >= 11
 
 
-def test_indicators_compute_bollinger() -> None:
+def test_indicators_compute_bollinger(tmp_project: Path) -> None:
+    _link_bar_cache(tmp_project)
     res = runner.invoke(
         app,
         [
+            "--root",
+            str(tmp_project),
             "indicators",
             "compute",
             "bollinger",
@@ -118,10 +135,13 @@ def test_indicators_compute_bollinger() -> None:
     assert "LOWER" in res.output
 
 
-def test_indicators_compute_macd() -> None:
+def test_indicators_compute_macd(tmp_project: Path) -> None:
+    _link_bar_cache(tmp_project)
     res = runner.invoke(
         app,
         [
+            "--root",
+            str(tmp_project),
             "indicators",
             "compute",
             "macd",

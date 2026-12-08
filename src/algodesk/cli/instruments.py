@@ -295,7 +295,7 @@ def instruments_zerodha_map_cmd(
     import tomllib
 
     from algodesk.config.loader import load_run
-    from algodesk.data.zerodha_map import load_zerodha_map
+    from algodesk.data.zerodha_map import is_equity_derived, load_zerodha_map
 
     with _open_rt(ctx, ensure=False) as rt:
         root = rt.paths.data.parent
@@ -328,7 +328,8 @@ def instruments_zerodha_map_cmd(
                 except Exception:
                     continue
 
-        missing = sorted(s for s in symbols if s not in z_map)
+        derived = sorted(s for s in symbols if s not in z_map and is_equity_derived(s))
+        missing = sorted(s for s in symbols if s not in z_map and not is_equity_derived(s))
         mapped = sorted(z_map.keys())
 
         if json_out or bool(getattr(ctx.obj, "json", False)):
@@ -336,8 +337,11 @@ def instruments_zerodha_map_cmd(
                 json.dumps(
                     {
                         "map_path": str(map_path),
+                        "derived_count": len(derived),
+                        "need_mapping_count": len(missing),
                         "mapped_count": len(mapped),
                         "universe_count": len(symbols),
+                        "derived": derived,
                         "missing": missing,
                         "check": check,
                     },
@@ -346,10 +350,12 @@ def instruments_zerodha_map_cmd(
             )
             return
 
-        typer.echo(f"Zerodha instrument map: {len(mapped)} mapped, {len(symbols)} in universe(s)")
+        typer.echo(
+            f"{len(derived)} equities derived, {len(missing)} need mapping, {len(mapped)} mapped"
+        )
         if missing:
-            typer.echo(f"Missing entries ({len(missing)}):")
+            typer.echo(f"Needs mapping ({len(missing)}):")
             for sym in missing:
                 typer.echo(f"  - {sym}")
         else:
-            typer.echo("All universe instruments have a Zerodha map entry.")
+            typer.echo("All non-equity universe instruments have a Zerodha map entry.")

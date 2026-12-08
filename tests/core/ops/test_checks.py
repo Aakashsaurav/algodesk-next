@@ -82,9 +82,7 @@ def test_check_python_version_pass_and_fail(tmp_path: Path) -> None:
 
 def test_check_env_isolated_pass_and_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     """env.isolated validates interpreter location and PYTHONNOUSERSITE."""
-    from algodesk.ops.paths import find_project_root
-
-    real_root = find_project_root()
+    real_root = Path(__file__).resolve().parents[3]
     # Baseline isolation in project should pass
     res_ok = _check_env_isolated(real_root)
     assert res_ok.ok is True

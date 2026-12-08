@@ -228,4 +228,9 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 - **Check instrument mappings**: `uv run algodesk instruments zerodha-map --check` lists universe symbols missing from `config/instruments/zerodha_map.toml`; fill derivative `tradingsymbol`, `lot_size`, and `tick_size` manually from Zerodha's master (never guess).
 - **Read-only account probe**: `uv run algodesk zerodha probe` (reuses `day` token or runs ephemeral 2FA login, calls allow-listed `GET` endpoints only, runs parsers + reconciler with empty local books, and writes sanitized field-type shapes to `results/probe_<timestamp>.json`).
 
+## Zerodha probe and kill-switch checks
+- **Probe errors**: HTTP 403 mid-probe instructs `algodesk login zerodha --force`; unexpected failures print `ERROR / WHERE / FIX` without `INTERNAL ERROR`.
+- **Kill-switch status & pre-start**: Status line shows `killswitch=CLEAR` or `killswitch=TRIPPED`. `doctor` (killswitch check), `run --prepare`, and `run` (paper/live) flag an ACTIVE kill-switch (`--allow-killed` overrides; `--observe` is exempt) and call out `test`/`prop` leftovers.
+- **Instrument map check**: `algodesk instruments zerodha-map --check` skips derived `NSE`/`BSE` equities and prints `N equities derived, M need mapping, K mapped`.
+
 

@@ -17,12 +17,12 @@ def test_find_project_root_from_current() -> None:
     assert (root / "src" / "algodesk").is_dir()
 
 
-def test_find_project_root_from_nested_subdir() -> None:
+def test_find_project_root_from_nested_subdir(tmp_project: Path) -> None:
     """find_project_root walks upward from deep subdirectory."""
-    root = find_project_root()
-    nested = root / "src" / "algodesk" / "ops"
+    nested = tmp_project / "nested" / "sub" / "ops"
+    nested.mkdir(parents=True)
     discovered = find_project_root(nested)
-    assert discovered == root
+    assert discovered == tmp_project
 
 
 def test_find_project_root_missing_raises_config_error(tmp_path: Path) -> None:

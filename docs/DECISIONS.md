@@ -555,6 +555,15 @@ ADR-072 not used (numbering gap).
   4. `algodesk zerodha probe` uses `ProbeTransport` (strictly `GET` on `/user/profile`, `/user/margins`, `/orders`, `/trades`, `/portfolio/positions`, `/portfolio/holdings`, and one `/instruments` reachability check), runs parsers + `Reconciler` on empty local books, writes sanitized field-type shapes to `results/probe_<ts>.json`, and masks client ids (`AB****`) in login/status outputs.
 - **Consequences:** Full paper-to-Zerodha translation and account payload compatibility are verified with zero network orders and zero secret/id leakage.
 
+## ADR-112: Shared Zerodha auth/probe construction, hard test isolation, and kill-switch/map clarity (M6-4b)
+- **Status:** Accepted (2026-12-08)
+- **Context:** Real `zerodha probe` crashed with `AttributeError: 'ZerodhaAuthFlow' object has no attribute 'config'`, an un-isolated test armed the real `data/state/killswitch.json` (detected only at session end), the status line showed `killswitch=ARMED` while clear, and `instruments zerodha-map --check` listed derived equities.
+- **Decision:**
+  1. `ZerodhaAuthFlow` exposes `@property def config` and honors `http_transport` on `PluginContext`; `cli/login_feed.py` provides shared `build_zerodha_auth_flow` and `build_zerodha_probe_client` used by `login zerodha`, `--check-only`, and `zerodha probe`, mapping 403 mid-probe to a login instruction and unexpected exceptions to three-line `ERROR/WHERE/FIX` (never `INTERNAL ERROR`).
+  2. `tests/conftest.py` installs `RealRepoAccessError` point-of-access guards in `pytest_configure` plus an autouse session root fixture (`_isolate_session_root`), failing immediately on any real-repo state resolution or write while retaining end-of-session hash verification.
+  3. Engine status line reports `killswitch=CLEAR` or `killswitch=TRIPPED` (never `ARMED`); `doctor` (killswitch check), `run --prepare`, and `run` (paper/live, unless `--allow-killed` or `--observe`) report `kill-switch is ACTIVE (reason, by, since): no orders will be placed` and call out `test`/`prop` leftovers; `instruments zerodha-map --check` excludes derived `NSE`/`BSE` equities and prints `N equities derived, M need mapping, K mapped`.
+- **Consequences:** `zerodha probe` matches `login zerodha`, tests cannot mutate real repo state even mid-run, and operators get accurate pre-start safety and mapping diagnostics.
+
 
 
 

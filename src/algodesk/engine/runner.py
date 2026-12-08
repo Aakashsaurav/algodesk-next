@@ -3278,7 +3278,7 @@ class SessionRunner:
             ords_str = str(len(c["oms"].orders) if "oms" in c else 0)
             fills_str = str(len(self._fills))
             ks_active = c["killswitch"].is_active() if "killswitch" in c else False
-            ks_str = "TRIPPED" if ks_active else "ARMED"
+            ks_str = "TRIPPED" if ks_active else "CLEAR"
             rss_str = f"{self._peak_rss_mb:.1f}MB"
 
             status_line = (

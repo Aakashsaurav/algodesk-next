@@ -1039,6 +1039,39 @@ def _build_data_doctor_checks(runtime: Runtime) -> list[DoctorCheck]:
     ]
 
 
+def format_killswitch_active_message(status: dict[str, Any]) -> str:
+    """Format the critical active kill-switch message, calling out test/prop leftovers."""
+    reason = str(status.get("reason") or "unknown")
+    by = str(status.get("by") or "unknown")
+    since = str(status.get("ts") or "unknown")
+    leftover = (
+        " (probably a test leftover)"
+        if (
+            by.strip().lower() in ("test", "prop")
+            or reason.strip().lower() in ("test", "prop")
+            or "by test" in reason.lower()
+        )
+        else ""
+    )
+    return f"kill-switch is ACTIVE ({reason}, {by}, {since}): no orders will be placed{leftover}"
+
+
+def _check_killswitch(runtime: Runtime, *, severity: Severity = Severity.CRITICAL) -> CheckResult:
+    from algodesk.risk.killswitch import KillSwitch
+
+    state_file = runtime.paths.data / "state" / "killswitch.json"
+    ks = KillSwitch(state_file=state_file)
+    if not ks.is_active():
+        return CheckResult(ok=True, message="Kill-switch is CLEAR")
+    msg = format_killswitch_active_message(ks.status())
+    return CheckResult(
+        ok=False,
+        severity=severity,
+        message=msg,
+        fix="Inspect the trip reason and run 'algodesk killswitch off --reason \"<why>\"' if safe",
+    )
+
+
 def _check_risk_state(runtime: Runtime) -> CheckResult:
     from algodesk.risk.state import RiskState
 
@@ -1260,6 +1293,13 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
             id="ops.power",
             severity=Severity.WARNING,
             run=lambda: check_power(runtime),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            id="risk.killswitch",
+            severity=Severity.CRITICAL,
+            run=lambda: _check_killswitch(runtime),
         )
     )
     checks.append(
@@ -1545,6 +1585,14 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
             run=lambda: check_power(runtime),
         )
     )
+    if mode_str != "backtest":
+        checks.append(
+            DoctorCheck(
+                id="risk.killswitch",
+                severity=Severity.WARNING,
+                run=lambda: _check_killswitch(runtime, severity=Severity.WARNING),
+            )
+        )
     checks.append(
         DoctorCheck(
             id="risk.state",

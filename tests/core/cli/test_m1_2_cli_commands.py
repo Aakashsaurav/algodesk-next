@@ -179,8 +179,14 @@ def test_cli_feed_probe(runner: CliRunner, monkeypatch: Any, tmp_path: Path) -> 
     assert "RELIANCE" in res.output
 
 
-def test_cli_doctor_run_demo_paper(runner: CliRunner) -> None:
-    res = runner.invoke(app, ["doctor", "--run", "demo_paper"])
+def test_cli_doctor_run_demo_paper(runner: CliRunner, tmp_project: Path, monkeypatch: Any) -> None:
+    from algodesk.api.checks import CheckResult
+
+    monkeypatch.setattr(
+        "algodesk.ops.checks._check_env_isolated",
+        lambda root: CheckResult(ok=True, message="Isolated env (test)"),
+    )
+    res = runner.invoke(app, ["--root", str(tmp_project), "doctor", "--run", "demo_paper"])
     # Doctor exits with code 1 due to warnings (port in use, cache absent)
     # or 0 if all checks pass.
     assert res.exit_code in (0, 1)

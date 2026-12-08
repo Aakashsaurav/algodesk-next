@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from typer.testing import CliRunner
@@ -11,12 +12,15 @@ from algodesk.api.checks import CheckResult, DoctorCheck, Severity
 from algodesk.cli.app import app
 
 
-def test_doctor_summary_line_and_exit_code(runner: CliRunner) -> None:
+def test_doctor_summary_line_and_exit_code(
+    runner: CliRunner, tmp_project: Path, monkeypatch: Any
+) -> None:
     """doctor outputs summary line as first line and exits code 0 on healthy workspace."""
-    from algodesk.ops.paths import find_project_root
-
-    root = find_project_root()
-    result = runner.invoke(app, ["--root", str(root), "doctor"])
+    monkeypatch.setattr(
+        "algodesk.ops.checks._check_env_isolated",
+        lambda root: CheckResult(ok=True, message="Isolated env (test)"),
+    )
+    result = runner.invoke(app, ["--root", str(tmp_project), "doctor"])
     lines = result.output.strip().splitlines()
     assert lines[0].startswith("DOCTOR:")
     assert "passed" in lines[0]

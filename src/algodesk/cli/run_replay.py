@@ -27,7 +27,7 @@ from algodesk.cli.secrets import _resolve_secrets_provider
 from algodesk.config.snapshot import build_effective
 from algodesk.engine.runner import SessionRunner
 from algodesk.logs.formatting import format_ist
-from algodesk.ops.checks import build_run_checks
+from algodesk.ops.checks import build_run_checks, format_killswitch_active_message
 from algodesk.ops.context import build_context
 from algodesk.ops.doctor import DoctorRegistry
 from algodesk.registry import get_run_config_plugins
@@ -48,6 +48,11 @@ def run_cmd(
     warmup_source: str | None = typer.Option(None, "--warmup-source", help="Warmup source"),
     refresh_master: bool = typer.Option(
         False, "--refresh-master", help="Force fresh download of instrument master"
+    ),
+    allow_killed: bool = typer.Option(
+        False,
+        "--allow-killed",
+        help="Allow starting paper or live session even when kill-switch is ACTIVE",
     ),
 ) -> None:
     """Execute a paper trading or live session with full engine wiring."""
@@ -133,8 +138,14 @@ def run_cmd(
             reg = DoctorRegistry()
             reg.register_many(checks)
             report = reg.run()
-            if report.critical > 0:
-                typer.echo(f"Preparation doctor check failed: {report.critical} critical error(s)")
+            from algodesk.ops.checks import _check_killswitch
+
+            ks_res = _check_killswitch(rt)
+            crit_count = report.critical + (0 if ks_res.ok else 1)
+            if crit_count > 0:
+                typer.echo(f"Preparation doctor check failed: {crit_count} critical error(s)")
+                if not ks_res.ok:
+                    typer.echo(f"  CRITICAL: {ks_res.message} (Fix: {ks_res.fix})")
                 for r in report.results:
                     if not r.ok and r.severity == Severity.CRITICAL:
                         typer.echo(f"  CRITICAL: {r.message} (Fix: {r.fix})")
@@ -155,6 +166,24 @@ def run_cmd(
             typer.echo("Doctor pre-start check: 0 critical")
             typer.echo(f"Preparation complete for run '{run_name}': all OK, doctor 0 critical")
             return
+
+        run_mode = str(getattr(getattr(eff.run, "run", None), "mode", "paper") or "paper").lower()
+        if not dry_run and not observe and run_mode in ("paper", "live"):
+            from algodesk.risk.killswitch import KillSwitch
+
+            ks = KillSwitch(state_file=rt.paths.data / "state" / "killswitch.json")
+            if ks.is_active():
+                ks_msg = format_killswitch_active_message(ks.status())
+                if not allow_killed:
+                    raise ConfigError(
+                        what=ks_msg,
+                        where="cli.run",
+                        fix=(
+                            "Clear with 'algodesk killswitch off --reason \"<why>\"' "
+                            "or pass --allow-killed"
+                        ),
+                    )
+                typer.echo(f"WARNING: {ks_msg} (--allow-killed set)")
 
         sec_prov = _resolve_secrets_provider(rt, run=run_name)
         runner = SessionRunner(

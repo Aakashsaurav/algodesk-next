@@ -103,6 +103,15 @@ def apply_zerodha_map_to_instrument(
     return dataclasses.replace(inst, broker_keys=keys)
 
 
+def is_equity_derived(canonical_id: str) -> bool:
+    """Return True when Zerodha translator derives the tradingsymbol without manual mapping."""
+    parts = [p.strip().upper() for p in str(canonical_id).split(":")]
+    if len(parts) < 3:
+        return False
+    exch, seg, sym = parts[0], parts[1], parts[2]
+    return exch in ("NSE", "BSE") and seg in ("EQ", "EQUITY") and bool(sym)
+
+
 def apply_zerodha_map(
     instruments: Sequence[Instrument],
     z_map: Mapping[str, ZerodhaInstrumentEntry],

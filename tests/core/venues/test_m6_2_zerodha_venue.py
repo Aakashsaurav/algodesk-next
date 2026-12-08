@@ -544,7 +544,7 @@ class _RuntimeProxy:
 
 
 def test_cli_login_zerodha_day_reuse_force_and_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALGODISK_TEST", "1")
     sec = _FakeSecrets(
@@ -556,12 +556,14 @@ def test_cli_login_zerodha_day_reuse_force_and_status(
         }
     )
 
-    p_reg = ParamRegistry(tmp_path / "params.db", mode=Mode.RESEARCH, armed=lambda: False)
+    p_reg = ParamRegistry(
+        tmp_project / "data" / "state" / "p_test.db", mode=Mode.RESEARCH, armed=lambda: False
+    )
     for s in load_defaults(REPO_ROOT / "config" / "params"):
         p_reg.register(s)
     p_reg.set("zerodha.token_storage", "day", reason="test day reuse", by="test")
 
-    with open_runtime(REPO_ROOT, ensure=False) as rt_orig:
+    with open_runtime(tmp_project, ensure=False) as rt_orig:
         rt = _RuntimeProxy(rt_orig, params=p_reg, secrets=sec)
         monkeypatch.setattr("algodesk.cli.login_feed._open_rt", lambda *_a, **_kw: _CtxMgr(rt))
         monkeypatch.setattr(
@@ -592,12 +594,14 @@ class _CtxMgr:
         return None
 
 
-def test_doctor_zerodha_token_and_redirect_and_paper_creds(tmp_path: Path) -> None:
-    p_reg = ParamRegistry(tmp_path / "params.db", mode=Mode.RESEARCH, armed=lambda: False)
+def test_doctor_zerodha_token_and_redirect_and_paper_creds(tmp_project: Path) -> None:
+    p_reg = ParamRegistry(
+        tmp_project / "data" / "state" / "p_doc1.db", mode=Mode.RESEARCH, armed=lambda: False
+    )
     for s in load_defaults(REPO_ROOT / "config" / "params"):
         p_reg.register(s)
 
-    with open_runtime(REPO_ROOT, ensure=False) as rt_orig:
+    with open_runtime(tmp_project, ensure=False) as rt_orig:
         # 1. Missing token in non-live -> WARNING; in live -> CRITICAL
         rt = _RuntimeProxy(rt_orig, params=p_reg, secrets=_FakeSecrets({}))
         res_miss_paper = _check_zerodha_token(rt, run_mode="paper")
@@ -1409,15 +1413,17 @@ def test_modify_and_cancel_unknown_order_rejected(tmp_path: Path) -> None:
 
 
 def test_cli_login_zerodha_none_mode_requires_check_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALGODISK_TEST", "1")
     sec = _FakeSecrets({"zerodha_api_key": "k1", "zerodha_api_secret": "s1"})
-    p_reg = ParamRegistry(tmp_path / "params.db", mode=Mode.RESEARCH, armed=lambda: False)
+    p_reg = ParamRegistry(
+        tmp_project / "data" / "state" / "p_none.db", mode=Mode.RESEARCH, armed=lambda: False
+    )
     for s in load_defaults(REPO_ROOT / "config" / "params"):
         p_reg.register(s)
 
-    with open_runtime(REPO_ROOT, ensure=False) as rt_orig:
+    with open_runtime(tmp_project, ensure=False) as rt_orig:
         rt = _RuntimeProxy(rt_orig, params=p_reg, secrets=sec)
         monkeypatch.setattr("algodesk.cli.login_feed._open_rt", lambda *_a, **_kw: _CtxMgr(rt))
         monkeypatch.setattr(
@@ -1430,12 +1436,14 @@ def test_cli_login_zerodha_none_mode_requires_check_only(
         assert "check-only" in res.output.lower()
 
 
-def test_doctor_zerodha_token_expired_and_invalid_redirect(tmp_path: Path) -> None:
-    p_reg = ParamRegistry(tmp_path / "params.db", mode=Mode.RESEARCH, armed=lambda: False)
+def test_doctor_zerodha_token_expired_and_invalid_redirect(tmp_project: Path) -> None:
+    p_reg = ParamRegistry(
+        tmp_project / "data" / "state" / "p_doc2.db", mode=Mode.RESEARCH, armed=lambda: False
+    )
     for s in load_defaults(REPO_ROOT / "config" / "params"):
         p_reg.register(s)
 
-    with open_runtime(REPO_ROOT, ensure=False) as rt_orig:
+    with open_runtime(tmp_project, ensure=False) as rt_orig:
         rt = _RuntimeProxy(
             rt_orig,
             params=p_reg,
@@ -1557,11 +1565,13 @@ def test_order_status_eod_on_quote_and_positions(tmp_path: Path) -> None:
 
 
 def test_cli_login_zerodha_manual_and_check_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALGODISK_TEST", "1")
     sec = _FakeSecrets({"zerodha_api_key": "k1", "zerodha_api_secret": "s1"})
-    p_reg = ParamRegistry(tmp_path / "params.db", mode=Mode.RESEARCH, armed=lambda: False)
+    p_reg = ParamRegistry(
+        tmp_project / "data" / "state" / "p_man.db", mode=Mode.RESEARCH, armed=lambda: False
+    )
     for s in load_defaults(REPO_ROOT / "config" / "params"):
         p_reg.register(s)
 
@@ -1587,7 +1597,7 @@ def test_cli_login_zerodha_manual_and_check_only(
         af._transport = httpx.MockTransport(handler)
         return af, parse_fn
 
-    with open_runtime(REPO_ROOT, ensure=False) as rt_orig:
+    with open_runtime(tmp_project, ensure=False) as rt_orig:
         rt = _RuntimeProxy(rt_orig, params=p_reg, secrets=sec)
         monkeypatch.setattr("algodesk.cli.login_feed._open_rt", lambda *_a, **_kw: _CtxMgr(rt))
         monkeypatch.setattr(

@@ -48,8 +48,10 @@ def test_resolve_test_targets_dedup_and_fallback() -> None:
 
 
 def test_t_sh_script_execution() -> None:
-    root = find_project_root()
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
     cmd = ["bash", "scripts/t.sh", "tests/core/cli/test_calendar_commands.py"]
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
     assert proc.returncode == 0
     assert "PASS:" in proc.stdout

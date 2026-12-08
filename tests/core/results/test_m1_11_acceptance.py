@@ -365,7 +365,12 @@ def test_final_marking_uses_latest_tick_ltp_when_depth_absent() -> None:
 
 def test_win_rate_with_real_20_fill_pattern() -> None:
     """20-fill all-BUY session produces exactly 0 closed round trips and 0.0% win rate."""
-    real_csv = Path("results/demo_paper_fast_paper_20261103_045807_2588bb/trades.csv")
+    real_csv = (
+        Path(__file__).resolve().parents[3]
+        / "results"
+        / "demo_paper_fast_paper_20261103_045807_2588bb"
+        / "trades.csv"
+    )
     assert real_csv.is_file(), "Reference trades.csv must exist"
     with open(real_csv, encoding="utf-8") as f:
         fills = list(csv.DictReader(f))

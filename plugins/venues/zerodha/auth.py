@@ -170,10 +170,17 @@ class ZerodhaAuthFlow:
     ) -> None:
         self._cfg = config
         self._ctx = ctx
-        self._transport = http_transport
+        self._transport = (
+            http_transport if http_transport is not None else getattr(ctx, "http_transport", None)
+        )
         self._browser_opener = browser_opener
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._pending_state: str | None = None
+
+    @property
+    def config(self) -> ZerodhaVenueConfig:
+        """Return the Zerodha venue configuration."""
+        return self._cfg
 
     def _param(self, name: str, default: Any) -> Any:
         if self._ctx is not None and getattr(self._ctx, "params", None) is not None:

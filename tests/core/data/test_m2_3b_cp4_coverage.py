@@ -426,32 +426,42 @@ def test_instrument_kind_property_detection() -> None:
     assert opt.kind == "option"
 
 
-def test_replay_net_pnl_baseline_exact() -> None:
+def test_replay_net_pnl_baseline_exact(tmp_project: Path) -> None:
     """Ensure baseline replay net P&L remains identical."""
+    import os
     import shutil
+
+    real_root = Path(__file__).resolve().parents[3]
+    sess_id = "demo_paper_fast_paper_20261102_055142_356d14"
+    shutil.copytree(real_root / "results" / sess_id, tmp_project / "results" / sess_id)
+    if (real_root / "data" / "ticks").is_dir():
+        os.symlink(real_root / "data" / "ticks", tmp_project / "data" / "ticks")
+    if (real_root / "data" / "bars").is_dir():
+        os.symlink(real_root / "data" / "bars", tmp_project / "data" / "bars")
+    if (real_root / "data" / "instruments").is_dir():
+        os.symlink(real_root / "data" / "instruments", tmp_project / "data" / "instruments")
 
     runner = CliRunner()
     res = runner.invoke(
         app,
         [
+            "--root",
+            str(tmp_project),
             "replay",
             "--session",
-            "demo_paper_fast_paper_20261102_055142_356d14",
+            sess_id,
             "--run",
             "demo_paper_fast",
         ],
     )
-    assert res.exit_code == 0
+    assert res.exit_code == 0, res.output
     res_path = None
     for line in res.output.splitlines():
         if "results folder:" in line:
             res_path = Path(line.split("results folder:")[-1].strip())
             break
     assert res_path is not None and res_path.exists()
-    try:
-        metrics = json.loads((res_path / "metrics.json").read_text(encoding="utf-8"))
-        assert Decimal(str(metrics["net_pnl"])) in (Decimal("-261.11"), Decimal("-253.44"))
-        assert Decimal(str(metrics["gross_pnl"])) == Decimal("-7.25")
-        assert metrics["trades"] == 29
-    finally:
-        shutil.rmtree(res_path, ignore_errors=True)
+    metrics = json.loads((res_path / "metrics.json").read_text(encoding="utf-8"))
+    assert Decimal(str(metrics["net_pnl"])) in (Decimal("-261.11"), Decimal("-253.44"))
+    assert Decimal(str(metrics["gross_pnl"])) == Decimal("-7.25")
+    assert metrics["trades"] == 29

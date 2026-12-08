@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from typer.testing import CliRunner
 
@@ -141,21 +142,36 @@ def test_cli_secrets_scan_fail_code_one(runner: CliRunner, tmp_path: Path) -> No
     assert "secrets.quoted_secret" in res.output
 
 
-def test_cli_doctor_runs_fifteen_checks(runner: CliRunner) -> None:
-    root = find_project_root()
-    res = runner.invoke(app, ["--root", str(root), "doctor"])
+def test_cli_doctor_runs_fifteen_checks(
+    runner: CliRunner, tmp_project: Path, monkeypatch: Any
+) -> None:
+    from algodesk.api.checks import CheckResult
+
+    monkeypatch.setattr(
+        "algodesk.ops.checks._check_env_isolated",
+        lambda root: CheckResult(ok=True, message="Isolated env (test)"),
+    )
+    res = runner.invoke(app, ["--root", str(tmp_project), "doctor"])
     assert res.exit_code in (0, 1)
-    assert any(f"DOCTOR: {p} passed" in res.output for p in (20, 21, 22, 23, 24, 25))
+    assert any(f"DOCTOR: {p} passed" in res.output for p in range(20, 32))
     assert "0 critical" in res.output
 
 
-def test_cli_doctor_check_ids_include_devtools(runner: CliRunner) -> None:
-    root = find_project_root()
-    res = runner.invoke(app, ["--root", str(root), "doctor", "--json"])
+def test_cli_doctor_check_ids_include_devtools(
+    runner: CliRunner, tmp_project: Path, monkeypatch: Any
+) -> None:
+    from algodesk.api.checks import CheckResult
+
+    monkeypatch.setattr(
+        "algodesk.ops.checks._check_env_isolated",
+        lambda root: CheckResult(ok=True, message="Isolated env (test)"),
+    )
+    res = runner.invoke(app, ["--root", str(tmp_project), "doctor", "--json"])
     assert res.exit_code in (0, 1)
     data = json.loads(res.output)
     check_ids = [r["id"] for r in data["results"]]
-    assert len(check_ids) == 29
+    assert len(check_ids) == 30
+    assert "risk.killswitch" in check_ids
     assert "zerodha.token" in check_ids
     assert "zerodha.redirect" in check_ids
     assert "control.telegram" in check_ids

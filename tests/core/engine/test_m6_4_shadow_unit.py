@@ -82,7 +82,7 @@ def test_cli_login_zerodha_check_only_masks_client_id(
             )
 
     monkeypatch.setattr(
-        "algodesk.cli.login_feed._load_zerodha_auth_flow",
+        "algodesk.cli.login_feed.build_zerodha_auth_flow",
         lambda rt, ctx: (_FakeAuth(), lambda raw, expected_state=None: "req"),
     )
     cli = CliRunner()
@@ -105,7 +105,7 @@ def test_cli_login_status_masks_zerodha_client_id(
             )
 
     monkeypatch.setattr(
-        "algodesk.cli.login_feed._load_zerodha_auth_flow",
+        "algodesk.cli.login_feed.build_zerodha_auth_flow",
         lambda rt, ctx: (_FakeAuth(), lambda raw, expected_state=None: "req"),
     )
     cli = CliRunner()
@@ -153,14 +153,23 @@ def test_cli_zerodha_probe_writes_sanitized_json(
             super().__init__(**kwargs)
 
     monkeypatch.setattr(
-        "algodesk.cli.zerodha._load_zerodha_auth_flow",
+        "algodesk.cli.zerodha.build_zerodha_auth_flow",
         lambda rt, ctx: (_FakeAuth(), lambda raw, expected_state=None: "req"),
     )
     monkeypatch.setattr(
-        "algodesk.cli.zerodha._load_zerodha_probe_helpers",
-        lambda rt: (_MockKiteTransport, run_zerodha_probe),
+        "algodesk.cli.zerodha.build_zerodha_probe_client",
+        lambda rt, ctx, auth, sess, tr: (
+            _MockKiteTransport(
+                base_url="https://api.kite.trade",
+                api_key="KEY_123",
+                access_token=sess.token,
+                translator=tr,
+                ctx=ctx,
+                state_dir=rt.paths.data / "state",
+            ),
+            run_zerodha_probe,
+        ),
     )
-    monkeypatch.setattr("algodesk.cli.zerodha.resolve_secret_ref", lambda ref, sec: "KEY_123")
 
     cli = CliRunner()
     res = cli.invoke(app, ["--root", str(tmp_project), "zerodha", "probe"])

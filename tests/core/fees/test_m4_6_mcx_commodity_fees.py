@@ -209,12 +209,11 @@ def test_regression_nse_equity_and_futures_unchanged(zerodha_schedule: Schedule)
     assert abs(fut_charges.total - Decimal("546.37")) <= Decimal("0.005")
 
 
-def test_fees_show_lists_commodity_components(tmp_path: Path) -> None:
+def test_fees_show_lists_commodity_components(tmp_project: Path) -> None:
     """`algodesk fees show zerodha_nse --as-of 2026-11-13` resolves commodity components."""
     from algodesk.cli.common import open_runtime
 
-    root_dir = Path(__file__).resolve().parents[3]
-    with open_runtime(root=root_dir, ensure=False) as rt:
+    with open_runtime(root=tmp_project, ensure=False) as rt:
         info = inspect_fee_schedule(rt, "zerodha_nse", as_of="2026-11-13")
         active = info["active_comps"]
         com_comps = [c for c in active if c.segment.lower() == "com"]

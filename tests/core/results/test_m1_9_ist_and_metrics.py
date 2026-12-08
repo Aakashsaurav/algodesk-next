@@ -333,7 +333,12 @@ def test_compute_round_trip_metrics_gross_winner_net_loser() -> None:
 
 def test_compute_round_trip_metrics_29_fill_pattern() -> None:
     """29-fill pattern with -7.25 gross P&L must NOT give 100% win rate."""
-    csv_path = Path("results/demo_paper_fast_paper_20261102_055142_356d14/trades.csv")
+    csv_path = (
+        Path(__file__).resolve().parents[3]
+        / "results"
+        / "demo_paper_fast_paper_20261102_055142_356d14"
+        / "trades.csv"
+    )
     assert csv_path.exists(), "Reference 29-fill trades.csv must exist"
     with open(csv_path, encoding="utf-8") as f:
         reader = csv.DictReader(f)
