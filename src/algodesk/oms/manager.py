@@ -6,7 +6,7 @@ Drives order placement, fills, timeouts, reconciliation, and event journaling.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -41,6 +41,8 @@ class OrderManager:
         schedule: Any,
         params: ParamReader | Mapping[str, Any],
         run_id: str = "run",
+        on_order_created: Callable[[Order], None] | None = None,
+        on_order_cancel: Callable[[Order], None] | None = None,
     ) -> None:
         self.bus = bus
         self.journal = journal
@@ -73,6 +75,8 @@ class OrderManager:
         self._unfilled_cancelled: set[str] = set()
         self.rejects_by_reason: dict[str, int] = {}
         self.notify: Any = None
+        self._on_order_created = on_order_created
+        self._on_order_cancel = on_order_cancel
 
     @property
     def duplicate_terminal_count(self) -> int:
@@ -241,6 +245,9 @@ class OrderManager:
                 self._record_reject(rej_reason)
                 self._submitted_times.pop(client_ref, None)
 
+        if self._on_order_created is not None:
+            self._on_order_created(order)
+
         return order
 
     async def cancel(self, client_ref: str) -> None:
@@ -258,6 +265,9 @@ class OrderManager:
         cancel_res = self.venue.cancel(client_ref)
         if inspect.isawaitable(cancel_res):
             await cancel_res
+
+        if self._on_order_cancel is not None:
+            self._on_order_cancel(order)
 
     def apply_venue_event(self, event: VenueEvent) -> None:
         """Apply venue event (ack, reject, partial, fill, cancel)."""

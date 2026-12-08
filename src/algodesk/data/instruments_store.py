@@ -99,7 +99,13 @@ class InstrumentStore:
     def load_master(self, source: str, dt: date, parser: Any | None = None) -> list[Instrument]:
         """Load instruments for a given date and source."""
         if parser is None and (source, dt) in self._master_cache:
-            return list(self._master_cache[(source, dt)])
+            cached = list(self._master_cache[(source, dt)])
+            z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
+            if z_map_path.is_file():
+                from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+
+                return apply_zerodha_map(cached, load_zerodha_map(z_map_path))
+            return cached
 
         pdir = self._dir_path(source, dt)
         master_file = pdir / "master.json.gz"
@@ -141,6 +147,12 @@ class InstrumentStore:
                 res.append(inst)
         if parser is None:
             self._master_cache[(source, dt)] = list(res)
+            z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
+            if z_map_path.is_file():
+                from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+
+                z_map = load_zerodha_map(z_map_path)
+                res = apply_zerodha_map(res, z_map)
         return res
 
     def _map_stored_record(self, item: dict[str, Any]) -> Instrument | None:

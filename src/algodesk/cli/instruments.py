@@ -279,3 +279,77 @@ def instruments_feasibility_cmd(
         typer.echo(
             "\nNote: Margin is not estimated; calculation is based on full lot notional value."
         )
+
+
+@instruments_app.command("zerodha-map")
+@handle_cli_errors
+def instruments_zerodha_map_cmd(
+    ctx: typer.Context,
+    check: bool = typer.Option(
+        False, "--check", help="List universe instruments lacking a Zerodha map entry"
+    ),
+    run: str | None = typer.Option(None, "--run", help="Specific run configuration name"),
+    json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Inspect or check manual Zerodha instrument mappings against run universes."""
+    import tomllib
+
+    from algodesk.config.loader import load_run
+    from algodesk.data.zerodha_map import load_zerodha_map
+
+    with _open_rt(ctx, ensure=False) as rt:
+        root = rt.paths.data.parent
+        map_path = root / "config" / "instruments" / "zerodha_map.toml"
+        z_map = load_zerodha_map(map_path)
+
+        symbols: set[str] = set()
+        runs_dir = root / "config" / "runs"
+        if run:
+            cfg = load_run(root, run)
+            for s in cfg.universe.symbols or []:
+                symbols.add(str(resolve_alias(s)))
+            if cfg.universe.group:
+                try:
+                    for s in get_group(cfg.universe.group) or []:
+                        symbols.add(str(resolve_alias(s)))
+                except Exception:
+                    pass
+        elif runs_dir.is_dir():
+            for toml_path in sorted(runs_dir.glob("*.toml")):
+                try:
+                    raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                    uni = raw.get("universe") or {}
+                    for s in uni.get("symbols") or []:
+                        symbols.add(str(resolve_alias(s)))
+                    grp = uni.get("group")
+                    if grp:
+                        for s in get_group(str(grp)) or []:
+                            symbols.add(str(resolve_alias(s)))
+                except Exception:
+                    continue
+
+        missing = sorted(s for s in symbols if s not in z_map)
+        mapped = sorted(z_map.keys())
+
+        if json_out or bool(getattr(ctx.obj, "json", False)):
+            typer.echo(
+                json.dumps(
+                    {
+                        "map_path": str(map_path),
+                        "mapped_count": len(mapped),
+                        "universe_count": len(symbols),
+                        "missing": missing,
+                        "check": check,
+                    },
+                    indent=2,
+                )
+            )
+            return
+
+        typer.echo(f"Zerodha instrument map: {len(mapped)} mapped, {len(symbols)} in universe(s)")
+        if missing:
+            typer.echo(f"Missing entries ({len(missing)}):")
+            for sym in missing:
+                typer.echo(f"  - {sym}")
+        else:
+            typer.echo("All universe instruments have a Zerodha map entry.")

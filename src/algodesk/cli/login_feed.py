@@ -173,7 +173,7 @@ def login_zerodha(
             report = auth_flow.check_only_verify(session, revoke=revoke)
             rev_note = "revoked" if report.revoked else "discarded locally (not stored)"
             typer.echo(
-                f"Zerodha check-only OK: user={report.user_id} "
+                f"Zerodha check-only OK: user={_mask_client_id(report.user_id)} "
                 f"margins={'ok' if report.margins_available else 'empty'} ({rev_note})"
             )
             return
@@ -184,6 +184,15 @@ def login_zerodha(
             else "06:00 IST"
         )
         typer.echo(f"Successfully authenticated with Zerodha! Access token stored until {exp_str}.")
+
+
+def _mask_client_id(client_id: str | None) -> str:
+    raw = str(client_id or "").strip()
+    if not raw:
+        return "**"
+    if len(raw) <= 2:
+        return raw[0] + "*"
+    return raw[:2] + ("*" * (len(raw) - 2))
 
 
 @login_app.command("status")
@@ -200,7 +209,7 @@ def login_status(
         )
         broker: Any = rt.plugins.create("broker", "upstox", config={}, ctx=p_ctx)
 
-        headers = ["PROVIDER", "AUTH_TYPE", "CONFIGURED", "VALID", "EXPIRES"]
+        headers = ["PROVIDER", "AUTH_TYPE", "CONFIGURED", "VALID", "EXPIRES", "USER"]
         rows: list[list[str]] = []
 
         # Analytics token check
@@ -216,9 +225,11 @@ def login_status(
             valid = broker.validate(sess)
             exp = broker.expires_at(sess)
             exp_str = exp.strftime("%Y-%m-%d") if exp else "never"
-            rows.append(["upstox", "analytics", "yes", "valid" if valid else "invalid", exp_str])
+            rows.append(
+                ["upstox", "analytics", "yes", "valid" if valid else "invalid", exp_str, "-"]
+            )
         else:
-            rows.append(["upstox", "analytics", "no", "-", "-"])
+            rows.append(["upstox", "analytics", "no", "-", "-", "-"])
 
         # OAuth access token check
         oauth_tok = None
@@ -233,9 +244,9 @@ def login_status(
             valid = broker.validate(sess)
             exp = broker.expires_at(sess)
             exp_str = exp.strftime("%Y-%m-%d %H:%M") if exp else "unknown"
-            rows.append(["upstox", "oauth", "yes", "valid" if valid else "invalid", exp_str])
+            rows.append(["upstox", "oauth", "yes", "valid" if valid else "invalid", exp_str, "-"])
         else:
-            rows.append(["upstox", "oauth", "no", "-", "-"])
+            rows.append(["upstox", "oauth", "no", "-", "-", "-"])
 
         # Zerodha Kite v3 token check (never prints token)
         try:
@@ -249,11 +260,21 @@ def login_status(
                     if z_sess.expires_at
                     else "unknown"
                 )
-                rows.append(["zerodha", "kite_v3", "yes", "valid" if z_valid else "expired", z_exp])
+                masked_uid = _mask_client_id(z_sess.user_id) if z_sess.user_id else "-"
+                rows.append(
+                    [
+                        "zerodha",
+                        "kite_v3",
+                        "yes",
+                        "valid" if z_valid else "expired",
+                        z_exp,
+                        masked_uid,
+                    ]
+                )
             else:
-                rows.append(["zerodha", "kite_v3", "no", "-", "-"])
+                rows.append(["zerodha", "kite_v3", "no", "-", "-", "-"])
         except Exception:
-            rows.append(["zerodha", "kite_v3", "no", "-", "-"])
+            rows.append(["zerodha", "kite_v3", "no", "-", "-", "-"])
 
     typer.echo(format_table(headers, rows))
 

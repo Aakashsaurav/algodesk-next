@@ -901,6 +901,7 @@ class SessionRunner:
         ledger = PortfolioLedger(clock=clock, starting_cash=starting_cash)
 
         oms_params = self.runtime.params or {"oms.submit_timeout_ms": 5000}
+        shadow_recorder = self._init_shadow(p_ctx, instruments, journal, clock)
         oms = OrderManager(
             bus=bus,
             journal=journal,
@@ -910,6 +911,8 @@ class SessionRunner:
             schedule=fee_schedule,
             params=oms_params,
             run_id=self.run_id,
+            on_order_created=shadow_recorder.on_order_created if shadow_recorder else None,
+            on_order_cancel=shadow_recorder.on_order_cancel if shadow_recorder else None,
         )
 
         risk_engine, killswitch, monitor = self._init_risk(
@@ -1113,6 +1116,44 @@ class SessionRunner:
                 "starting_cash": float(self.run_config.allocated_capital),
             }
         return self.runtime.plugins.create(PluginKind.VENUE, v_name, config=v_cfg, ctx=p_ctx)
+
+    def _init_shadow(
+        self,
+        p_ctx: PluginContext,
+        instruments: Mapping[InstrumentId, Instrument],
+        journal: Journal,
+        clock: Clock,
+    ) -> Any:
+        if not self.run_config or getattr(self.run_config, "shadow", None) is None:
+            return None
+        if self._is_replay:
+            return None
+        if self.mode != Mode.PAPER:
+            raise ConfigError(
+                what=f"Shadow mode is only valid in paper mode, got {self.mode.value!r}",
+                where="SessionRunner._init_shadow",
+                fix="Remove [shadow] or set run.mode = 'paper'",
+            )
+        v_name = self.run_config.execution_venue.plugin
+        v_info = self.runtime.plugins.info(PluginKind.VENUE, v_name)
+        if v_name != "sim" or v_info.manifest.capabilities.get("reconcilable", False):
+            raise ConfigError(
+                what=f"Shadow mode requires execution_venue 'sim', got {v_name!r}",
+                where="SessionRunner._init_shadow",
+                fix="Set [execution_venue] plugin = 'sim' or remove [shadow]",
+            )
+        from algodesk.engine.shadow import ShadowRecorder
+
+        t_name = self.run_config.shadow.translator  # type: ignore[union-attr]
+        translator: Any = self.runtime.plugins.create(
+            PluginKind.TRANSLATOR, t_name, config={}, ctx=p_ctx
+        )
+        return ShadowRecorder(
+            translator=translator,
+            journal=journal,
+            clock=clock,
+            instruments=instruments,
+        )
 
     def _init_fees(self, p_ctx: PluginContext) -> Any:
         assert self.run_config is not None
@@ -2022,6 +2063,17 @@ class SessionRunner:
             symbols = [r.symbol for r in res.rows if r.passed]
 
         from algodesk.data.aliases import resolve_alias
+        from algodesk.data.zerodha_map import apply_zerodha_map_to_instrument, load_zerodha_map
+
+        data_p = getattr(self.runtime.paths, "data", None) or getattr(
+            self.runtime.paths, "data_dir", None
+        )
+        z_map_path = (
+            Path(data_p).parent / "config" / "instruments" / "zerodha_map.toml"
+            if data_p is not None
+            else Path("config/instruments/zerodha_map.toml")
+        )
+        z_map = load_zerodha_map(z_map_path) if z_map_path.is_file() else {}
 
         inst_map: dict[InstrumentId, Instrument] = {}
         for s in sorted(symbols, key=str):
@@ -2041,6 +2093,8 @@ class SessionRunner:
                 isin=None,
                 broker_keys={},
             )
+            if z_map:
+                inst = apply_zerodha_map_to_instrument(inst, z_map)
             inst_map[canonical_id] = inst
             if str(canonical_id) != str(s):
                 inst_map[InstrumentId(s)] = inst

@@ -545,6 +545,16 @@ ADR-072 not used (numbering gap).
   4. HTTP 428 (`AuthorisationRequired`) in `venues/zerodha` maps to `venue_reject:authorisation` without retry, emits one Telegram alert with instructions, and increments `rejects_by_reason["venue_reject:authorisation"]`.
 - **Consequences:** Live sessions fail closed on broker state divergence while retaining an audited, reducing-only emergency exit path under an active kill-switch.
 
+## ADR-111: Shadow mode, manual Zerodha instrument map, and read-only probe (M6-4)
+- **Status:** Accepted (2026-12-08)
+- **Context:** Before risking live capital on Zerodha, paper sessions must validate every order against `translators/zerodha` without loading any `order_capable` plugin (INV-1), map instruments without guessing derivative tradingsymbols, and verify real account payloads read-only.
+- **Decision:**
+  1. `[shadow] translator = "zerodha"` in `RunConfig` is valid only when `run.mode = "paper"` and `execution_venue.plugin = "sim"`; `SessionRunner` loads only the pure `translator` plugin and hooks `OrderManager.submit`/`cancel` via `ShadowRecorder` (no transport, no credentials) to journal `shadow.request`, `shadow.cancel`, and `shadow.invalid` without altering paper flow or `compare_runs`.
+  2. `algodesk shadow report <run>` and `session report` (`Shadow:` <= 12 lines; `Venue:` when present) summarize order types/products, invalid reasons, sim-accepted/Zerodha-rejected counts, peak/daily rates vs limits, tag length, and unmapped symbols.
+  3. `config/instruments/zerodha_map.toml` maps canonical ids to Zerodha `tradingsymbol`, `lot_size`, and `tick_size`; `data/zerodha_map.py` validates lot/tick sizes at load and populates `Instrument.broker_keys["zerodha"]`; `algodesk instruments zerodha-map --check` lists unmapped universe symbols.
+  4. `algodesk zerodha probe` uses `ProbeTransport` (strictly `GET` on `/user/profile`, `/user/margins`, `/orders`, `/trades`, `/portfolio/positions`, `/portfolio/holdings`, and one `/instruments` reachability check), runs parsers + `Reconciler` on empty local books, writes sanitized field-type shapes to `results/probe_<ts>.json`, and masks client ids (`AB****`) in login/status outputs.
+- **Consequences:** Full paper-to-Zerodha translation and account payload compatibility are verified with zero network orders and zero secret/id leakage.
+
 
 
 

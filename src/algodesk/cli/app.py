@@ -37,8 +37,10 @@ from algodesk.cli.risk import killswitch_app, risk_app
 from algodesk.cli.run_replay import replay_cmd, results_app, run_cmd
 from algodesk.cli.secrets import secrets_app
 from algodesk.cli.session import session_app
+from algodesk.cli.shadow import shadow_app
 from algodesk.cli.spike import spike_app
 from algodesk.cli.telegram import telegram_app
+from algodesk.cli.zerodha import zerodha_app
 from algodesk.ops.checks import build_core_checks
 from algodesk.ops.fees import inspect_fee_schedule
 from algodesk.ops.runtime import Runtime
@@ -173,6 +175,8 @@ app.add_typer(recon_app, name="recon")
 app.command("flatten")(flatten_cmd)
 app.add_typer(results_app, name="results")
 app.add_typer(session_app, name="session")
+app.add_typer(shadow_app, name="shadow")
+app.add_typer(zerodha_app, name="zerodha")
 app.add_typer(telegram_app, name="telegram")
 app.add_typer(spike_app, name="spike")
 app.add_typer(

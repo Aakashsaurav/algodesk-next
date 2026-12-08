@@ -1,0 +1,43 @@
+# config/instruments/zerodha_map.toml
+# Manual Zerodha Kite Connect v3 instrument mapping.
+# Maps canonical InstrumentId -> Zerodha exchange, tradingsymbol, lot_size, tick_size.
+#
+# Derivative tradingsymbols (MCX/NFO/BFO) must be filled by the owner from Zerodha's
+# instrument master; never guess.
+#
+# Example for MCX gold (uncomment and set exact tradingsymbol, lot_size, tick_size once verified):
+# ["MCX:FUT:GOLD:2026-12-04"]
+# exchange = "MCX"
+# tradingsymbol = "GOLD26DECFUT"
+# lot_size = 1
+# tick_size = "1.00"
+
+["NSE:EQ:RELIANCE"]
+exchange = "NSE"
+tradingsymbol = "RELIANCE"
+lot_size = 1
+tick_size = "0.05"
+
+["NSE:EQ:TCS"]
+exchange = "NSE"
+tradingsymbol = "TCS"
+lot_size = 1
+tick_size = "0.05"
+
+["NSE:EQ:HDFCBANK"]
+exchange = "NSE"
+tradingsymbol = "HDFCBANK"
+lot_size = 1
+tick_size = "0.05"
+
+["NSE:EQ:INFY"]
+exchange = "NSE"
+tradingsymbol = "INFY"
+lot_size = 1
+tick_size = "0.05"
+
+["NSE:EQ:ICICIBANK"]
+exchange = "NSE"
+tradingsymbol = "ICICIBANK"
+lot_size = 1
+tick_size = "0.05"

@@ -303,3 +303,33 @@ def session_report_cmd(
             typer.echo(format_table(["INSTRUMENT", "PRODUCT", "QTY"], pos_table))
         else:
             typer.echo("\nOpen at stop:         None")
+
+        from algodesk.results.compare import _load_events_for_run
+        from algodesk.results.shadow import (
+            format_shadow_block,
+            format_venue_block,
+            summarize_shadow_events,
+            summarize_venue_events,
+        )
+
+        events = _load_events_for_run(rt.paths.results.parent, target_dir.name, target_dir)
+        int_min = 300
+        int_day = 4000
+        if rt.params is not None:
+            try:
+                v_m = rt.params.get("zerodha.orders_per_minute")
+                if v_m is not None:
+                    int_min = int(v_m.value if hasattr(v_m, "value") else v_m)
+                v_d = rt.params.get("zerodha.orders_per_day")
+                if v_d is not None:
+                    int_day = int(v_d.value if hasattr(v_d, "value") else v_d)
+            except Exception:
+                pass
+        shadow_sum = summarize_shadow_events(
+            events, internal_per_min=int_min, internal_per_day=int_day
+        )
+        for line in format_shadow_block(shadow_sum):
+            typer.echo(line)
+        venue_sum = summarize_venue_events(events)
+        for line in format_venue_block(venue_sum):
+            typer.echo(line)

@@ -222,4 +222,10 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
   - Telegram: `/flatten [instrument]` then `/confirm` within `control.confirm_seconds`.
 - HTTP 428 (`venue_reject:authorisation`) on a delivery sell is not retried; complete CDSL/depository TPIN authorisation at the broker before retrying.
 
+## Shadow mode, probe and instrument map
+- **Shadow paper run**: `uv run algodesk run demo_shadow` (uses `sim` venue + `translators/zerodha`; never loads `venues/zerodha` or opens broker sockets).
+- **Inspect shadow output**: `uv run algodesk shadow report <run>` or `uv run algodesk session report <run>` (`Shadow:` and `Venue:` blocks).
+- **Check instrument mappings**: `uv run algodesk instruments zerodha-map --check` lists universe symbols missing from `config/instruments/zerodha_map.toml`; fill derivative `tradingsymbol`, `lot_size`, and `tick_size` manually from Zerodha's master (never guess).
+- **Read-only account probe**: `uv run algodesk zerodha probe` (reuses `day` token or runs ephemeral 2FA login, calls allow-listed `GET` endpoints only, runs parsers + reconciler with empty local books, and writes sanitized field-type shapes to `results/probe_<timestamp>.json`).
+
 

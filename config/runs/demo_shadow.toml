@@ -1,0 +1,47 @@
+# config/runs/demo_shadow.toml — Fast paper run with Zerodha shadow translation
+# Runs on sim venue while building, validating, and journaling Zerodha requests without sending.
+
+allocated_capital = 100000
+
+[run]
+name = "demo_shadow"
+mode = "paper"
+stop_time = "15:35"
+
+[data_source]
+plugin = "upstox"
+auth_priority = ["analytics", "oauth"]
+
+[execution_venue]
+plugin = "sim"
+seed = 7
+
+[shadow]
+translator = "zerodha"
+
+[fees]
+schedule = "zerodha_nse"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "nse"
+
+[secrets]
+plugin = "keychain"
+
+[universe]
+symbols = [
+    "NSE:EQ:RELIANCE",
+    "NSE:EQ:TCS",
+    "NSE:EQ:HDFCBANK",
+    "NSE:EQ:INFY",
+    "NSE:EQ:ICICIBANK",
+]
+
+[[strategies]]
+plugin = "sma_cross"
+risk_profile = "conservative"
+params = { timeframe = "1m", fast = 3, slow = 8, qty = 1, exit_time = "15:15", product = "MIS" }
+
+[[notifiers]]
+plugin = "telegram"

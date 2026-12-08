@@ -18,6 +18,7 @@ from algodesk.config.models import (
     PluginRef,
     RunConfig,
     RunMeta,
+    ShadowConfig,
     StrategyConfig,
     UniverseConfig,
 )
@@ -38,6 +39,7 @@ _TOP_FIELDS = (
     "universe",
     "strategies",
     "notifiers",
+    "shadow",
 )
 
 
@@ -99,6 +101,7 @@ def parse_recorded_config(text: str) -> RunConfig:
         "RunConfig": RunConfig,
         "RunMeta": RunMeta,
         "BacktestConfig": BacktestConfig,
+        "ShadowConfig": ShadowConfig,
         "PluginRef": PluginRef,
         "FeesConfig": FeesConfig,
         "DeploymentConfig": DeploymentConfig,

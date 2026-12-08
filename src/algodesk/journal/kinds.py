@@ -101,6 +101,10 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "recon.mismatch",
     "recon.ack",
     "flatten.request",
+    # Shadow mode events (M6-4)
+    "shadow.request",
+    "shadow.cancel",
+    "shadow.invalid",
 }
 
 

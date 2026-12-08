@@ -495,3 +495,13 @@ class ZerodhaAuthFlow:
             margins_available=bool(margins),
             revoked=revoke,
         )
+
+
+def mask_client_id(client_id: str | None) -> str:
+    """Mask a broker client id: keep first two characters, replace the rest with '*'."""
+    raw = str(client_id or "").strip()
+    if not raw:
+        return "**"
+    if len(raw) <= 2:
+        return raw[0] + "*"
+    return raw[:2] + ("*" * (len(raw) - 2))

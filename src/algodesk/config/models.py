@@ -181,6 +181,21 @@ class BacktestConfig(BaseModel):
         return self
 
 
+class ShadowConfig(BaseModel):
+    """Configuration for shadow mode (pure order translation without sending)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    translator: str
+
+    @field_validator("translator")
+    @classmethod
+    def _validate_translator(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Shadow mode requires a non-empty translator name")
+        return v.strip()
+
+
 class RunConfig(BaseModel):
     """Complete run configuration assembled from layered TOML files."""
 
@@ -198,11 +213,33 @@ class RunConfig(BaseModel):
     strategies: list[StrategyConfig]
     notifiers: list[PluginRef] = Field(default_factory=list)
     backtest: BacktestConfig | None = None
+    shadow: ShadowConfig | None = None
+
+    def __repr_args__(self) -> Any:
+        for k, v in super().__repr_args__():
+            if k == "shadow" and v is None:
+                continue
+            yield k, v
 
     @model_validator(mode="after")
     def _validate_backtest_mode(self) -> RunConfig:
         if self.run.mode == Mode.BACKTEST and self.backtest is None:
             raise ValueError("Backtest mode requires [backtest] configuration")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_shadow_mode(self) -> RunConfig:
+        if self.shadow is not None:
+            if self.run.mode != Mode.PAPER:
+                raise ValueError(
+                    f"Shadow mode ([shadow]) is only valid when run.mode = 'paper', "
+                    f"got {self.run.mode.value!r}"
+                )
+            if self.execution_venue.plugin != "sim":
+                raise ValueError(
+                    f"Shadow mode ([shadow]) requires execution_venue.plugin = 'sim', "
+                    f"got {self.execution_venue.plugin!r}"
+                )
         return self
 
     @model_validator(mode="before")
