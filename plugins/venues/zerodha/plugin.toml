@@ -33,6 +33,7 @@ requests_per_second = 10
 
 [capabilities]
 live_trading = true
+reconcilable = true
 market_orders = true
 limit_orders = true
 stop_orders = true

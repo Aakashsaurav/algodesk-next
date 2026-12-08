@@ -589,3 +589,28 @@ scope = "global"
 tighten = "down"
 description = "Per-rule, per-instrument cooldown in seconds for block_entries/kill Telegram alerts (Proposed)"
 owner = "core"
+
+# --- reconciliation (M6-3, ADR-110) ---
+[[param]]
+name = "recon.interval_seconds"
+type = "int"
+default = 60
+min = 5
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Interval in seconds between periodic live broker reconciliations (Proposed)"
+owner = "core"
+
+[[param]]
+name = "recon.max_failures"
+type = "int"
+default = 3
+min = 1
+max = 20
+unit = "failures"
+scope = "global"
+tighten = "down"
+description = "Consecutive reconciliation read failures before blocking entries (Proposed)"
+owner = "core"

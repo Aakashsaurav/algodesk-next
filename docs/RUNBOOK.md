@@ -214,4 +214,12 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 - For daily reuse (`zerodha.token_storage=day`, valid until `06:00 IST` next day): `algodesk login zerodha` (use `--manual` to paste the redirect URL or `request_token`, `--force` to re-login).
 - Check token & redirect port status without printing secrets: `algodesk login status`, `algodesk doctor --only zerodha.redirect`, `algodesk doctor --only zerodha.token`.
 
+## Reconciliation and flatten
+- Inspect reconciliation status (read-only): `algodesk recon status` (reports `not applicable` in paper/sim).
+- Acknowledge a foreign broker order (e.g. placed from phone) for the day and clear its `unknown_at_broker` block: `algodesk recon ack <order_id> --reason "placed manually"`.
+- Emergency reducing-only flatten (works under active kill-switch, INV-12):
+  - CLI: `algodesk flatten [--strategy S] [--instrument X] --reason "..."` (prints plan, requires typing `FLATTEN <n> positions` or `--yes`).
+  - Telegram: `/flatten [instrument]` then `/confirm` within `control.confirm_seconds`.
+- HTTP 428 (`venue_reject:authorisation`) on a delivery sell is not retried; complete CDSL/depository TPIN authorisation at the broker before retrying.
+
 

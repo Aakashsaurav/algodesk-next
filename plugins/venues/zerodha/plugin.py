@@ -29,7 +29,9 @@ from algodesk.api import (
     PluginError,
     PluginManifest,
     Position,
+    Product,
     Quote,
+    Side,
     Validity,
     VenueAck,
     VenueEvent,
@@ -377,12 +379,31 @@ class ZerodhaVenuePlugin(PluginBase):
             )
         except NetworkError:
             return await self._resolve_unknown_order(client_ref, tag)
+        except AuthorisationRequired as exc:
+            msg = f"Authorisation required (HTTP 428) for {spec.instrument}: {exc.what}. {exc.fix}"
+            self._journal(
+                "venue.authorisation_required",
+                {
+                    "venue": "zerodha",
+                    "client_ref": client_ref,
+                    "instrument": str(spec.instrument),
+                    "reason": exc.what,
+                    "instruction": exc.fix,
+                },
+            )
+            self._emit_alert(msg)
+            return VenueAck(
+                client_ref=client_ref,
+                venue_ref="",
+                ts=now,
+                accepted=False,
+                reason=f"venue_reject:authorisation: {exc.what}",
+            )
         except (
             InputError,
             OrderError,
             MarginError,
             HoldingError,
-            AuthorisationRequired,
             RateLimited,
             GeneralError,
         ) as exc:
@@ -625,13 +646,114 @@ class ZerodhaVenuePlugin(PluginBase):
         """No-op for live broker venue (broker matches on exchange)."""
         _ = quote
 
+    def _resolve_instrument_from_broker(self, exchange: str, tradingsymbol: str) -> InstrumentId:
+        """Resolve Kite exchange + tradingsymbol back to a registered InstrumentId."""
+        ex_u = exchange.strip().upper()
+        sym_u = tradingsymbol.strip().upper()
+        for inst in self._instruments.values():
+            if inst.exchange.upper() == ex_u and inst.symbol.upper() == sym_u:
+                return inst.id
+            bkeys = getattr(inst, "broker_keys", None) or {}
+            if str(bkeys.get("zerodha", "")).upper() == sym_u:
+                return inst.id
+        seg = "FUT" if ex_u in ("NFO", "MCX", "BFO", "CDS") else "EQ"
+        return InstrumentId(f"{ex_u}:{seg}:{sym_u}")
+
+    def broker_orders(self) -> Sequence[dict[str, Any]]:
+        """Fetch full order book from GET /orders for reconciliation."""
+        try:
+            raw_list = self._transport.request("GET", "/orders", is_order=False, is_read=True)
+        except TokenError as exc:
+            self._handle_auth_lost(exc)
+            raise
+        if not isinstance(raw_list, list):
+            return ()
+
+        out: list[dict[str, Any]] = []
+        for raw in raw_list:
+            if not isinstance(raw, Mapping):
+                continue
+            parsed = self._translator.parse_order(raw, tag_map=self._tag_map)
+            tag = str(raw.get("tag") or "").strip()
+            mapped_ref = self._tag_map.to_client_ref(tag) if tag else None
+            is_ours = bool((mapped_ref is not None) or (parsed.client_ref in self._orders))
+            exch = str(raw.get("exchange") or "NSE")
+            tsym = str(raw.get("tradingsymbol") or "")
+            inst_id = self._resolve_instrument_from_broker(exch, tsym)
+            side_raw = str(raw.get("transaction_type") or "").upper()
+            side = Side(side_raw) if side_raw in ("BUY", "SELL") else None
+            prod_raw = str(raw.get("product") or "").upper()
+            product = Product(prod_raw) if prod_raw in ("CNC", "MIS", "NRML") else None
+            out.append(
+                {
+                    "order_id": str(raw.get("order_id") or ""),
+                    "tag": tag,
+                    "client_ref": mapped_ref or (parsed.client_ref if is_ours else None),
+                    "is_ours": is_ours,
+                    "instrument": inst_id,
+                    "side": side,
+                    "product": product,
+                    "qty": int(raw.get("quantity") or 0),
+                    "filled_qty": parsed.filled_qty,
+                    "pending_qty": parsed.pending_qty,
+                    "cancelled_qty": parsed.cancelled_qty,
+                    "state": parsed.state,
+                    "avg_price": parsed.avg_price,
+                }
+            )
+        return out
+
     def positions(self) -> Sequence[Position]:
-        """Live position reconciliation is implemented in M6-3."""
-        return ()
+        """Fetch net and day positions from GET /portfolio/positions."""
+        try:
+            data = self._transport.request(
+                "GET", "/portfolio/positions", is_order=False, is_read=True
+            )
+        except TokenError as exc:
+            self._handle_auth_lost(exc)
+            raise
+        if not isinstance(data, Mapping):
+            return ()
+
+        seen: dict[tuple[str, str], Position] = {}
+        for book in ("net", "day"):
+            rows = data.get(book)
+            if not isinstance(rows, list):
+                continue
+            for raw in rows:
+                if not isinstance(raw, Mapping):
+                    continue
+                qty = int(raw.get("quantity") or 0)
+                if qty == 0:
+                    continue
+                exch = str(raw.get("exchange") or "NSE")
+                tsym = str(raw.get("tradingsymbol") or "")
+                inst_id = self._resolve_instrument_from_broker(exch, tsym)
+                prod_raw = str(raw.get("product") or "CNC").upper()
+                product = Product(prod_raw) if prod_raw in ("CNC", "MIS", "NRML") else Product.CNC
+                key = (str(inst_id), product.value)
+                if key in seen:
+                    continue
+                avg_price = abs(Decimal(str(raw.get("average_price") or 0)))
+                realized = Decimal(str(raw.get("realised") or raw.get("realized") or 0))
+                unrealized = Decimal(str(raw.get("unrealised") or raw.get("unrealized") or 0))
+                seen[key] = Position(
+                    instrument=inst_id,
+                    product=product,
+                    qty=qty,
+                    avg_price=avg_price,
+                    realized=realized,
+                    unrealized=unrealized,
+                )
+        return tuple(seen.values())
 
     def funds(self) -> Funds:
         """Fetch available funds from GET /user/margins."""
-        data = self._transport.request("GET", "/user/margins", is_order=False, is_read=True)
+        try:
+            data = self._transport.request("GET", "/user/margins", is_order=False, is_read=True)
+        except TokenError as exc:
+            self._handle_auth_lost(exc)
+            raise
         eq = data.get("equity", {}) if isinstance(data, Mapping) else {}
         avail = eq.get("available", {}) if isinstance(eq, Mapping) else {}
         util = eq.get("utilised", {}) if isinstance(eq, Mapping) else {}

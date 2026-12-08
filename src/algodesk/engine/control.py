@@ -14,10 +14,12 @@ from algodesk.api.scrub import Scrubber
 
 @dataclass(slots=True)
 class PendingConfirm:
-    """Pending /resume confirmation awaiting /confirm."""
+    """Pending /resume or /flatten confirmation awaiting /confirm."""
 
     strategy: str | None
     expires_at: datetime
+    action: str = "resume"
+    instrument: str | None = None
 
 
 class ControlService:
@@ -36,6 +38,8 @@ class ControlService:
         status_fn: Callable[[], str] | None = None,
         positions_fn: Callable[[], str] | None = None,
         report_fn: Callable[[], str] | None = None,
+        flatten_plan_fn: Callable[[str | None], list[dict[str, Any]]] | None = None,
+        flatten_exec_fn: Callable[[str | None, str, str], str] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         seq_fn: Callable[[], int] | None = None,
         confirm_seconds: int | None = None,
@@ -52,6 +56,8 @@ class ControlService:
         self._status_fn = status_fn
         self._positions_fn = positions_fn
         self._report_fn = report_fn
+        self._flatten_plan_fn = flatten_plan_fn
+        self._flatten_exec_fn = flatten_exec_fn
         sys_clock = SystemClock()
         self._now_fn = now_fn or sys_clock.now
         self._seq_fn = seq_fn or (lambda: 0)
@@ -151,6 +157,8 @@ class ControlService:
             res = self._cmd_pause(args[0] if args else None, now)
         elif verb == "/resume":
             res = self._cmd_resume(args[0] if args else None, now)
+        elif verb == "/flatten":
+            res = self._cmd_flatten(args[0] if args else None, now)
         elif verb == "/confirm":
             res = self._cmd_confirm(now)
         elif verb == "/killswitch" and len(args) == 1 and args[0].lower() == "on":
@@ -197,13 +205,42 @@ class ControlService:
         scope = strategy or "global"
         return f"Send /confirm within {confirm_s}s to resume {scope}."
 
+    def _cmd_flatten(self, instrument: str | None, now: datetime) -> str:
+        if self._flatten_exec_fn is None:
+            return "Flatten unavailable in this mode."
+        plan = self._flatten_plan_fn(instrument) if self._flatten_plan_fn is not None else []
+        if self._flatten_plan_fn is not None and not plan:
+            target = instrument or "all instruments"
+            return f"No open positions to flatten for {target}."
+        confirm_s = (
+            self._confirm_seconds
+            if self._confirm_seconds is not None
+            else self._param_int("control.confirm_seconds", 60)
+        )
+        self._pending_confirm = PendingConfirm(
+            strategy=None,
+            expires_at=now + timedelta(seconds=confirm_s),
+            action="flatten",
+            instrument=instrument,
+        )
+        summary = ", ".join(
+            f"{p['instrument']}:{p['side']}:{p['qty']}({p['product']})" for p in plan
+        )
+        target = summary or (instrument or "all positions")
+        return f"Flatten plan [{target}]. Send /confirm within {confirm_s}s to execute."
+
     def _cmd_confirm(self, now: datetime) -> str:
         pending = self._pending_confirm
         self._pending_confirm = None
         if pending is None:
             return "Nothing pending to confirm."
         if now > pending.expires_at:
-            return "Confirmation expired. Send /resume again."
+            cmd_name = "/flatten" if pending.action == "flatten" else "/resume"
+            return f"Confirmation expired. Send {cmd_name} again."
+        if pending.action == "flatten":
+            if self._flatten_exec_fn is None:
+                return "Flatten unavailable in this mode."
+            return self._flatten_exec_fn(pending.instrument, "telegram", "telegram /flatten")
         if self._risk_state is None:
             return "RiskState unavailable."
         cleared = self._risk_state.resume_scope(pending.strategy, who="telegram", now=now)
@@ -289,7 +326,7 @@ class ControlService:
     def _help_line() -> str:
         return (
             "Commands: /status /positions /report /pause [s] /resume [s] "
-            "/confirm /killswitch on /param show|set"
+            "/flatten [inst] /confirm /killswitch on /param show|set"
         )
 
     def _scrub(self, text: str) -> str:

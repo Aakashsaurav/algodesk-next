@@ -95,6 +95,12 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "venue.response",
     "venue.resolve",
     "venue.auth",
+    "venue.authorisation_required",
+    # Reconciliation & flatten events (M6-3)
+    "recon.result",
+    "recon.mismatch",
+    "recon.ack",
+    "flatten.request",
 }
 
 

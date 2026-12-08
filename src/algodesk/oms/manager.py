@@ -89,7 +89,10 @@ class OrderManager:
         return self._orders.get(client_ref)
 
     def _record_reject(self, reason: str) -> None:
-        key = reason if reason.startswith("venue_reject:") else f"venue_reject:{reason}"
+        if reason.startswith("venue_reject:authorisation"):
+            key = "venue_reject:authorisation"
+        else:
+            key = reason if reason.startswith("venue_reject:") else f"venue_reject:{reason}"
         self.rejects_by_reason[key] = self.rejects_by_reason.get(key, 0) + 1
 
     def _transition(self, order: Order, to_state: OrderState, reason: str = "") -> None:

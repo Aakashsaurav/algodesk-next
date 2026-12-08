@@ -12,6 +12,12 @@ AlgoDesk Next enforces non-bypassable pre-trade rules, post-fill monitors, runti
 - **INV-4 (Fail closed)**: Unreadable/corrupt `risk_state.json` or `killswitch.json`, critical pre-start doctor failures, or unverified fee schedules block entry execution rather than falling back to permissive state.
 - **INV-5 (Audit trail)**: Every `risk.decision`, `risk.state`, `risk.cleared`, `guard.state`, `killswitch.change`, `order.unfilled_warn`, `order.unfilled_cancel`, and `control.command` writes to the hash-chained SQLite journal.
 - **INV-8 (Deterministic replay)**: Paper sessions record `control.command` with `seq`, while wall-clock timestamps inside `risk_events` and `feed_delay_p95_by_exchange` are excluded from `result_hash` so `replay` matches `equal: True`.
+- **INV-12 (Reducing-only flatten)**: `algodesk flatten` and Telegram `/flatten` + `/confirm` may only cancel open orders and place `MARKET` reducing orders (same product, `qty <= abs(held) - pending_reducing`) through `OrderManager` and `RiskEngine(flatten=True)`. Under an active kill-switch, nothing except `flatten=True` may reduce; oversell, instrument, and data-integrity checks remain active, and every request journals `flatten.request`.
+
+## Reconciliation and Flatten
+
+- **Reconciliation (`Reconciler`)**: Runs at start-up and every `recon.interval_seconds` (Proposed `60`) for `reconcilable` venues (`venues/zerodha`). Compares local orders, positions, and reserved funds against broker `/orders`, `/portfolio/positions` (`net`/`day`), and `/user/margins`. Mismatches (`missing_at_broker`, `unknown_at_broker`, `quantity_mismatch`, `state_mismatch`, `product_mismatch`, `position_mismatch`) or `recon.max_failures` (Proposed `3`) consecutive read failures raise a persisted global `block_entries` (`ResetRule.MANUAL`) and send a Telegram alert; `funds_low` warns only.
+- **Flatten**: Cancels open orders for affected instruments via `OrderManager`, then places `MARKET` reducing orders with the position's product via `RiskEngine(flatten=True)` -> `OrderManager`. HTTP 428 (`AuthorisationRequired`) rejects as `venue_reject:authorisation` without retry and sends one Telegram alert.
 
 ## Risk Profiles
 

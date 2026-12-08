@@ -535,6 +535,16 @@ ADR-072 not used (numbering gap).
   4. Order updates poll `GET /orders` adaptively (`venue.poll_interval_s` 1.0 s to `venue.poll_max_interval_s` 5.0 s) only while local orders are open, behind an `OrderUpdateSource` interface, calling `GET /trades` once per filled-quantity change. Unknown `place` outcomes resolve by `tag`; 403 `TokenException` locks the venue, journals `venue.auth`, alerts, and trips global `block_entries`.
 - **Consequences:** All live order placement, modification, cancellation, polling, and recovery are verified against `httpx.MockTransport` with zero network calls; a future WebSocket source can drop in behind `OrderUpdateSource`.
 
+## ADR-110: Live Reconciler, Reducing-Only Flatten (INV-12), and HTTP 428 Safety Net (M6-3)
+- **Status:** Accepted (2026-12-08)
+- **Context:** Live trading requires continuous reconciliation against the broker's order book, positions, and margins (REST polling only, no WebSocket), an emergency `flatten` path that works even when the kill-switch is active (INV-12), and a fail-closed handler for HTTP 428 (`AuthorisationRequired`).
+- **Decision:**
+  1. `Reconciler` (`src/algodesk/oms/reconciler.py`) performs pure read-only comparison of local OMS orders, ledger positions, and reserved funds against broker `GET /orders`, `GET /portfolio/positions` (`net` and `day`), and `GET /user/margins`, classifying `missing_at_broker`, `unknown_at_broker`, `quantity_mismatch`, `state_mismatch`, `product_mismatch`, `position_mismatch`, and `funds_low` (warn only).
+  2. `SessionRunner` reconciles at start-up before any entry and every `recon.interval_seconds` (Proposed `60`) for venues declaring capability `reconcilable` (`venues/zerodha`). Any mismatch or `recon.max_failures` (Proposed `3`) consecutive read failures journals `recon.mismatch` / `recon.result`, raises a global `block_entries` (`ResetRule.MANUAL`) in `RiskState`, and sends a Telegram alert. Foreign orders (`unknown_at_broker`) block entries until acknowledged via `algodesk recon ack <id> --reason "..."` (persisted for the IST day in `data/state/recon_state.json`).
+  3. **INV-12 (Reducing-only flatten)**: `algodesk flatten` (typed confirmation `FLATTEN <n> positions` or `--yes`) and Telegram `/flatten [instrument]` + `/confirm` cancel open orders for affected instruments and place `MARKET` reducing orders with the exact held product through `OrderManager` and `RiskEngine.evaluate(..., flatten=True)`. `flatten=True` bypasses the kill-switch, `block_entries`, and `ENTRY_ONLY_RULES` for reducing orders only while keeping the oversell guard (`held - pending_reducing`), instrument, and data checks active, journaling `flatten.request`.
+  4. HTTP 428 (`AuthorisationRequired`) in `venues/zerodha` maps to `venue_reject:authorisation` without retry, emits one Telegram alert with instructions, and increments `rejects_by_reason["venue_reject:authorisation"]`.
+- **Consequences:** Live sessions fail closed on broker state divergence while retaining an audited, reducing-only emergency exit path under an active kill-switch.
+
 
 
 

@@ -430,6 +430,8 @@ class SessionRunner:
         self._command_notifiers: list[Any] = []
         self._active_poll_tasks: list[asyncio.Task[None]] = []
         self._clock_skew_ms: float | None = None
+        self._recon_consecutive_failures: int = 0
+        self._pending_flatten_requests: list[tuple[str | None, str, str]] = []
 
     @property
     def mode_name(self) -> str:
@@ -861,6 +863,14 @@ class SessionRunner:
         """Instantiate and wire engine, oms, venue, risk, and plugins."""
         assert self.run_config is not None
         bus = EventBus()
+        alert_sink: list[Any] = []
+
+        def _on_venue_alert(msg: str) -> None:
+            if alert_sink:
+                alert_sink[0].notify_error(msg, source="venue")
+
+        import dataclasses
+
         p_ctx = build_context(
             mode=self.mode,
             run_id=self.run_id,
@@ -869,8 +879,12 @@ class SessionRunner:
             secrets=self._resolve_secrets(),
             scrubber=getattr(self.runtime, "scrubber", None),
         )
+        p_ctx = dataclasses.replace(p_ctx, on_alert=_on_venue_alert)
 
         venue = self._init_venue(p_ctx)
+        v_name = self.run_config.execution_venue.plugin
+        v_info = self.runtime.plugins.info(PluginKind.VENUE, v_name)
+        venue_reconcilable = bool(v_info.manifest.capabilities.get("reconcilable", False))
         instruments = self._resolve_universe()
         venue.configure([i.id for i in instruments.values()])
 
@@ -905,6 +919,7 @@ class SessionRunner:
         notifiers = self._init_notifiers(p_ctx)
         self._notifiers = notifiers
         notify = NotifyBridge(notifiers, bus=bus, journal=journal, clock=clock)
+        alert_sink.append(notify)
         monitor.notify = notify
         oms.notify = notify
         if self._health_guards is not None:
@@ -994,8 +1009,16 @@ class SessionRunner:
         if getattr(self, "_data_service", None) is None:
             self._data_service = self._init_data_service(p_ctx, journal)
 
+        from algodesk.oms.reconciler import Reconciler, ReconState
+
+        recon_state = ReconState(self.runtime.paths.data / "state" / "recon_state.json")
+        reconciler = Reconciler()
+
         return {
             "venue": venue,
+            "venue_reconcilable": venue_reconcilable,
+            "reconciler": reconciler,
+            "recon_state": recon_state,
             "instruments": instruments,
             "ledger": ledger,
             "oms": oms,
@@ -1083,7 +1106,7 @@ class SessionRunner:
         v_name = self.run_config.execution_venue.plugin
         p_info = self.runtime.plugins.info(PluginKind.VENUE, v_name)
         v_cfg: dict[str, object] = {}
-        if p_info.manifest.config_schema:
+        if p_info.manifest.config_schema and v_name == "sim":
             sim_seed = self.seed or getattr(self.run_config.execution_venue, "seed", 7)
             v_cfg = {
                 "seed": sim_seed,
@@ -1236,6 +1259,17 @@ class SessionRunner:
         scrubber = getattr(self.runtime, "scrubber", None)
         if scrubber is not None and hasattr(scrubber, "register"):
             scrubber.register(chat_id_str)
+
+        def _flatten_plan(inst: str | None) -> list[dict[str, Any]]:
+            from algodesk.engine.flatten import build_flatten_plan
+
+            return [i.to_dict() for i in build_flatten_plan(ledger.positions, instrument=inst)]
+
+        def _flatten_exec(inst: str | None, who: str, reason: str) -> str:
+            self._pending_flatten_requests.append((inst, who, reason))
+            target = inst or "all positions"
+            return f"Flatten queued for {target}."
+
         return ControlService(
             allowed_chat_id=chat_id_str,
             mode=self.mode,
@@ -1247,6 +1281,8 @@ class SessionRunner:
             status_fn=lambda: self._ctrl_status(ledger, killswitch, clock),
             positions_fn=lambda: self._ctrl_positions(ledger),
             report_fn=lambda: self._ctrl_report(ledger),
+            flatten_plan_fn=_flatten_plan,
+            flatten_exec_fn=_flatten_exec,
             now_fn=clock.now,
             seq_fn=lambda: self._tick_seq,
             scrubber=scrubber,
@@ -1381,6 +1417,7 @@ class SessionRunner:
         if self.runtime.params is not None and hasattr(self.runtime.params, "snapshot"):
             params_dict = self.runtime.params.snapshot()[1]
 
+        self._risk_view_builder = _risk_view_builder
         strat_rt = StrategyRuntime(
             registry=self.runtime.plugins,
             order_manager=oms,
@@ -1589,6 +1626,191 @@ class SessionRunner:
             on_bar_closed=_on_bar_sync,
             on_timer_bar_closed=_on_timer_close,
         )
+
+    async def flatten_now(
+        self,
+        c: dict[str, Any],
+        *,
+        instrument: str | None = None,
+        strategy: str | None = None,
+        who: str = "cli",
+        reason: str = "manual flatten",
+    ) -> Any:
+        """Execute reducing-only flatten through RiskEngine(flatten=True) -> OrderManager."""
+        from algodesk.engine.flatten import execute_flatten
+
+        ledger = c["ledger"]
+        oms = c["oms"]
+        risk_engine = c["risk_engine"]
+        venue = c.get("venue")
+        journal = getattr(self, "_active_journal", None)
+        rv_builder = c.get("risk_view_builder") or getattr(self, "_risk_view_builder", None)
+        if rv_builder is None:
+            raise SafetyViolation(
+                what="RiskViewContext builder unavailable for flatten",
+                where="SessionRunner.flatten_now",
+                fix="Ensure strategies/risk view are initialized before calling flatten",
+            )
+        return await execute_flatten(
+            positions=ledger.positions,
+            oms=oms,
+            risk_engine=risk_engine,
+            risk_view_builder=rv_builder,
+            journal=journal,
+            venue=venue,
+            who=who,
+            reason=reason,
+            instrument=instrument,
+            strategy=strategy,
+        )
+
+    async def _process_pending_flatten(self, c: dict[str, Any], clock: Clock) -> None:
+        if not self._pending_flatten_requests:
+            return
+        reqs = list(self._pending_flatten_requests)
+        self._pending_flatten_requests.clear()
+        for inst, who, reason in reqs:
+            await self.flatten_now(c, instrument=inst, who=who, reason=reason)
+
+    def _run_reconciliation(self, c: dict[str, Any], clock: Clock, journal: Journal) -> Any:
+        """Run one broker reconciliation pass when venue declares capability 'reconcilable'."""
+        if not c.get("venue_reconcilable", False):
+            return None
+        venue = c["venue"]
+        oms = c["oms"]
+        ledger = c["ledger"]
+        notify: NotifyBridge = c["notify"]
+        reconciler = c.get("reconciler")
+        recon_state = c.get("recon_state")
+        if reconciler is None or recon_state is None:
+            return None
+
+        now_dt = clock.now()
+        mf_raw = (
+            self.runtime.params.get("recon.max_failures")
+            if self.runtime.params is not None
+            else None
+        )
+        max_failures = int(getattr(mf_raw, "value", mf_raw)) if mf_raw is not None else None
+        margin_buf_pct = Decimal("25.0")
+        if self.runtime.params is not None:
+            prof = getattr(self.run_config, "risk_profile", None) or (
+                self.run_config.strategies[0].risk_profile
+                if self.run_config is not None and getattr(self.run_config, "strategies", None)
+                else "conservative"
+            )
+            try:
+                mb = self.runtime.params.get(f"risk.{prof}.margin_buffer_pct")
+                if mb is not None:
+                    margin_buf_pct = Decimal(str(getattr(mb, "value", mb)))
+            except Exception:
+                pass
+
+        try:
+            b_orders = venue.broker_orders() if hasattr(venue, "broker_orders") else ()
+            b_positions = venue.positions()
+            b_funds = venue.funds()
+        except Exception as exc:
+            self._recon_consecutive_failures += 1
+            err_msg = str(exc)
+            journal.append(
+                "recon.result",
+                {
+                    "ok": False,
+                    "error": err_msg,
+                    "consecutive_failures": self._recon_consecutive_failures,
+                    "ts": now_dt.isoformat(),
+                },
+            )
+            from algodesk.oms.reconciler import ReconResult
+
+            recon_state.record_result(
+                ReconResult(ts=now_dt, ok=False, error=err_msg),
+                consecutive_failures=self._recon_consecutive_failures,
+            )
+            if (
+                max_failures is not None
+                and self._recon_consecutive_failures >= max_failures
+                and self._risk_state is not None
+            ):
+                from algodesk.risk.state import ResetRule, Scope, TripAction, TripPolicy
+
+                policy = TripPolicy(
+                    action=TripAction.BLOCK_ENTRIES,
+                    reset=ResetRule.MANUAL,
+                    scope=Scope.GLOBAL,
+                )
+                reason = (
+                    f"Reconciliation failed {self._recon_consecutive_failures} consecutive times: "
+                    f"{err_msg}"
+                )
+                self._risk_state.add_block(
+                    policy=policy,
+                    rule="recon.read_failure",
+                    reason=reason,
+                    values={"failures": self._recon_consecutive_failures},
+                    now=now_dt,
+                )
+                notify.notify_risk_state(
+                    action="block_entries",
+                    rule="recon.read_failure",
+                    target="",
+                    reason=reason,
+                )
+            return None
+
+        self._recon_consecutive_failures = 0
+        recon_state._load()
+        acked_ids = recon_state.acked_order_ids(now_dt)
+        cap = (
+            Decimal(str(self.run_config.allocated_capital))
+            if self.run_config is not None
+            else Decimal("0")
+        )
+        margin_buf_amt = (cap * margin_buf_pct) / Decimal("100")
+        res = reconciler.reconcile(
+            local_orders=oms.orders,
+            local_positions=ledger.positions,
+            local_reserved_funds=ledger.margin_used,
+            broker_orders=b_orders,
+            broker_positions=b_positions,
+            broker_funds=b_funds,
+            margin_buffer_amount=margin_buf_amt,
+            acked_order_ids=acked_ids,
+            now=now_dt,
+        )
+        recon_state.record_result(res, consecutive_failures=0)
+        journal.append("recon.result", res.to_dict())
+
+        for w in res.warnings:
+            logger.warning("Reconciliation warning (%s): %s", w.kind, w.detail)
+
+        if res.mismatches:
+            from algodesk.risk.state import ResetRule, Scope, TripAction, TripPolicy
+
+            policy = TripPolicy(
+                action=TripAction.BLOCK_ENTRIES,
+                reset=ResetRule.MANUAL,
+                scope=Scope.GLOBAL,
+            )
+            for m in res.mismatches:
+                journal.append("recon.mismatch", m.to_dict())
+                reason = f"Reconciliation mismatch ({m.kind}) on {m.instrument}: {m.detail}"
+                if self._risk_state is not None:
+                    self._risk_state.add_block(
+                        policy=policy,
+                        rule=f"recon.{m.kind}",
+                        reason=reason,
+                        values=m.to_dict(),
+                        now=now_dt,
+                    )
+                notify.notify_risk_state(
+                    action="block_entries",
+                    rule=f"recon.{m.kind}",
+                    target=m.instrument,
+                    reason=reason,
+                )
+        return res
 
     async def _process_outage_flatten(self, c: dict[str, Any], clock: Clock) -> None:
         """Submit reducing MARKET orders through RiskEngine -> OMS when quotes return."""
@@ -2009,6 +2231,10 @@ class SessionRunner:
 
         # Schedule timers
         self._setup_timers(c, clock, journal)
+
+        # Start-up reconciliation before any entry is allowed (live / reconcilable venues)
+        if self.mode != Mode.BACKTEST and not self._is_replay and c.get("venue_reconcilable"):
+            self._run_reconciliation(c, clock, journal)
 
         # Warm-up registered indicators using DataService or saved session warm-up bars
         ind_mgr: IndicatorManager | None = c.get("ind_mgr")
@@ -2615,6 +2841,7 @@ class SessionRunner:
             try:
                 while True:
                     _drain_control_commands()
+                    await self._process_pending_flatten(c, clock)
                     if self._stop_event.is_set():
                         if self._stop_reason == "end of session" and not queue.empty():
                             while not queue.empty():
@@ -2629,6 +2856,7 @@ class SessionRunner:
                         ev_item = await asyncio.wait_for(queue.get(), timeout=poll_timeout)
                     except TimeoutError:
                         _drain_control_commands()
+                        await self._process_pending_flatten(c, clock)
                         if c.get("killswitch") is not None and c["killswitch"].is_active():
                             self.stop(reason="kill switch")
                             break
@@ -2682,6 +2910,7 @@ class SessionRunner:
 
                     await _dispatch_market_event(ev_item)
                     _drain_control_commands()
+                    await self._process_pending_flatten(c, clock)
                     if c.get("killswitch") is not None and c["killswitch"].is_active():
                         self.stop(reason="kill switch")
                         break
@@ -2829,6 +3058,21 @@ class SessionRunner:
                 start=now_dt + timedelta(seconds=snap_sec),
                 interval_seconds=snap_sec,
                 callback=_snapshot_portfolio,
+                collapse=True,
+            )
+
+        if not replay_has_events and self.mode != Mode.BACKTEST and c.get("venue_reconcilable"):
+            recon_val = (
+                self.runtime.params.get("recon.interval_seconds")
+                if self.runtime.params is not None
+                else None
+            )
+            recon_sec = float(getattr(recon_val, "value", recon_val) or 60.0)
+            scheduler.schedule_repeating(
+                "reconciliation",
+                start=now_dt + timedelta(seconds=recon_sec),
+                interval_seconds=recon_sec,
+                callback=lambda: self._run_reconciliation(c, clock, journal),
                 collapse=True,
             )
 
