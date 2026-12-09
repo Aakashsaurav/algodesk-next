@@ -1,11 +1,11 @@
-# AlgoDesk Next — Product Requirements Document v2.12 (Platform)
+# AlgoDesk Next — Product Requirements Document v2.13 (Platform)
 
-Owner: Aakash · Version: 2.12 · Date: 6 December 2026
+Owner: Aakash · Version: 2.13 · Date: 9 December 2026
 
 | Field | Value |
 |---|---|
-| **Status** | Living requirements document (M0–M5 complete; M6 next). |
-| **Version / date** | 2.12 (repository edition), 6 December 2026. Supersedes v2.11 and earlier. M0–M5 complete; failure-injection exit suite passes. |
+| **Status** | Living requirements document (M0–M6 complete; M7 next). |
+| **Version / date** | 2.13 (repository edition), 9 December 2026. Supersedes v2.12 and earlier. M0–M6 complete; Zerodha translator/venue, reconciler, shadow, and instrument map pass. |
 | **Owner** | Aakash (sole human supervisor) |
 | **Author** | Claude, acting as Product Manager and lead architect. AI coding agents report to this role. |
 | **Documentation rule** | This document follows its own rule (§9): summary first, short sections, one home per fact. |
@@ -796,7 +796,7 @@ Not reused: the duplicate broker clients, the second (live) order path, stub che
 | M3 | Indicators and screens | Full built-in set, custom-indicator scaffold, TOML and Python screens, saved screen runs | A real screen runs on 500 symbols within budget | Done |
 | M4 | Backtester and reports | Backtest mode (bar and tick level), models, portfolio mode, results store, compare | Replay-equivalence test passes; reports reproducible | Done |
 | M5 | Risk and control | Risk profiles in the registry, monitors, health guards, Telegram commands, outage policies | Failure-injection suite passes | Done |
-| M6 | Zerodha plugin and shadow | Zerodha venue (disabled by default), all order types, reconciliation, fee schedules, shadow mode | Conformance suite passes; shadow run reviewed | Planned |
+| M6 | Zerodha plugin and shadow | Zerodha venue (disabled by default), all order types, reconciliation, fee schedules, shadow mode | Conformance suite passes; shadow run reviewed | Done |
 | M7 | Remote runner | Profile B on the static-IP host, login ceremony, probe, supervisor, backups | Latency numbers measured; recovery drills pass | Planned |
 | M8 | Extended paper | Campaign per promoted strategy | Plan criteria met | Planned |
 | M9 | Micro-live | Live gates §8.5, smallest size, supervised (L1) | Your written approval | Planned |
@@ -840,6 +840,25 @@ Not reused: the duplicate broker clients, the second (live) order path, stub che
 | FR-NTF-6 | Later | Dedicated heartbeat / dead-man check deferred (session stats & `stale_receive` cover live monitoring in M5) |
 | FR-REG-3 | Done | `algodesk param set` & Telegram `/param set` validate bounds and journal actor, timestamps, old/new values, and reason (`tests/core/failure/test_state_and_control.py::test_telegram_param_set_loosening_refused`, `tests/core/params/`) |
 | FR-REG-4 | Done | Hot-reload between events; tightening applies immediately; loosening while armed in live mode requires typed confirmation and stages for next session start (`tests/core/failure/test_replay_and_proofs.py::test_action_toward_warn_is_always_loosen_across_all_monitors`) |
+
+### M6 Requirement Status
+
+| ID | Status | Evidence / Notes |
+|---|---|---|
+| FR-BRK-2 | Done | Zerodha browser/manual login (`127.0.0.1:5010/`, SHA-256 checksum, `zerodha.token_storage` `none` default / `day` opt-in, `--check-only`, `--force`), `tests/core/venues/test_m6_2_zerodha_venue.py` |
+| FR-BRK-3 | Done | `GET /user/profile` token validation on start, 403 `TokenException` fail-closed lock + `venue.auth` journal + alert (`tests/core/venues/test_m6_2_zerodha_venue.py`) |
+| FR-BRK-7 | Done | Core `RateLimiter` (`zerodha.orders_per_second`, `orders_per_minute`, `orders_per_day`, `other_per_second`), atomic IST-date daily counter (`tests/core/venues/test_m6_2_zerodha_venue.py`) |
+| FR-LIV-1 | Done | `venues/zerodha` `modes_allowed = ["live"]`, `order_capable = true`, INV-1 load guard (`tests/core/venues/test_m6_2_zerodha_venue.py`, `tests/core/engine/test_m6_4_shadow_probe.py`) |
+| FR-LIV-2 | Done | Deterministic base-36 `tag` (`derive_tag`), idempotent `place` + unknown-outcome `GET /orders` tag resolver (`tests/core/translators/test_m6_1_zerodha_translator.py`, `tests/core/venues/test_m6_2_zerodha_venue.py`) |
+| FR-LIV-3 | Done | Adaptive REST polling (`PollingOrderUpdateSource`, `GET /orders` + on-demand `GET /trades` per fill delta) behind `OrderUpdateSource` (`tests/core/venues/test_m6_2_zerodha_venue.py`) |
+| FR-LIV-4 | Done | `Reconciler` + `ReconState` with `recon.scope = universe` (default) \| `account`, daily baseline (`recon.baseline`), `recon ack`, `SessionRunner` wiring (`tests/core/oms/test_m6_3_reconciler_and_flatten.py`, `tests/core/oms/test_m6_6_recon_scope_and_baseline.py`, `tests/core/engine/test_m6_3_session_drills.py`) |
+| FR-LIV-5..7, 9, 10 | Later | Live micro-size promotion, live drift gates, and supervised arming deferred to M9 |
+| FR-LIV-8 | Done | `[shadow] translator = "zerodha"` in paper/`sim` mode, `ShadowRecorder`, `shadow report` (`tests/core/engine/test_m6_4_shadow_probe.py`) |
+| FR-LIV-11 | Done | Reducing-only `flatten` (INV-12) via CLI & Telegram `/flatten` + `/confirm`, bypasses kill-switch for reducing orders only (`tests/core/oms/test_m6_3_reconciler_and_flatten.py`) |
+| FR-LIV-12 | Done | Stage 1 (`MARKET`, `LIMIT`, `SL`, `SL-M`, `DAY`, `IOC`, `CNC`/`MIS`/`NRML`) and Stage 2 (`TTL`, `iceberg`, `co`, `amo`, `auction`, `autoslice`, translator-only GTT) (`tests/core/translators/test_m6_1_zerodha_translator.py`, `tests/core/translators/test_m6_5_stage2_and_gtt.py`) |
+| FR-LIV-13 | Later | Native/emulated bracket orders deferred until a strategy needs them (rule CB-4; `bracket_orders = false`) |
+| FR-LIV-14 | Done | Read-only `zerodha probe` (sanitized shapes verified against real account `results/probe_20261208_140231.json`), `instruments zerodha-map --fetch`/`--check` (`tests/core/translators/test_m6_6_probe_shapes.py`, `tests/core/data/test_m6_6_zerodha_map_fetch.py`) |
+| FR-LIV-15 | Done | HTTP 428 `AuthorisationRequired` fail-closed `venue_reject:authorisation` without retry + Telegram alert (`tests/core/engine/test_m6_3_session_drills.py`) |
 
 **Schedule.** Today is Saturday 17 October 2026. My earlier drafts had the date wrong (they said 12 and 13 October), so the "Friday 16 October" aim had already passed; it is dropped. Quality comes first and dates are aims, not promises. Aims: the M0 design was approved on Sat 17 Oct and T0-1 starts now; M0 is done about Fri 23 Oct; the M1 walking skeleton about Fri 30 Oct. NSE holidays in this window must be checked (N-7). M0 plus M1 is roughly 8–10 working days with AI agents.
 
@@ -1143,7 +1162,15 @@ heartbeat_minutes = 15
 
 ---
 
-## Appendix F — Changes from v2.11
+## Appendix F — Changes from v2.12
+
+| Topic | v2.12 | v2.13 |
+|---|---|---|
+| Milestone table (§12) | M6 `Planned` | M6 marked `Done` (translator, `venues/zerodha`, reconciler/flatten, shadow/probe, Stage 2, scope/baseline & map fetch) |
+| M6 requirement status (§12) | Not present | Added M6 requirement status table (`FR-BRK-2,3,7`, `FR-LIV-1..15`) with `Done`/`Later` and test evidence; `FR-LIV-13` & `FR-LIV-5,6,7,9,10` marked `Later` |
+| M6 close decision | ADR-106 (M5 close) | Recorded ADR-114 M6 close (`docs/DECISIONS.md`) and updated `ARCHITECTURE.md`, `STATUS.md`, `RISK.md`, `RUNBOOK.md` |
+
+### Previous changes (from v2.11 to v2.12)
 
 | Topic | v2.11 | v2.12 |
 |---|---|---|

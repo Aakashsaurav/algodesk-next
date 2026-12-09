@@ -18,6 +18,9 @@ from zoneinfo import ZoneInfo
 
 from algodesk.api.protocols import SystemClock
 from algodesk.api.trading import Funds, Order, OrderState, Position, Product
+from algodesk.journal.kinds import register_event_kind
+
+register_event_kind("recon.baseline")
 
 _IST = ZoneInfo("Asia/Kolkata")
 
@@ -64,6 +67,9 @@ class ReconResult:
     broker_positions_count: int = 0
     funds_available: Decimal = Decimal("0")
     error: str | None = None
+    scope: str = "universe"
+    foreign_other_orders_count: int = 0
+    foreign_other_positions_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-safe dictionary."""
@@ -78,6 +84,9 @@ class ReconResult:
             "broker_positions_count": self.broker_positions_count,
             "funds_available": str(self.funds_available),
             "error": self.error,
+            "scope": self.scope,
+            "foreign_other_orders_count": self.foreign_other_orders_count,
+            "foreign_other_positions_count": self.foreign_other_positions_count,
         }
 
 
@@ -118,29 +127,52 @@ class Reconciler:
         broker_funds: Funds,
         margin_buffer_amount: Decimal = Decimal("0"),
         acked_order_ids: Iterable[str] = (),
+        scope: str = "universe",
+        universe: Iterable[Any] | None = None,
+        our_tag_prefixes: Iterable[str] = (),
+        baseline: Mapping[tuple[str, str], int] | None = None,
         now: datetime | None = None,
     ) -> ReconResult:
         """Compare local state against broker state and classify mismatches."""
         ts = now or SystemClock().now()
         acked = set(acked_order_ids)
+        scope_norm = str(scope or "universe").strip().lower()
+        if scope_norm not in ("universe", "account"):
+            scope_norm = "universe"
+        universe_set: set[str] | None = {str(u) for u in universe} if universe is not None else None
+        filter_universe = scope_norm == "universe" and universe_set is not None
+        tag_prefixes = tuple(str(p) for p in our_tag_prefixes if p)
+
         mismatches: list[ReconMismatch] = []
         warnings: list[ReconMismatch] = []
+        foreign_other_orders = 0
+        foreign_other_positions = 0
 
         norm_bo = [_norm_broker_order(b) for b in broker_orders]
         bo_by_ref: dict[str, dict[str, Any]] = {}
         bo_by_oid: dict[str, dict[str, Any]] = {}
+        in_scope_orders_count = 0
         for bo in norm_bo:
             oid = str(bo.get("order_id") or "")
             cref = bo.get("client_ref")
+            tag_s = str(bo.get("tag") or "").strip()
+            inst_s = str(bo.get("instrument") or "UNKNOWN")
+            is_ours = bool(bo.get("is_ours", False)) or (
+                bool(tag_prefixes) and any(tag_s.startswith(p) for p in tag_prefixes)
+            )
+            if filter_universe and not is_ours and inst_s not in universe_set:  # type: ignore[operator]
+                foreign_other_orders += 1
+                continue
+            in_scope_orders_count += 1
             if cref:
                 bo_by_ref[str(cref)] = bo
             if oid:
                 bo_by_oid[oid] = bo
-            if not bo.get("is_ours", False) and oid and oid not in acked:
+            if not is_ours and oid and oid not in acked:
                 mismatches.append(
                     ReconMismatch(
                         kind="unknown_at_broker",
-                        instrument=str(bo.get("instrument") or "UNKNOWN"),
+                        instrument=inst_s,
                         order_id=oid,
                         detail=f"Foreign order {oid} (tag={bo.get('tag')!r}) at broker",
                         severity="block",
@@ -234,9 +266,21 @@ class Reconciler:
         local_map: dict[tuple[str, str], Position] = {
             (str(p.instrument), p.product.value): p for p in l_pos_seq if p.qty != 0
         }
-        broker_map: dict[tuple[str, str], Position] = {
-            (str(p.instrument), p.product.value): p for p in broker_positions if p.qty != 0
-        }
+        broker_map: dict[tuple[str, str], Position] = {}
+        for p in broker_positions:
+            if p.qty == 0:
+                continue
+            inst_s = str(p.instrument)
+            if filter_universe and inst_s not in universe_set:  # type: ignore[operator]
+                foreign_other_positions += 1
+                continue
+            broker_map[(inst_s, p.product.value)] = p
+
+        baseline_map: dict[tuple[str, str], int] = (
+            {(str(k[0]), str(k[1])): int(v) for k, v in baseline.items() if int(v) != 0}
+            if baseline is not None and scope_norm == "universe"
+            else {}
+        )
         local_by_inst: dict[str, set[str]] = {}
         broker_by_inst: dict[str, set[str]] = {}
         for inst_s, prod_s in local_map:
@@ -245,48 +289,68 @@ class Reconciler:
             broker_by_inst.setdefault(inst_s, set()).add(prod_s)
 
         prod_mismatch_insts: set[str] = set()
-        for key in sorted(set(local_map.keys()) | set(broker_map.keys())):
+        all_pos_keys = sorted(
+            set(local_map.keys()) | set(broker_map.keys()) | set(baseline_map.keys())
+        )
+        for key in all_pos_keys:
             inst_s, prod_s = key
             lp = local_map.get(key)
             bp = broker_map.get(key)
-            if lp is not None and bp is not None:
-                if lp.qty != bp.qty:
+            l_q = lp.qty if lp is not None else 0
+            b_q = bp.qty if bp is not None else 0
+            base_q = baseline_map.get(key, 0)
+            expected_q = base_q + l_q
+
+            if expected_q == b_q:
+                continue
+
+            l_prods = local_by_inst.get(inst_s, set())
+            b_prods = broker_by_inst.get(inst_s, set())
+            if (
+                base_q == 0
+                and (lp is None or bp is None)
+                and l_prods
+                and b_prods
+                and l_prods != b_prods
+            ):
+                if inst_s not in prod_mismatch_insts:
+                    prod_mismatch_insts.add(inst_s)
                     mismatches.append(
                         ReconMismatch(
-                            kind="position_mismatch",
+                            kind="product_mismatch",
                             instrument=inst_s,
-                            detail=f"Position {inst_s} ({prod_s}) local={lp.qty} broker={bp.qty}",
+                            detail=(
+                                f"Position {inst_s} product local={sorted(l_prods)} "
+                                f"broker={sorted(b_prods)}"
+                            ),
                             severity="block",
                         )
                     )
             else:
-                l_prods = local_by_inst.get(inst_s, set())
-                b_prods = broker_by_inst.get(inst_s, set())
-                if l_prods and b_prods and l_prods != b_prods:
-                    if inst_s not in prod_mismatch_insts:
-                        prod_mismatch_insts.add(inst_s)
-                        mismatches.append(
-                            ReconMismatch(
-                                kind="product_mismatch",
-                                instrument=inst_s,
-                                detail=(
-                                    f"Position {inst_s} product local={sorted(l_prods)} "
-                                    f"broker={sorted(b_prods)}"
-                                ),
-                                severity="block",
-                            )
+                if baseline is not None and scope_norm == "universe":
+                    delta = b_q - expected_q
+                    if l_q == 0 and delta != 0 and base_q != b_q:
+                        sign = "+" if delta > 0 else ""
+                        detail = (
+                            f"Position {inst_s} ({prod_s}) expected={expected_q} "
+                            f"(baseline={base_q} + local={l_q}) broker={b_q} "
+                            f"(foreign activity / baseline changed by {sign}{delta})"
+                        )
+                    else:
+                        detail = (
+                            f"Position {inst_s} ({prod_s}) expected={expected_q} "
+                            f"(baseline={base_q} + local={l_q}) broker={b_q}"
                         )
                 else:
-                    l_q = lp.qty if lp is not None else 0
-                    b_q = bp.qty if bp is not None else 0
-                    mismatches.append(
-                        ReconMismatch(
-                            kind="position_mismatch",
-                            instrument=inst_s,
-                            detail=f"Position {inst_s} ({prod_s}) local={l_q} broker={b_q}",
-                            severity="block",
-                        )
+                    detail = f"Position {inst_s} ({prod_s}) local={l_q} broker={b_q}"
+                mismatches.append(
+                    ReconMismatch(
+                        kind="position_mismatch",
+                        instrument=inst_s,
+                        detail=detail,
+                        severity="block",
                     )
+                )
 
         # Check funds (warn only)
         required_funds = max(margin_buffer_amount, local_reserved_funds)
@@ -310,20 +374,25 @@ class Reconciler:
             mismatches=mismatches,
             warnings=warnings,
             local_orders_count=len(local_orders),
-            broker_orders_count=len(norm_bo),
+            broker_orders_count=in_scope_orders_count,
             local_positions_count=len(local_map),
             broker_positions_count=len(broker_map),
             funds_available=broker_funds.available,
+            scope=scope_norm,
+            foreign_other_orders_count=foreign_other_orders,
+            foreign_other_positions_count=foreign_other_positions,
         )
 
 
 class ReconState:
-    """Persisted daily reconciliation state (foreign order acks & last run summary)."""
+    """Persisted daily reconciliation state (foreign order acks, baseline & last run summary)."""
 
     def __init__(self, state_file: Path) -> None:
         self.state_file = Path(state_file)
         self._date: str = _ist_date()
         self._acked_orders: dict[str, dict[str, str]] = {}
+        self._baseline: dict[tuple[str, str], int] = {}
+        self._baseline_set: bool = False
         self._last_result: dict[str, Any] | None = None
         self._consecutive_failures: int = 0
         self._load()
@@ -339,6 +408,15 @@ class ReconState:
                     acks = data.get("acked_orders", {})
                     if isinstance(acks, dict):
                         self._acked_orders = {str(k): dict(v) for k, v in acks.items()}
+                    raw_base = data.get("baseline", {})
+                    if isinstance(raw_base, dict):
+                        parsed_base: dict[tuple[str, str], int] = {}
+                        for k, v in raw_base.items():
+                            if "|" in str(k):
+                                inst_s, prod_s = str(k).rsplit("|", 1)
+                                parsed_base[(inst_s, prod_s)] = int(v)
+                        self._baseline = parsed_base
+                    self._baseline_set = bool(data.get("baseline_set", False))
                 self._date = today
                 lr = data.get("last_result")
                 if isinstance(lr, dict):
@@ -353,6 +431,8 @@ class ReconState:
         payload = {
             "date": self._date,
             "acked_orders": self._acked_orders,
+            "baseline": {f"{k[0]}|{k[1]}": v for k, v in sorted(self._baseline.items())},
+            "baseline_set": self._baseline_set,
             "last_result": self._last_result,
             "consecutive_failures": self._consecutive_failures,
         }
@@ -364,6 +444,32 @@ class ReconState:
         if today != self._date:
             self._date = today
             self._acked_orders.clear()
+            self._baseline.clear()
+            self._baseline_set = False
+
+    def has_baseline(self, now: datetime | None = None) -> bool:
+        """Return True when a position baseline has been recorded for today's IST date."""
+        self._roll_day(now)
+        return self._baseline_set
+
+    def baseline(self, now: datetime | None = None) -> dict[tuple[str, str], int] | None:
+        """Return today's position baseline map if recorded, else None."""
+        self._roll_day(now)
+        return dict(self._baseline) if self._baseline_set else None
+
+    def set_baseline(
+        self,
+        baseline: Mapping[tuple[str, str], int],
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Persist today's position baseline map atomically."""
+        self._roll_day(now)
+        self._baseline = {
+            (str(k[0]), str(k[1])): int(v) for k, v in baseline.items() if int(v) != 0
+        }
+        self._baseline_set = True
+        self._save()
 
     def acked_order_ids(self, now: datetime | None = None) -> set[str]:
         """Return set of foreign order IDs acknowledged for today's IST date."""
@@ -396,6 +502,8 @@ class ReconState:
         return {
             "date": self._date,
             "acked_orders": dict(self._acked_orders),
+            "baseline": {f"{k[0]}|{k[1]}": v for k, v in sorted(self._baseline.items())},
+            "baseline_set": self._baseline_set,
             "last_result": self._last_result,
             "consecutive_failures": self._consecutive_failures,
         }

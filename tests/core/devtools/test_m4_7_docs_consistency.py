@@ -83,7 +83,7 @@ def test_no_not_built_yet_for_built_items() -> None:
     status = (ROOT / "docs" / "STATUS.md").read_text(encoding="utf-8")
     assert "Not built yet" not in arch
     assert "M4 in progress" not in status
-    assert "M0–M5 are complete" in arch or "M0-M5 are complete" in arch
+    assert "M0–M6 are complete" in arch or "M0-M6 are complete" in arch
 
 
 def test_doc_word_and_line_limits() -> None:

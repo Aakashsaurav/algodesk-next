@@ -288,19 +288,41 @@ def instruments_zerodha_map_cmd(
     check: bool = typer.Option(
         False, "--check", help="List universe instruments lacking a Zerodha map entry"
     ),
+    fetch: bool = typer.Option(
+        False,
+        "--fetch",
+        help="Download Zerodha /instruments dump read-only and propose missing mappings",
+    ),
+    manual: bool = typer.Option(
+        False, "--manual", help="Force manual browser login URL flow when using --fetch"
+    ),
     run: str | None = typer.Option(None, "--run", help="Specific run configuration name"),
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
-    """Inspect or check manual Zerodha instrument mappings against run universes."""
+    """Inspect, check, or fetch-propose Zerodha instrument mappings against run universes."""
+    import sys
     import tomllib
 
+    from algodesk.api import Mode, PluginKind
+    from algodesk.cli.login_feed import build_zerodha_auth_flow, build_zerodha_probe_client
+    from algodesk.cli.secrets import _resolve_secrets_provider
+    from algodesk.cli.zerodha import _obtain_probe_session
     from algodesk.config.loader import load_run
-    from algodesk.data.zerodha_map import is_equity_derived, load_zerodha_map
+    from algodesk.data.zerodha_map import (
+        build_zerodha_map_proposal,
+        is_equity_derived,
+        load_zerodha_map,
+        parse_zerodha_instruments_csv,
+        render_proposed_zerodha_map,
+    )
+    from algodesk.ops.context import build_context
 
     with _open_rt(ctx, ensure=False) as rt:
         root = rt.paths.data.parent
         map_path = root / "config" / "instruments" / "zerodha_map.toml"
+        proposed_path = root / "config" / "instruments" / "zerodha_map.proposed.toml"
         z_map = load_zerodha_map(map_path)
+        p_map = load_zerodha_map(proposed_path)
 
         symbols: set[str] = set()
         runs_dir = root / "config" / "runs"
@@ -328,20 +350,107 @@ def instruments_zerodha_map_cmd(
                 except Exception:
                     continue
 
+        is_json = json_out or bool(getattr(ctx.obj, "json", False))
+
+        if fetch:
+            sec_prov = _resolve_secrets_provider(rt, run=run)
+            p_ctx = build_context(
+                Mode.RESEARCH, run_id="zerodha_map_fetch", params=rt.params, secrets=sec_prov
+            )
+            auth_flow, parse_manual = build_zerodha_auth_flow(rt, p_ctx)
+            session = _obtain_probe_session(auth_flow, parse_manual, manual=manual, quiet=is_json)
+            translator = rt.plugins.create(PluginKind.TRANSLATOR, "zerodha", config={}, ctx=p_ctx)
+            transport, _ = build_zerodha_probe_client(rt, p_ctx, auth_flow, session, translator)
+
+            # Strictly read-only GET /instruments via ProbeTransport
+            probe_mod = sys.modules["_algodesk_zerodha_auth_pkg.probe"]
+            probe_tp = probe_mod.ProbeTransport(transport)
+            csv_text = probe_tp.get("/instruments")
+            if not isinstance(csv_text, str):
+                csv_text = str(csv_text or "")
+
+            dump_rows = parse_zerodha_instruments_csv(csv_text)
+
+            store = InstrumentStore(rt.paths.data)
+            stored_map: dict[str, Any] = {}
+            dates = store.list_dates("upstox")
+            if dates:
+                for inst in store.load_master("upstox", dates[-1]):
+                    stored_map[str(inst.id)] = inst
+
+            fetch_res = build_zerodha_map_proposal(
+                universe_symbols=sorted(symbols),
+                existing_map=z_map,
+                dump_rows=dump_rows,
+                stored_instruments=stored_map,
+            )
+
+            if fetch_res.proposed:
+                proposed_path.parent.mkdir(parents=True, exist_ok=True)
+                proposed_path.write_text(
+                    render_proposed_zerodha_map(fetch_res.proposed), encoding="utf-8"
+                )
+
+            if is_json:
+                typer.echo(
+                    json.dumps(
+                        {
+                            "proposed_path": str(proposed_path),
+                            "dump_rows": len(dump_rows),
+                            "verified_equities": fetch_res.verified_equities,
+                            "unverified_equities": fetch_res.unverified_equities,
+                            "proposed": sorted(fetch_res.proposed.keys()),
+                            "mismatches": fetch_res.mismatches,
+                            "ambiguous": fetch_res.ambiguous,
+                            "missing": fetch_res.missing,
+                        },
+                        indent=2,
+                    )
+                )
+                return
+
+            typer.echo(
+                f"Fetched {len(dump_rows)} Zerodha instruments: "
+                f"{len(fetch_res.verified_equities)} equities verified, "
+                f"{len(fetch_res.proposed)} proposed, "
+                f"{len(fetch_res.mismatches)} mismatches, "
+                f"{len(fetch_res.ambiguous)} ambiguous, "
+                f"{len(fetch_res.missing)} missing"
+            )
+            if fetch_res.proposed:
+                typer.echo(f"Wrote proposals to {proposed_path} (review and copy to {map_path}).")
+            for m in fetch_res.mismatches:
+                typer.echo(f"  MISMATCH: {m}")
+            for a in fetch_res.ambiguous:
+                typer.echo(f"  AMBIGUOUS: {a}")
+            for u in fetch_res.unverified_equities:
+                typer.echo(f"  UNVERIFIED EQUITY: {u}")
+            for ms in fetch_res.missing:
+                typer.echo(f"  MISSING: {ms}")
+            return
+
         derived = sorted(s for s in symbols if s not in z_map and is_equity_derived(s))
-        missing = sorted(s for s in symbols if s not in z_map and not is_equity_derived(s))
+        proposed = sorted(
+            s for s in symbols if s not in z_map and not is_equity_derived(s) and s in p_map
+        )
+        missing = sorted(
+            s for s in symbols if s not in z_map and not is_equity_derived(s) and s not in p_map
+        )
         mapped = sorted(z_map.keys())
 
-        if json_out or bool(getattr(ctx.obj, "json", False)):
+        if is_json:
             typer.echo(
                 json.dumps(
                     {
                         "map_path": str(map_path),
+                        "proposed_path": str(proposed_path),
                         "derived_count": len(derived),
                         "need_mapping_count": len(missing),
+                        "proposed_count": len(proposed),
                         "mapped_count": len(mapped),
                         "universe_count": len(symbols),
                         "derived": derived,
+                        "proposed": proposed,
                         "missing": missing,
                         "check": check,
                     },
@@ -351,11 +460,16 @@ def instruments_zerodha_map_cmd(
             return
 
         typer.echo(
-            f"{len(derived)} equities derived, {len(missing)} need mapping, {len(mapped)} mapped"
+            f"{len(derived)} equities derived, {len(missing)} need mapping, "
+            f"{len(mapped)} mapped (proposed: {len(proposed)})"
         )
+        if proposed:
+            typer.echo(f"Proposed ({len(proposed)}, in {proposed_path.name}):")
+            for sym in proposed:
+                typer.echo(f"  - {sym}")
         if missing:
             typer.echo(f"Needs mapping ({len(missing)}):")
             for sym in missing:
                 typer.echo(f"  - {sym}")
-        else:
+        elif not proposed:
             typer.echo("All non-equity universe instruments have a Zerodha map entry.")

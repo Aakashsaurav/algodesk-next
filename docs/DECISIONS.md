@@ -574,6 +574,14 @@ ADR-072 not used (numbering gap).
   4. `venues/zerodha` routes `place`/`modify`/`cancel` via stored per-order variety (`co` modify restricted to `price`/`trigger_price`, `auction` modify raises `NotSupported`), keeps `zerodha.autoslice = false` by default, and declares `gtt_orders = false` (`NotSupported` on GTT venue methods) and `bracket_orders = false` (emulated, later).
 - **Consequences:** Stage 2 order types and GTT wire translation are tested end-to-end against `MockTransport` with zero network calls and strict capability gating across `sim` and `zerodha`.
 
+## ADR-114: M6 close (M6-6)
+- **Status:** Accepted (2026-12-09)
+- **Context:** The 8 Dec read-only probe showed 2 orders, 1 trade, 2 positions, and 22 holdings on the owner's account, producing 3 mismatches on empty local books, and `/trades` omits `tag`.
+- **Decision:**
+  1. Add `recon.scope = universe` (default) | `account`: universe scope ignores foreign orders/positions outside the run's universe, never compares holdings as positions, and records a daily baseline (`expected = baseline + ledger`; same-day baseline changes report foreign activity).
+  2. Remove `tag` reads from `parse_trade`, verify parsers/reconciler against probe-shaped fixtures, and add `instruments zerodha-map --fetch` writing `config/instruments/zerodha_map.proposed.toml` without overwriting `config/instruments/zerodha_map.toml`.
+- **Consequences:** M6 closes with full test coverage and documentation; M7 design is next.
+
 
 
 

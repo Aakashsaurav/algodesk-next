@@ -16,7 +16,10 @@ AlgoDesk Next enforces non-bypassable pre-trade rules, post-fill monitors, runti
 
 ## Reconciliation and Flatten
 
-- **Reconciliation (`Reconciler`)**: Runs at start-up and every `recon.interval_seconds` (Proposed `60`) for `reconcilable` venues (`venues/zerodha`). Compares local orders, positions, and reserved funds against broker `/orders`, `/portfolio/positions` (`net`/`day`), and `/user/margins`. Mismatches (`missing_at_broker`, `unknown_at_broker`, `quantity_mismatch`, `state_mismatch`, `product_mismatch`, `position_mismatch`) or `recon.max_failures` (Proposed `3`) consecutive read failures raise a persisted global `block_entries` (`ResetRule.MANUAL`) and send a Telegram alert; `funds_low` warns only.
+- **Reconciliation (`Reconciler`)**: Runs at start-up and every `recon.interval_seconds` (Proposed `60`) for `reconcilable` venues (`venues/zerodha`). Compares local orders, positions, and reserved funds against broker `/orders`, `/portfolio/positions` (`net`/`day`), and `/user/margins`; holdings (`/portfolio/holdings`) are never compared as positions.
+  - **Scope (`recon.scope`)**: `universe` (default) compares only run-universe instruments and orders with our tag prefix, counting foreign orders/positions on other instruments as info; `account` compares all broker orders and positions.
+  - **Daily baseline**: Recorded on the first reconciliation of the IST day in `universe` scope (`expected = baseline + ledger`, journaled as `recon.result` / baseline). Persisted across same-day restarts; if foreign activity changes the broker position between runs, it is reported as `position_mismatch` naming the instrument rather than hidden.
+  - **Mismatches & failures**: Mismatches (`missing_at_broker`, `unknown_at_broker`, `quantity_mismatch`, `state_mismatch`, `product_mismatch`, `position_mismatch`) or `recon.max_failures` (Proposed `3`) consecutive read failures raise a persisted global `block_entries` (`ResetRule.MANUAL`) and send a Telegram alert; `funds_low` warns only.
 - **Flatten**: Cancels open orders for affected instruments via `OrderManager`, then places `MARKET` reducing orders with the position's product via `RiskEngine(flatten=True)` -> `OrderManager`. HTTP 428 (`AuthorisationRequired`) rejects as `venue_reject:authorisation` without retry and sends one Telegram alert.
 
 ## Risk Profiles

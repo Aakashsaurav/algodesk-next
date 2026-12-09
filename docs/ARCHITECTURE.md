@@ -121,9 +121,15 @@ Pre-trade rules, post-fill monitors, runtime health guards, and Telegram control
 - **Health guards & outage policy**: `HealthGuards` monitors per-exchange `stale_receive`, `stale_exchange`, rolling `feed_delay_p95`, `suspension`, `strategy_errors`, and SNTP `clock_skew`; `OutagePolicyManager` executes per-strategy `hold_and_alert`, `manual_only`, or reducing `flatten_if_possible` via `RiskEngine -> OrderManager`.
 - **Remote control**: `ControlService` consumes outbound `Notifier.commands()` long-polls from `secret:telegram_chat_id`, journaling `control.command` with `seq` for identical `replay`, refusing loosening and kill-switch clears (CLI-only). See [Risk and Control](RISK.md).
 
-## 15. Current state & planned milestones
+## 15. Venue, reconciliation and shadow
 
-Milestones **M0–M5 are complete** (foundations, walking skeleton, data layer, indicators/screens, backtester/reports, risk and control). Remaining milestones:
-- **M6 Zerodha plugin and shadow**: Zerodha venue (disabled by default), full order types, reconciliation, shadow mode.
+- **Translator & venue split**: `plugins/translators/zerodha` (`PluginKind.TRANSLATOR`) is a pure stateless wire mapper (`build`, `parse_order`, `parse_trade`, `map_error`, `build_gtt`/`parse_gtt`) usable in any mode; `plugins/venues/zerodha` (`order_capable = true`, `modes_allowed = ["live"]`) receives its translator, `RateLimiter`, `state_dir`, and `on_auth_lost` via `PluginContext` injection in `ops/context.py` so plugins never import each other.
+- **Polling & recovery**: `PollingOrderUpdateSource` polls `GET /orders` adaptively (`venue.poll_interval_s` to `venue.poll_max_interval_s`) only while local orders are open, calling `GET /trades` once per filled-quantity change; unknown `place` outcomes resolve by deterministic base-36 `tag`, HTTP 403 locks the venue, and HTTP 428 rejects without retry.
+- **Reconciliation & flatten**: `Reconciler` compares local OMS orders, ledger positions, and reserved funds against broker `/orders`, `/portfolio/positions`, and `/user/margins`. Under `recon.scope = "universe"` (default), foreign orders on non-universe instruments are counted as info, holdings are never compared as positions, and a daily baseline is persisted in `ReconState` (`expected = baseline + ledger`). Mismatches or `recon.max_failures` consecutive read errors raise global `block_entries` (`ResetRule.MANUAL`); `flatten` (INV-12) cancels open orders and places reducing-only `MARKET` orders through `OrderManager` and `RiskEngine(flatten=True)`.
+- **Shadow & instrument map**: `[shadow] translator = "zerodha"` runs paper/`sim` with `ShadowRecorder` on `OrderManager` to journal `shadow.request`/`shadow.cancel`/`shadow.invalid` without credentials or network; `data/zerodha_map.py` validates `config/instruments/zerodha_map.toml` and proposes unmapped derivatives from `GET /instruments` into `config/instruments/zerodha_map.proposed.toml`.
+
+## 16. Current state & planned milestones
+
+Milestones **M0–M6 are complete** (foundations, walking skeleton, data layer, indicators/screens, backtester/reports, risk and control, Zerodha plugin and shadow). Remaining milestones:
 - **M7 Remote runner**: Profile B on static-IP host, login ceremony, supervisor, backups.
 - **M8 Extended paper** & **M9 Micro-live**: Multi-day paper campaigns and supervised live gates (§8.5).

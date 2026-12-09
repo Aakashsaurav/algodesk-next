@@ -83,11 +83,20 @@ def recon_status(
         typer.echo("Reconciliation: no runs recorded today.")
     else:
         state_lbl = "OK" if lr.get("ok") else "MISMATCH/FAIL"
+        scope_lbl = lr.get("scope", "universe")
+        fo_orders = lr.get("foreign_other_orders_count", 0)
+        fo_pos = lr.get("foreign_other_positions_count", 0)
         typer.echo(
             f"Reconciliation: {state_lbl} at {lr.get('ts')} "
-            f"(orders={lr.get('broker_orders_count')}, pos={lr.get('broker_positions_count')}, "
+            f"(scope={scope_lbl}, orders={lr.get('broker_orders_count')}, "
+            f"pos={lr.get('broker_positions_count')}, "
+            f"ignored_other_orders={fo_orders}, ignored_other_pos={fo_pos}, "
             f"failures={status.get('consecutive_failures', 0)})"
         )
+    if status.get("baseline_set"):
+        b_map = status.get("baseline") or {}
+        b_items = ", ".join(f"{k}={v}" for k, v in b_map.items()) if b_map else "none (flat)"
+        typer.echo(f"Baseline today: {b_items}")
     if recon_blocks:
         typer.echo(f"Active recon blocks ({len(recon_blocks)}):")
         for b in recon_blocks:

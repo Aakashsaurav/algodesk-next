@@ -356,6 +356,8 @@ def test_session_runner_recon_each_mismatch_class_blocks_and_alerts(
                 server.orders[0]["product"] = "MIS"
             assert order.client_ref
         elif mismatch_case == "position_mismatch":
+            # Establish empty morning baseline first, then inject unexpected broker position
+            runner._run_reconciliation(c, SystemClock(), journal)
             server.positions_net.append(
                 {
                     "exchange": "NSE",

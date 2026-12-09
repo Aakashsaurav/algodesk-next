@@ -204,3 +204,13 @@ scope = "global"
 tighten = "none"
 description = "Enable Kite Connect autoslice for orders exceeding freeze limits (default false)"
 owner = "zerodha"
+
+[[param]]
+name = "recon.scope"
+type = "enum"
+default = "universe"
+choices = ["universe", "account"]
+scope = "global"
+tighten = "none"
+description = "Reconciliation scope: universe (default, only run universe and our tags) or account (all broker orders and positions)"
+owner = "core"

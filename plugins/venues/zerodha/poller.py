@@ -103,6 +103,7 @@ class PollingOrderUpdateSource:
         changed = False
         filled_changed_order_ids: set[str] = set()
         order_states_by_id: dict[str, OrderState | None] = {}
+        order_client_refs: dict[str, str] = {}
 
         for raw in orders_raw:
             if not isinstance(raw, Mapping):
@@ -120,6 +121,7 @@ class PollingOrderUpdateSource:
             self._last_snapshot[order_id] = (status, filled_qty)
             parsed = self._translator.parse_order(raw, tag_map=self._tag_map)
             order_states_by_id[order_id] = parsed.state
+            order_client_refs[order_id] = parsed.client_ref
 
             prev_filled = prev[1] if prev is not None else 0
             if filled_qty > prev_filled:
@@ -161,10 +163,11 @@ class PollingOrderUpdateSource:
                         continue
                     self._seen_trade_ids.add(trade_id)
                     fill = self._translator.parse_trade(t_raw, tag_map=self._tag_map)
+                    resolved_ref = order_client_refs.get(t_oid) or fill.client_ref
                     target_state = order_states_by_id.get(t_oid)
                     kind = "fill" if target_state == OrderState.FILLED else "partial"
                     gf = GrossFill(
-                        client_ref=fill.client_ref,
+                        client_ref=resolved_ref,
                         qty=fill.qty,
                         price=fill.price,
                         ts=fill.ts,
@@ -173,7 +176,7 @@ class PollingOrderUpdateSource:
                     events.append(
                         VenueEvent(
                             kind=kind,
-                            client_ref=fill.client_ref,
+                            client_ref=resolved_ref,
                             ts=fill.ts,
                             venue_ref=t_oid or None,
                             gross_fill=gf,

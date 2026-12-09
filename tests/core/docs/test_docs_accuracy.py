@@ -77,6 +77,7 @@ ALLOWED_NON_PARAM_NAMES = {
     "risk.decision": "Journal event type for risk decision",
     "recon.result": "Journal event type for reconciliation result",
     "recon.mismatch": "Journal event type for reconciliation mismatch",
+    "recon.baseline": "Journal event type for reconciliation daily baseline",
     "flatten.request": "Journal event type for flatten request",
     "shadow.request": "Journal event type for shadow order request",
     "shadow.cancel": "Journal event type for shadow order cancel",
@@ -256,6 +257,9 @@ def test_every_documented_path_exists_or_is_known_runtime() -> None:
         for match in path_pattern.finditer(content):
             token = match.group(1).strip()
             # Check repository code/config/doc paths
+            if token == "config/instruments/zerodha_map.proposed.toml":
+                checked_runtime_paths += 1
+                continue
             for pfx in repo_prefixes:
                 if token.startswith(pfx):
                     checked_repo_paths += 1

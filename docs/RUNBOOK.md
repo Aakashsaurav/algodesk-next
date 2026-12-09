@@ -208,29 +208,23 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
 - `Verdict: STOPPED` with `Stop Reason: kill switch (operator)` indicates a manual `/killswitch on` or CLI `killswitch on` stop (no Fail Reason). A risk-rule kill (`drawdown_halt`, `daily_loss`) reports `Verdict: FAIL` and names the rule and values.
 - `Timer Latency (p95)` in `session report` is labelled `(scheduled-exit gap, not platform latency)` and is omitted from the Telegram daily summary.
 
-## Zerodha login and token
-- Set `zerodha_api_key` and `zerodha_api_secret` via `algodesk secrets set`; never whitelist a non-live home IP in the Kite developer console.
-- Verify credentials without storing a token (`zerodha.token_storage=none` default): `algodesk login zerodha --check-only` (add `--revoke` to invalidate immediately).
-- For daily reuse (`zerodha.token_storage=day`, valid until `06:00 IST` next day): `algodesk login zerodha` (use `--manual` to paste the redirect URL or `request_token`, `--force` to re-login).
-- Check token & redirect port status without printing secrets: `algodesk login status`, `algodesk doctor --only zerodha.redirect`, `algodesk doctor --only zerodha.token`.
-
-## Reconciliation and flatten
-- Inspect reconciliation status (read-only): `algodesk recon status` (reports `not applicable` in paper/sim).
-- Acknowledge a foreign broker order (e.g. placed from phone) for the day and clear its `unknown_at_broker` block: `algodesk recon ack <order_id> --reason "placed manually"`.
-- Emergency reducing-only flatten (works under active kill-switch, INV-12):
-  - CLI: `algodesk flatten [--strategy S] [--instrument X] --reason "..."` (prints plan, requires typing `FLATTEN <n> positions` or `--yes`).
-  - Telegram: `/flatten [instrument]` then `/confirm` within `control.confirm_seconds`.
-- HTTP 428 (`venue_reject:authorisation`) on a delivery sell is not retried; complete CDSL/depository TPIN authorisation at the broker before retrying.
-
-## Shadow mode, probe and instrument map
-- **Shadow paper run**: `uv run algodesk run demo_shadow` (uses `sim` venue + `translators/zerodha`; never loads `venues/zerodha` or opens broker sockets).
-- **Inspect shadow output**: `uv run algodesk shadow report <run>` or `uv run algodesk session report <run>` (`Shadow:` and `Venue:` blocks).
-- **Check instrument mappings**: `uv run algodesk instruments zerodha-map --check` lists universe symbols missing from `config/instruments/zerodha_map.toml`; fill derivative `tradingsymbol`, `lot_size`, and `tick_size` manually from Zerodha's master (never guess).
-- **Read-only account probe**: `uv run algodesk zerodha probe` (reuses `day` token or runs ephemeral 2FA login, calls allow-listed `GET` endpoints only, runs parsers + reconciler with empty local books, and writes sanitized field-type shapes to `results/probe_<timestamp>.json`).
-
-## Zerodha probe and kill-switch checks
-- **Probe errors**: HTTP 403 mid-probe instructs `algodesk login zerodha --force`; unexpected failures print `ERROR / WHERE / FIX` without `INTERNAL ERROR`.
-- **Kill-switch status & pre-start**: Status line shows `killswitch=CLEAR` or `killswitch=TRIPPED`. `doctor` (killswitch check), `run --prepare`, and `run` (paper/live) flag an ACTIVE kill-switch (`--allow-killed` overrides; `--observe` is exempt) and call out `test`/`prop` leftovers.
-- **Instrument map check**: `algodesk instruments zerodha-map --check` skips derived `NSE`/`BSE` equities and prints `N equities derived, M need mapping, K mapped`.
+## Zerodha checklist
+- **Login & token**:
+  - Set `zerodha_api_key` and `zerodha_api_secret` via `algodesk secrets set`; never whitelist a non-live home IP in the Kite developer console.
+  - Ephemeral check (`zerodha.token_storage=none` default): `algodesk login zerodha --check-only` (add `--revoke` to invalidate).
+  - Daily token (`zerodha.token_storage=day`, valid until `06:00 IST`): `algodesk login zerodha` (`--manual` to paste redirect URL/`request_token`, `--force` to re-login).
+  - Diagnostics: `algodesk login status`, `algodesk doctor --only zerodha.redirect`, `algodesk doctor --only zerodha.token`.
+- **Probe & instrument map**:
+  - Read-only account probe: `uv run algodesk zerodha probe` (writes sanitized shapes to `results/probe_<timestamp>.json`; HTTP 403 instructs `algodesk login zerodha --force`).
+  - Fetch dump & propose missing derivatives: `uv run algodesk instruments zerodha-map --fetch` (writes `config/instruments/zerodha_map.proposed.toml` for review; never overwrites `config/instruments/zerodha_map.toml`).
+  - Check mapping coverage: `uv run algodesk instruments zerodha-map --check` (`N equities derived, M need mapping, K mapped (proposed: P)`).
+- **Shadow mode**:
+  - Run paper with Zerodha translation: `uv run algodesk run demo_shadow` (uses `sim` venue; never loads `venues/zerodha`).
+  - Inspect shadow report: `uv run algodesk shadow report <run>` or `uv run algodesk session report <run>`.
+- **Reconciliation & flatten**:
+  - Inspect status: `algodesk recon status` (`scope`, `ignored_other_orders`, `ignored_other_pos`, `baseline`; `not applicable` in paper/sim).
+  - Acknowledge foreign order on a universe instrument: `algodesk recon ack <order_id> --reason "placed manually"`.
+  - Emergency reducing-only flatten (works under active kill-switch, INV-12): `algodesk flatten [--strategy S] [--instrument X] --reason "..."` (or Telegram `/flatten [instrument]` + `/confirm`). HTTP 428 requires CDSL TPIN authorisation before retrying.
+- **Kill-switch pre-start**: Status line shows `killswitch=CLEAR` or `killswitch=TRIPPED`; `doctor`, `run --prepare`, and `run` flag an ACTIVE kill-switch (`--allow-killed` overrides; `--observe` is exempt).
 
 

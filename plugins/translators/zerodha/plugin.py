@@ -591,20 +591,17 @@ class ZerodhaTranslator(PluginBase):
         tag_map: TagMap | Mapping[str, str] | None = None,
     ) -> Fill:
         """Translate a Kite Connect trade payload into a neutral Fill (no broker charges)."""
+        _ = tag_map  # /trades payload does not carry 'tag'; kept for protocol compatibility
+        for req_field in ("trade_id", "quantity", "average_price"):
+            if req_field not in payload or payload[req_field] is None:
+                raise TranslationError(
+                    [f"Missing required field {req_field!r} in trade payload"],
+                    where="translators/zerodha:parse_trade",
+                    fix=f"Ensure Kite Connect /trades payload includes non-null {req_field!r}",
+                )
         trade_id = str(payload["trade_id"])
-        tag = str(payload.get("tag") or "").strip()
         order_id = payload.get("order_id")
-
-        client_ref = ""
-        if tag:
-            if hasattr(tag_map, "to_client_ref"):
-                client_ref = tag_map.to_client_ref(tag) or tag
-            elif tag_map is not None:
-                client_ref = tag_map.get(tag, tag)
-            else:
-                client_ref = tag
-        if not client_ref:
-            client_ref = str(order_id) if order_id is not None else trade_id
+        client_ref = str(order_id) if order_id is not None else trade_id
 
         qty = int(payload["quantity"])
         price = Decimal(str(payload["average_price"]))

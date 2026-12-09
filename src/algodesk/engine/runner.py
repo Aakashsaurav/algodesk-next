@@ -1803,6 +1803,31 @@ class SessionRunner:
         self._recon_consecutive_failures = 0
         recon_state._load()
         acked_ids = recon_state.acked_order_ids(now_dt)
+        recon_scope = "universe"
+        if self.runtime.params is not None:
+            try:
+                sc_raw = self.runtime.params.get("recon.scope")
+                if sc_raw is not None:
+                    recon_scope = str(getattr(sc_raw, "value", sc_raw) or "universe").lower()
+            except Exception:
+                pass
+        universe_ids = list((c.get("instruments") or {}).keys())
+        universe_strs = {str(u) for u in universe_ids}
+        if recon_scope == "universe" and not recon_state.has_baseline(now_dt):
+            base_map: dict[tuple[str, str], int] = {}
+            for bp in b_positions:
+                inst_s = str(bp.instrument)
+                if inst_s in universe_strs and bp.qty != 0:
+                    base_map[(inst_s, bp.product.value)] = bp.qty
+            recon_state.set_baseline(base_map, now=now_dt)
+            journal.append(
+                "recon.baseline",
+                {
+                    "baseline": {f"{k[0]}|{k[1]}": v for k, v in sorted(base_map.items())},
+                    "ts": now_dt.isoformat(),
+                },
+            )
+        baseline_map = recon_state.baseline(now_dt) if recon_scope == "universe" else None
         cap = (
             Decimal(str(self.run_config.allocated_capital))
             if self.run_config is not None
@@ -1818,6 +1843,9 @@ class SessionRunner:
             broker_funds=b_funds,
             margin_buffer_amount=margin_buf_amt,
             acked_order_ids=acked_ids,
+            scope=recon_scope,
+            universe=universe_ids,
+            baseline=baseline_map,
             now=now_dt,
         )
         recon_state.record_result(res, consecutive_failures=0)
