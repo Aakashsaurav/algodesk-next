@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from algodesk.api.errors import AlgoDeskError
 from algodesk.api.market import Instrument
-from algodesk.api.trading import Fill, OrderSpec, OrderType, Product, Validity, VenueEvent
+from algodesk.api.trading import Fill, OrderSpec, OrderType, Product, Side, Validity, VenueEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +136,105 @@ class GeneralError(VenueError):
     """Unclassified or general broker error (e.g. GeneralException)."""
 
     retryable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AutosliceSlice:
+    """Single slice entry from a Kite Connect autoslice placement response."""
+
+    ok: bool
+    order_id: str | None = None
+    error_code: int | None = None
+    error_type: str = ""
+    error_message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AutosliceResult:
+    """Typed result of parsing a Kite Connect autoslice placement response."""
+
+    parent_order_id: str
+    slices: tuple[AutosliceSlice, ...]
+    events: tuple[VenueEvent, ...]
+    succeeded_ids: tuple[str, ...]
+    failed_count: int
+
+    @property
+    def partial_failure(self) -> bool:
+        """Return True if at least one slice failed and at least one succeeded."""
+        return self.failed_count > 0 and len(self.succeeded_ids) > 0
+
+    @property
+    def all_failed(self) -> bool:
+        """Return True if every slice failed."""
+        return self.failed_count > 0 and len(self.succeeded_ids) == 0
+
+
+@dataclass(frozen=True, slots=True)
+class GttLegSpec:
+    """Single order leg inside a GTT trigger specification."""
+
+    exchange: str
+    tradingsymbol: str
+    side: Side | str
+    qty: int
+    order_type: OrderType | str
+    product: Product | str
+    price: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GttSpec:
+    """Neutral GTT trigger specification for pure translator build_gtt()."""
+
+    gtt_type: str
+    exchange: str
+    tradingsymbol: str
+    trigger_values: tuple[Decimal, ...]
+    last_price: Decimal | None
+    orders: tuple[GttLegSpec, ...]
+    trigger_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GttOrderResult:
+    """Execution result attached to a triggered GTT order leg."""
+
+    status: str
+    order_id: str = ""
+    rejection_reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GttParsedOrder:
+    """Parsed order leg from a Kite Connect GTT retrieve response."""
+
+    exchange: str
+    tradingsymbol: str
+    product: str
+    order_type: str
+    transaction_type: str
+    quantity: int
+    price: Decimal
+    triggered_at: Decimal | None = None
+    order_result: GttOrderResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GttEvent:
+    """Parsed GTT trigger state from a Kite Connect GTT retrieve response."""
+
+    trigger_id: int
+    gtt_type: str
+    status: str
+    exchange: str
+    tradingsymbol: str
+    trigger_values: tuple[Decimal, ...]
+    last_price: Decimal
+    orders: tuple[GttParsedOrder, ...]
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    expires_at: datetime | None = None
 
 
 @runtime_checkable

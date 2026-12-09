@@ -168,7 +168,7 @@ def test_stage1_order_matrix(
         ("GTT", "CNC", "DAY"),
         ("MARKET", "MTF", "DAY"),
         ("MARKET", "BO", "DAY"),
-        ("LIMIT", "CNC", "TTL"),
+        ("LIMIT", "CNC", "GTC"),
     ],
 )
 def test_unsupported_combinations_raise_not_supported(

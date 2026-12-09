@@ -28,7 +28,13 @@ from algodesk.api.trading import (
 )
 from algodesk.api.translator import (
     AuthorisationRequired,
+    AutosliceResult,
+    AutosliceSlice,
     GeneralError,
+    GttEvent,
+    GttOrderResult,
+    GttParsedOrder,
+    GttSpec,
     HoldingError,
     InputError,
     MarginError,
@@ -42,8 +48,10 @@ from algodesk.api.translator import (
 )
 
 from .fixtures import (
+    SAMPLE_AUCTION_ORDER,
     SAMPLE_COMPLETE_ORDER,
     SAMPLE_ERRORS,
+    SAMPLE_ICEBERG_ORDER,
     SAMPLE_REJECTED_ORDER,
     SAMPLE_TRADE,
 )
@@ -60,8 +68,23 @@ _ORDER_TYPE_MAP: dict[str, str] = {
     "STOP_MARKET": "SL-M",
 }
 _SUPPORTED_PRODUCTS = frozenset({"CNC", "MIS", "NRML"})
-_SUPPORTED_VALIDITIES = frozenset({"DAY", "IOC"})
+_SUPPORTED_VALIDITIES = frozenset({"DAY", "IOC", "TTL"})
 _DIRECT_EXCHANGES = frozenset({"NSE", "BSE", "NFO", "BFO", "CDS", "BCD", "MCX"})
+_KNOWN_EXTENSIONS = frozenset(
+    {
+        "zerodha.validity_ttl",
+        "zerodha.iceberg_legs",
+        "zerodha.iceberg_quantity",
+        "zerodha.cover",
+        "zerodha.amo",
+        "zerodha.auction_number",
+        "zerodha.autoslice",
+    }
+)
+_GTT_TYPES = frozenset({"single", "two-leg"})
+_GTT_STATUSES = frozenset(
+    {"active", "triggered", "disabled", "expired", "cancelled", "rejected", "deleted"}
+)
 
 _STATUS_MAP: dict[str, tuple[str, OrderState]] = {
     "PUT ORDER REQ RECEIVED": ("submitted", OrderState.SUBMITTED),
@@ -69,6 +92,7 @@ _STATUS_MAP: dict[str, tuple[str, OrderState]] = {
     "OPEN PENDING": ("submitted", OrderState.SUBMITTED),
     "AMO REQ RECEIVED": ("submitted", OrderState.SUBMITTED),
     "TRIGGER PENDING": ("ack", OrderState.ACKNOWLEDGED),
+    "MODIFIED": ("ack", OrderState.ACKNOWLEDGED),
     "COMPLETE": ("filled", OrderState.FILLED),
     "CANCEL PENDING": ("cancel_requested", OrderState.CANCEL_REQUESTED),
     "CANCELLED": ("cancel", OrderState.CANCELLED),
@@ -321,8 +345,17 @@ class ZerodhaTranslator(PluginBase):
             problems.append(f"Quantity {qty} is not a multiple of lot_size {instrument.lot_size}")
 
         kite_ot = _ORDER_TYPE_MAP[ot_raw]
+        ext = dict(getattr(spec, "extensions", None) or {})
+        for key in sorted(ext):
+            if key not in _KNOWN_EXTENSIONS:
+                problems.append(f"Unknown extension key '{key}' for Zerodha")
+
+        variety, extra_form = self._apply_stage2_extensions(
+            spec, ext, val_raw, instrument, problems
+        )
+
         form: dict[str, str] = {
-            "variety": "regular",
+            "variety": variety,
             "exchange": kite_exch or "",
             "tradingsymbol": tradingsymbol or "",
             "transaction_type": _enum_str(spec.side).upper(),
@@ -331,15 +364,19 @@ class ZerodhaTranslator(PluginBase):
             "product": prod_raw,
             "validity": val_raw,
         }
+        form.update(extra_form)
 
         if kite_ot in ("LIMIT", "SL"):
             p = _validate_tick_price("price", spec.price, instrument.tick_size, problems)
             if p is not None:
                 form["price"] = _format_decimal(p)
-        if kite_ot in ("SL", "SL-M"):
-            tp = _validate_tick_price(
-                "trigger_price", spec.trigger_price, instrument.tick_size, problems
-            )
+        if kite_ot in ("SL", "SL-M") or variety == "co":
+            tp_val = spec.trigger_price
+            if tp_val is None and isinstance(ext.get("zerodha.cover"), Mapping):
+                raw_tp = ext["zerodha.cover"].get("trigger_price")
+                if raw_tp is not None:
+                    tp_val = Decimal(str(raw_tp))
+            tp = _validate_tick_price("trigger_price", tp_val, instrument.tick_size, problems)
             if tp is not None:
                 form["trigger_price"] = _format_decimal(tp)
 
@@ -365,7 +402,124 @@ class ZerodhaTranslator(PluginBase):
         elif tag_map is not None:
             tag_map[tag] = client_ref
 
-        return WireRequest(method="POST", path="/orders/regular", form=form)
+        return WireRequest(method="POST", path=f"/orders/{variety}", form=form)
+
+    def _apply_stage2_extensions(
+        self,
+        spec: OrderSpec,
+        ext: dict[str, Any],
+        val_raw: str,
+        instrument: Instrument,
+        problems: list[str],
+    ) -> tuple[str, dict[str, str]]:
+        """Validate Stage 2 extensions and return (variety, extra_form_fields)."""
+        extra: dict[str, str] = {}
+
+        if val_raw == "TTL":
+            if "zerodha.validity_ttl" not in ext:
+                problems.append("TTL validity requires 'zerodha.validity_ttl' in extensions")
+            else:
+                ttl = ext["zerodha.validity_ttl"]
+                if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+                    problems.append(
+                        f"zerodha.validity_ttl must be a positive integer (minutes), got {ttl!r}"
+                    )
+                else:
+                    extra["validity_ttl"] = str(ttl)
+        elif "zerodha.validity_ttl" in ext:
+            problems.append("zerodha.validity_ttl is only valid when validity is TTL")
+
+        has_iceberg = "zerodha.iceberg_legs" in ext or "zerodha.iceberg_quantity" in ext
+        cover_raw = ext.get("zerodha.cover")
+        has_cover = bool(cover_raw)
+        if "zerodha.cover" in ext and not isinstance(cover_raw, bool | Mapping):
+            problems.append(
+                f"zerodha.cover must be bool or mapping, got {type(cover_raw).__name__}"
+            )
+            has_cover = False
+        elif isinstance(cover_raw, Mapping):
+            unknown_cov = [k for k in cover_raw if k != "trigger_price"]
+            if unknown_cov:
+                problems.append(f"Unknown keys in zerodha.cover: {unknown_cov}")
+            has_cover = True
+
+        amo_raw = ext.get("zerodha.amo")
+        has_amo = bool(amo_raw)
+        if "zerodha.amo" in ext and not isinstance(amo_raw, bool):
+            problems.append(f"zerodha.amo must be a bool, got {type(amo_raw).__name__}")
+            has_amo = False
+
+        has_auction = "zerodha.auction_number" in ext
+
+        varieties_requested = [
+            name
+            for name, flag in (
+                ("iceberg", has_iceberg),
+                ("co", has_cover),
+                ("amo", has_amo),
+                ("auction", has_auction),
+            )
+            if flag
+        ]
+        if len(varieties_requested) > 1:
+            problems.append(
+                f"Conflicting order varieties in extensions: {', '.join(varieties_requested)}"
+            )
+
+        variety = "regular"
+        if has_iceberg:
+            variety = "iceberg"
+            legs = ext.get("zerodha.iceberg_legs")
+            leg_qty = ext.get("zerodha.iceberg_quantity")
+            if legs is None or leg_qty is None:
+                problems.append(
+                    "Iceberg order requires both 'zerodha.iceberg_legs' and "
+                    "'zerodha.iceberg_quantity'"
+                )
+            else:
+                legs_ok = not isinstance(legs, bool) and isinstance(legs, int) and 2 <= legs <= 50
+                if not legs_ok:
+                    problems.append(f"zerodha.iceberg_legs must be an int in 2..50, got {legs!r}")
+                qty_ok = not isinstance(leg_qty, bool) and isinstance(leg_qty, int) and leg_qty > 0
+                if not qty_ok:
+                    problems.append(
+                        f"zerodha.iceberg_quantity must be a positive int, got {leg_qty!r}"
+                    )
+                if legs_ok and qty_ok:
+                    if legs * leg_qty != spec.qty:
+                        problems.append(
+                            f"iceberg_legs ({legs}) * iceberg_quantity ({leg_qty}) "
+                            f"must equal total quantity ({spec.qty})"
+                        )
+                    if instrument.lot_size <= 0 or leg_qty % instrument.lot_size != 0:
+                        problems.append(
+                            f"iceberg_quantity ({leg_qty}) is not a multiple of "
+                            f"lot_size ({instrument.lot_size})"
+                        )
+                    extra["iceberg_legs"] = str(legs)
+                    extra["iceberg_quantity"] = str(leg_qty)
+        elif has_cover:
+            variety = "co"
+        elif has_amo:
+            variety = "amo"
+        elif has_auction:
+            variety = "auction"
+            auc = ext.get("zerodha.auction_number")
+            if not isinstance(auc, str) or not auc.strip():
+                problems.append(f"zerodha.auction_number must be a non-empty string, got {auc!r}")
+            else:
+                extra["auction_number"] = auc.strip()
+
+        if "zerodha.autoslice" in ext:
+            auto = ext["zerodha.autoslice"]
+            if not isinstance(auto, bool):
+                problems.append(f"zerodha.autoslice must be a bool, got {type(auto).__name__}")
+            elif auto:
+                extra["autoslice"] = "true"
+        elif bool(self._param("zerodha.autoslice", False)):
+            extra["autoslice"] = "true"
+
+        return variety, extra
 
     def parse_order(
         self,
@@ -564,10 +718,275 @@ class ZerodhaTranslator(PluginBase):
             error_type=error_type,
         )
 
+    def parse_autoslice(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        client_ref: str = "",
+        ts: datetime | None = None,
+    ) -> AutosliceResult:
+        """Parse an autoslice placement response into slice events and partial-failure state."""
+        event_ts = ts or datetime.now(UTC)
+        parent_id = str(payload.get("order_id") or "")
+        raw_children = payload.get("children")
+        if not isinstance(raw_children, list):
+            raw_children = [{"order_id": parent_id}] if parent_id else []
+
+        slices: list[AutosliceSlice] = []
+        events: list[VenueEvent] = []
+        succeeded_ids: list[str] = []
+        failed_count = 0
+
+        for idx, entry in enumerate(raw_children, start=1):
+            if not isinstance(entry, Mapping):
+                failed_count += 1
+                slices.append(
+                    AutosliceSlice(
+                        ok=False,
+                        error_type="MalformedSlice",
+                        error_message=f"Unexpected slice entry at index {idx}",
+                    )
+                )
+                events.append(
+                    VenueEvent(
+                        kind="reject",
+                        client_ref=client_ref or f"slice-{idx}",
+                        ts=event_ts,
+                        reason=f"Unexpected slice entry at index {idx}",
+                        state=OrderState.REJECTED,
+                    )
+                )
+                continue
+
+            if "order_id" in entry and entry["order_id"]:
+                oid = str(entry["order_id"])
+                succeeded_ids.append(oid)
+                slices.append(AutosliceSlice(ok=True, order_id=oid))
+                events.append(
+                    VenueEvent(
+                        kind="ack",
+                        client_ref=client_ref or oid,
+                        ts=event_ts,
+                        venue_ref=oid,
+                        state=OrderState.ACKNOWLEDGED,
+                    )
+                )
+            else:
+                failed_count += 1
+                err_obj = entry.get("error") if isinstance(entry.get("error"), Mapping) else entry
+                code = err_obj.get("code")
+                err_type = str(err_obj.get("error_type") or "")
+                err_msg = str(err_obj.get("message") or "Slice placement failed")
+                slices.append(
+                    AutosliceSlice(
+                        ok=False,
+                        error_code=int(code) if isinstance(code, int) else None,
+                        error_type=err_type,
+                        error_message=err_msg,
+                    )
+                )
+                events.append(
+                    VenueEvent(
+                        kind="reject",
+                        client_ref=client_ref or f"slice-{idx}",
+                        ts=event_ts,
+                        reason=err_msg,
+                        state=OrderState.REJECTED,
+                    )
+                )
+
+        return AutosliceResult(
+            parent_order_id=parent_id,
+            slices=tuple(slices),
+            events=tuple(events),
+            succeeded_ids=tuple(succeeded_ids),
+            failed_count=failed_count,
+        )
+
+    def build_gtt(self, spec: GttSpec) -> WireRequest:
+        """Translate a neutral GttSpec (single or two-leg, LIMIT legs) into a WireRequest."""
+        gtt_type = str(spec.gtt_type).strip()
+        if gtt_type not in _GTT_TYPES:
+            raise NotSupported(
+                what=f"GTT type '{spec.gtt_type}' is not supported",
+                where="translators/zerodha:build_gtt",
+                fix="Use 'single' or 'two-leg'",
+            )
+
+        for idx, leg in enumerate(spec.orders):
+            ot = _enum_str(leg.order_type).upper()
+            if ot != "LIMIT":
+                raise NotSupported(
+                    what=(
+                        f"GTT leg {idx} order_type '{ot}' is not supported "
+                        "(only LIMIT is documented)"
+                    ),
+                    where="translators/zerodha:build_gtt",
+                    fix="Use OrderType.LIMIT for all GTT legs",
+                )
+
+        problems: list[str] = []
+        exch = str(spec.exchange).strip().upper()
+        tsym = str(spec.tradingsymbol).strip()
+        if exch not in _DIRECT_EXCHANGES:
+            problems.append(f"Unsupported GTT exchange '{spec.exchange}'")
+        if not tsym:
+            problems.append("GTT condition tradingsymbol cannot be empty")
+        if spec.last_price is None or spec.last_price <= Decimal(0):
+            problems.append(f"GTT last_price must be positive, got {spec.last_price!r}")
+
+        expected = 1 if gtt_type == "single" else 2
+        if len(spec.trigger_values) != expected:
+            problems.append(
+                f"GTT type '{gtt_type}' requires {expected} trigger_values, "
+                f"got {len(spec.trigger_values)}"
+            )
+        for i, tv in enumerate(spec.trigger_values):
+            if tv is None or tv <= Decimal(0):
+                problems.append(f"GTT trigger_values[{i}] must be positive, got {tv!r}")
+
+        if len(spec.orders) != expected:
+            problems.append(
+                f"GTT type '{gtt_type}' requires {expected} order(s), got {len(spec.orders)}"
+            )
+
+        orders_json: list[dict[str, Any]] = []
+        for idx, leg in enumerate(spec.orders):
+            leg_exch = str(leg.exchange).strip().upper()
+            leg_sym = str(leg.tradingsymbol).strip()
+            leg_side = _enum_str(leg.side).upper()
+            leg_prod = _enum_str(leg.product).upper()
+            if leg_exch not in _DIRECT_EXCHANGES:
+                problems.append(f"GTT leg {idx} unsupported exchange '{leg.exchange}'")
+            if not leg_sym:
+                problems.append(f"GTT leg {idx} tradingsymbol cannot be empty")
+            if leg_side not in ("BUY", "SELL"):
+                problems.append(f"GTT leg {idx} invalid transaction_type '{leg_side}'")
+            if isinstance(leg.qty, bool) or not isinstance(leg.qty, int) or leg.qty <= 0:
+                problems.append(f"GTT leg {idx} quantity must be positive int, got {leg.qty!r}")
+            if leg_prod not in _SUPPORTED_PRODUCTS:
+                problems.append(f"GTT leg {idx} unsupported product '{leg_prod}'")
+            if leg.price is None or leg.price <= Decimal(0):
+                problems.append(f"GTT leg {idx} LIMIT price must be positive, got {leg.price!r}")
+            else:
+                orders_json.append(
+                    {
+                        "exchange": leg_exch,
+                        "tradingsymbol": leg_sym,
+                        "transaction_type": leg_side,
+                        "quantity": leg.qty,
+                        "order_type": "LIMIT",
+                        "product": leg_prod,
+                        "price": float(leg.price),
+                    }
+                )
+
+        if problems:
+            raise TranslationError(problems, where="translators/zerodha:build_gtt")
+
+        condition_json = {
+            "exchange": exch,
+            "tradingsymbol": tsym,
+            "trigger_values": [float(tv) for tv in spec.trigger_values],
+            "last_price": float(spec.last_price),  # type: ignore[arg-type]
+        }
+        method = "POST" if spec.trigger_id is None else "PUT"
+        path = "/gtt/triggers" if spec.trigger_id is None else f"/gtt/triggers/{spec.trigger_id}"
+        return WireRequest(
+            method=method,
+            path=path,
+            form={
+                "type": gtt_type,
+                "condition": json.dumps(condition_json, separators=(",", ":")),
+                "orders": json.dumps(orders_json, separators=(",", ":")),
+            },
+        )
+
+    def parse_gtt(self, payload: Mapping[str, Any]) -> GttEvent:
+        """Parse a Kite Connect GTT retrieve response into a GttEvent."""
+        trigger_id = payload.get("id")
+        if trigger_id is None or isinstance(trigger_id, bool) or not isinstance(trigger_id, int):
+            raise TranslationError(
+                ["GTT payload missing integer 'id'"], where="translators/zerodha:parse_gtt"
+            )
+        gtt_type = str(payload.get("type") or "").strip()
+        if gtt_type not in _GTT_TYPES:
+            raise TranslationError(
+                [f"Unsupported GTT type '{gtt_type}' in payload"],
+                where="translators/zerodha:parse_gtt",
+            )
+        status = str(payload.get("status") or "").strip().lower()
+        if status not in _GTT_STATUSES:
+            raise TranslationError(
+                [f"Unknown GTT status '{status}' in payload"],
+                where="translators/zerodha:parse_gtt",
+            )
+        cond = payload.get("condition")
+        if not isinstance(cond, Mapping):
+            raise TranslationError(
+                ["GTT payload missing 'condition' object"], where="translators/zerodha:parse_gtt"
+            )
+
+        raw_orders = payload.get("orders")
+        if not isinstance(raw_orders, list):
+            raise TranslationError(
+                ["GTT payload missing 'orders' list"], where="translators/zerodha:parse_gtt"
+            )
+
+        parsed_orders: list[GttParsedOrder] = []
+        for item in raw_orders:
+            if not isinstance(item, Mapping):
+                continue
+            res_raw = item.get("result")
+            triggered_at: Decimal | None = None
+            order_res: GttOrderResult | None = None
+            if isinstance(res_raw, Mapping):
+                if res_raw.get("triggered_at") is not None:
+                    triggered_at = Decimal(str(res_raw["triggered_at"]))
+                or_raw = res_raw.get("order_result")
+                if isinstance(or_raw, Mapping):
+                    order_res = GttOrderResult(
+                        status=str(or_raw.get("status") or ""),
+                        order_id=str(or_raw.get("order_id") or ""),
+                        rejection_reason=str(or_raw.get("rejection_reason") or ""),
+                    )
+            parsed_orders.append(
+                GttParsedOrder(
+                    exchange=str(item.get("exchange") or ""),
+                    tradingsymbol=str(item.get("tradingsymbol") or ""),
+                    product=str(item.get("product") or ""),
+                    order_type=str(item.get("order_type") or ""),
+                    transaction_type=str(item.get("transaction_type") or ""),
+                    quantity=int(item.get("quantity") or 0),
+                    price=Decimal(str(item.get("price") or 0)),
+                    triggered_at=triggered_at,
+                    order_result=order_res,
+                )
+            )
+
+        return GttEvent(
+            trigger_id=trigger_id,
+            gtt_type=gtt_type,
+            status=status,
+            exchange=str(cond.get("exchange") or ""),
+            tradingsymbol=str(cond.get("tradingsymbol") or ""),
+            trigger_values=tuple(Decimal(str(v)) for v in (cond.get("trigger_values") or [])),
+            last_price=Decimal(str(cond.get("last_price") or 0)),
+            orders=tuple(parsed_orders),
+            created_at=_parse_kite_ts(payload["created_at"]) if payload.get("created_at") else None,
+            updated_at=_parse_kite_ts(payload["updated_at"]) if payload.get("updated_at") else None,
+            expires_at=_parse_kite_ts(payload["expires_at"]) if payload.get("expires_at") else None,
+        )
+
     def conformance_fixtures(self) -> dict[str, Any]:
         """Return official Kite Connect v3 sample payloads for conformance round-trip checks."""
         return {
-            "orders": [SAMPLE_COMPLETE_ORDER, SAMPLE_REJECTED_ORDER],
+            "orders": [
+                SAMPLE_COMPLETE_ORDER,
+                SAMPLE_REJECTED_ORDER,
+                SAMPLE_ICEBERG_ORDER,
+                SAMPLE_AUCTION_ORDER,
+            ],
             "trades": [SAMPLE_TRADE],
             "errors": SAMPLE_ERRORS,
         }

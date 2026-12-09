@@ -20,6 +20,7 @@ from algodesk.api import (
     Funds,
     Instrument,
     InstrumentId,
+    NotSupported,
     OrderSpec,
     OrderState,
     OrderStatus,
@@ -415,6 +416,39 @@ class ZerodhaVenuePlugin(PluginBase):
                 reason=exc.what,
             )
 
+        if isinstance(data, Mapping) and isinstance(data.get("children"), list):
+            parsed_slice = self._translator.parse_autoslice(data, client_ref=client_ref, ts=now)
+            if not parsed_slice.succeeded_ids:
+                reasons = [
+                    s.error_message for s in parsed_slice.slices if not s.ok and s.error_message
+                ]
+                return VenueAck(
+                    client_ref=client_ref,
+                    venue_ref="",
+                    ts=now,
+                    accepted=False,
+                    reason="; ".join(reasons) or "All autoslice legs failed",
+                )
+            primary_id = parsed_slice.succeeded_ids[0]
+            self._orders[client_ref] = {
+                "tag": tag,
+                "order_id": primary_id,
+                "child_order_ids": list(parsed_slice.succeeded_ids),
+                "variety": variety,
+                "mod_count": 0,
+            }
+            self._open_orders.add(client_ref)
+            for ev in parsed_slice.events:
+                if ev.state == OrderState.REJECTED:
+                    self._pending_events.append(ev)
+            self._save_order_map()
+            return VenueAck(
+                client_ref=client_ref,
+                venue_ref=primary_id,
+                ts=now,
+                accepted=True,
+            )
+
         order_id = str(data.get("order_id") or "") if isinstance(data, Mapping) else ""
         if not order_id:
             return VenueAck(
@@ -483,6 +517,26 @@ class ZerodhaVenuePlugin(PluginBase):
             )
 
         variety = str(rec.get("variety") or "regular")
+        if variety == "auction":
+            raise NotSupported(
+                what=(
+                    "Modifying 'auction' variety orders is not documented/supported "
+                    "in Kite Connect v3"
+                ),
+                where="venues/zerodha:modify",
+                fix="Cancel and re-place the auction order instead",
+            )
+        if variety == "co" and (
+            quantity is not None or order_type is not None or validity is not None
+        ):
+            raise NotSupported(
+                what=(
+                    "Cover order (co) modify only supports price and trigger_price "
+                    "in Kite Connect v3"
+                ),
+                where="venues/zerodha:modify",
+                fix="Pass only price and/or trigger_price when modifying a cover order",
+            )
         order_id = str(rec["order_id"])
         form: dict[str, str] = {"variety": variety}
         if quantity is not None:
@@ -645,6 +699,25 @@ class ZerodhaVenuePlugin(PluginBase):
     def on_quote(self, quote: Quote) -> None:
         """No-op for live broker venue (broker matches on exchange)."""
         _ = quote
+
+    def place_gtt(self, *args: Any, **kwargs: Any) -> Any:
+        """GTT venue lifecycle is not supported in this stage (translator-only)."""
+        _ = (args, kwargs)
+        self.require("gtt_orders")
+
+    def modify_gtt(self, *args: Any, **kwargs: Any) -> Any:
+        """GTT venue lifecycle is not supported in this stage (translator-only)."""
+        _ = (args, kwargs)
+        self.require("gtt_orders")
+
+    def cancel_gtt(self, *args: Any, **kwargs: Any) -> Any:
+        """GTT venue lifecycle is not supported in this stage (translator-only)."""
+        _ = (args, kwargs)
+        self.require("gtt_orders")
+
+    def gtts(self) -> Any:
+        """GTT venue lifecycle is not supported in this stage (translator-only)."""
+        self.require("gtt_orders")
 
     def _resolve_instrument_from_broker(self, exchange: str, tradingsymbol: str) -> InstrumentId:
         """Resolve Kite exchange + tradingsymbol back to a registered InstrumentId."""

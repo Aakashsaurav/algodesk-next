@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 from algodesk.api.errors import SafetyViolation
@@ -46,6 +47,7 @@ class Validity(StrEnum):
 
     DAY = "DAY"
     IOC = "IOC"
+    TTL = "TTL"
 
 
 class OrderState(StrEnum):
@@ -156,8 +158,10 @@ class OrderSpec:
                 raise ValueError(
                     f"Stop-market order requires positive trigger price, got {self.trigger_price!r}"
                 )
-        if len(self.extensions) > 0:
-            raise ValueError("extensions mapping must be empty in M1")
+        for k in self.extensions:
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"extensions keys must be non-empty strings, got {k!r}")
+        object.__setattr__(self, "extensions", MappingProxyType(dict(self.extensions)))
 
 
 @dataclass(frozen=True, slots=True)

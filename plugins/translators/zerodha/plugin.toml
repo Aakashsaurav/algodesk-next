@@ -5,9 +5,10 @@ api_version = 1
 entry = "plugin:ZerodhaTranslator"
 modes_allowed = ["research", "backtest", "paper", "live"]
 order_capable = false
-verified_on = "2026-12-06"
+verified_on = "2026-12-09"
 sources = [
   "https://kite.trade/docs/connect/v3/orders/",
+  "https://kite.trade/docs/connect/v3/gtt/",
   "https://kite.trade/docs/connect/v3/user/",
   "https://kite.trade/docs/connect/v3/exceptions/",
   "https://kite.trade/docs/connect/v3/postbacks/",
@@ -32,13 +33,13 @@ product_cnc = true
 product_mis = true
 product_nrml = true
 
-# Stage 2 (deferred)
-validity_ttl = false        # Stage 2
-iceberg_orders = false      # Stage 2
-cover_orders = false        # Stage 2
-amo_orders = false          # Stage 2
-auction_orders = false      # Stage 2
-gtt_orders = false          # Stage 2
-bracket_orders = false      # Stage 2
-autoslice = false           # Stage 2
-product_mtf = false         # Stage 2
+# Stage 2 (verified 2026-12-09)
+validity_ttl = true
+iceberg_orders = true
+cover_orders = true
+amo_orders = true
+auction_orders = true
+autoslice = true
+gtt_orders = false          # translator build_gtt/parse_gtt only; no venue lifecycle
+bracket_orders = false      # emulated, later
+product_mtf = false         # deferred

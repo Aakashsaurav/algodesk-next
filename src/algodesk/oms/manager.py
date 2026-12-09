@@ -11,7 +11,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from algodesk.api.errors import SafetyViolation
+from algodesk.api.errors import NotSupported, SafetyViolation
 from algodesk.api.protocols import Clock, ExecutionVenue
 from algodesk.api.services import JournalWriter, ParamReader
 from algodesk.api.trading import (
@@ -20,12 +20,53 @@ from algodesk.api.trading import (
     Order,
     OrderEvent,
     OrderEventMsg,
+    OrderSpec,
     OrderState,
     PlaceOrder,
     RiskDecision,
+    Validity,
     VenueEvent,
     check_transition,
 )
+
+_EXTENSION_CAPABILITIES: dict[str, str] = {
+    "zerodha.validity_ttl": "validity_ttl",
+    "zerodha.iceberg_legs": "iceberg_orders",
+    "zerodha.iceberg_quantity": "iceberg_orders",
+    "zerodha.cover": "cover_orders",
+    "zerodha.amo": "amo_orders",
+    "zerodha.auction_number": "auction_orders",
+    "zerodha.autoslice": "autoslice",
+}
+
+
+def _validate_venue_capabilities(venue: Any, spec: OrderSpec) -> None:
+    """Reject Stage 2 validities or broker extensions unless venue declares the capability."""
+    supports_fn = getattr(venue, "supports", None)
+    if not callable(supports_fn):
+        return
+    vname = type(venue).__name__
+    if spec.validity == Validity.TTL and not supports_fn("validity_ttl"):
+        raise NotSupported(
+            what=f"Validity '{spec.validity.value}' is not supported by venue {vname}",
+            where="OrderManager.submit",
+            fix="Use DAY or IOC validity, or a venue declaring validity_ttl = true",
+        )
+    if spec.extensions:
+        for key in sorted(spec.extensions):
+            cap = _EXTENSION_CAPABILITIES.get(key)
+            if cap is None:
+                raise NotSupported(
+                    what=f"Order extension '{key}' is not supported by venue {vname}",
+                    where="OrderManager.submit",
+                    fix="Remove unsupported extension or use a venue supporting it",
+                )
+            if not supports_fn(cap):
+                raise NotSupported(
+                    what=f"Extension '{key}' requires capability '{cap}', unsupported by {vname}",
+                    where="OrderManager.submit",
+                    fix=f"Use a venue declaring {cap} = true",
+                )
 
 
 class OrderManager:
@@ -171,6 +212,8 @@ class OrderManager:
                 fix="Ensure every intent carries a unique intent_id",
             )
         self._seen_intents.add(intent.intent_id)
+
+        _validate_venue_capabilities(self.venue, intent.spec)
 
         # Deterministic client_ref: <run_id>-<counter>
         self._counter += 1

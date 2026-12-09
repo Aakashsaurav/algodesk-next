@@ -94,14 +94,24 @@ def test_order_spec_validation() -> None:
             price=Decimal("-10.00"),
         )
 
-    # Non-empty extensions in M1
-    with pytest.raises(ValueError, match="extensions mapping must be empty in M1"):
+    # Valid extensions mapping is accepted and frozen
+    spec_ext = OrderSpec(
+        instrument=InstrumentId("NSE:EQ:RELIANCE"),
+        side=Side.BUY,
+        qty=5,
+        type=OrderType.MARKET,
+        extensions={"zerodha.amo": True},
+    )
+    assert spec_ext.extensions["zerodha.amo"] is True
+
+    # Empty or non-string extension keys are rejected
+    with pytest.raises(ValueError, match="extensions keys must be non-empty strings"):
         OrderSpec(
             instrument=InstrumentId("NSE:EQ:RELIANCE"),
             side=Side.BUY,
             qty=5,
             type=OrderType.MARKET,
-            extensions={"iceberg": True},
+            extensions={"": True},
         )
 
 

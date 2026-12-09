@@ -564,6 +564,16 @@ ADR-072 not used (numbering gap).
   3. Engine status line reports `killswitch=CLEAR` or `killswitch=TRIPPED` (never `ARMED`); `doctor` (killswitch check), `run --prepare`, and `run` (paper/live, unless `--allow-killed` or `--observe`) report `kill-switch is ACTIVE (reason, by, since): no orders will be placed` and call out `test`/`prop` leftovers; `instruments zerodha-map --check` excludes derived `NSE`/`BSE` equities and prints `N equities derived, M need mapping, K mapped`.
 - **Consequences:** `zerodha probe` matches `login zerodha`, tests cannot mutate real repo state even mid-run, and operators get accurate pre-start safety and mapping diagnostics.
 
+## ADR-113: Zerodha Stage 2 order types, `OrderSpec.extensions`, and GTT translator-only boundary (M6-5)
+- **Status:** Accepted (2026-12-09)
+- **Context:** Zerodha Kite Connect v3 supports `TTL` validity and varieties `iceberg`, `co`, `amo`, `auction`, plus `autoslice` and GTT triggers (`single`, `two-leg`), while `OrderSpec.extensions` was locked in M1 and `venues/sim` must continue rejecting Stage 2 types loudly.
+- **Decision:**
+  1. Unlock OrderSpec extensions (immutable `MappingProxyType` with non-empty string keys) and add `Validity.TTL`, plus typed `AutosliceResult` and `GttSpec`/`GttEvent` dataclasses in the translator API module.
+  2. `OrderManager.submit` validates `Validity.TTL` and extensions against `venue.supports(...)`, raising `NotSupported` before placement when a venue (such as `venues/sim`) does not declare the capability.
+  3. `translators/zerodha` implements Stage 2 `build` (extension keys `validity_ttl`, `iceberg_legs` 2..50 & `iceberg_quantity`, `cover`, `amo`, `auction_number`, and `autoslice`), `parse_autoslice` (partial-failure handling), and pure `build_gtt`/`parse_gtt` (`LIMIT` legs only; `MARKET` legs raise `NotSupported`).
+  4. `venues/zerodha` routes `place`/`modify`/`cancel` via stored per-order variety (`co` modify restricted to `price`/`trigger_price`, `auction` modify raises `NotSupported`), keeps `zerodha.autoslice = false` by default, and declares `gtt_orders = false` (`NotSupported` on GTT venue methods) and `bracket_orders = false` (emulated, later).
+- **Consequences:** Stage 2 order types and GTT wire translation are tested end-to-end against `MockTransport` with zero network calls and strict capability gating across `sim` and `zerodha`.
+
 
 
 

@@ -195,3 +195,12 @@ scope = "global"
 tighten = "none"
 description = "Proposed: interval in seconds between unknown-outcome resolution attempts"
 owner = "zerodha"
+
+[[param]]
+name = "zerodha.autoslice"
+type = "bool"
+default = false
+scope = "global"
+tighten = "none"
+description = "Enable Kite Connect autoslice for orders exceeding freeze limits (default false)"
+owner = "zerodha"
