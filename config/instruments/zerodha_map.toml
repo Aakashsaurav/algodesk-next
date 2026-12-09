@@ -41,3 +41,33 @@ exchange = "NSE"
 tradingsymbol = "ICICIBANK"
 lot_size = 1
 tick_size = "0.05"
+
+["NSE:EQ:BAJFINANCE"]
+exchange = "NSE"
+tradingsymbol = "BAJFINANCE"
+lot_size = 1
+tick_size = "0.1"
+
+["NSE:EQ:INDIGO"]
+exchange = "NSE"
+tradingsymbol = "INDIGO"
+lot_size = 1
+tick_size = "0.5"
+
+["NSE:EQ:MAXHEALTH"] 
+exchange = "NSE"
+tradingsymbol = "MAXHEALTH"
+lot_size = 1
+tick_size = "0.1"
+
+["NSE:EQ:SBIN"] 
+exchange = "NSE"
+tradingsymbol = "SBIN"
+lot_size = 1
+tick_size = "0.1"
+
+["NSE:EQ:TECHM"]
+exchange = "NSE"
+tradingsymbol = "TECHM"
+lot_size = 1
+tick_size = "0.05"

@@ -30,6 +30,22 @@ from algodesk.api import (
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def upstox_tick_to_rupees(raw_val: Any) -> Decimal:
+    """Convert Upstox raw tick_size (in paise) to rupees as a Decimal."""
+    if raw_val is None or raw_val == "":
+        return Decimal("0.05")
+    try:
+        paise = Decimal(str(raw_val))
+    except Exception:
+        return Decimal("0.05")
+    if paise <= Decimal(0):
+        return Decimal("0.05")
+    rupees = paise / Decimal("100")
+    if rupees == rupees.to_integral_value():
+        return rupees.quantize(Decimal("1"))
+    return rupees.normalize()
+
+
 class UpstoxInstrumentManager:
     """Manages daily download, caching, and mapping of Upstox instruments."""
 
@@ -334,12 +350,7 @@ class UpstoxInstrumentManager:
         if lot <= 0:
             lot = 1
 
-        try:
-            tick = Decimal(str(row.get("tick_size") or "0.05"))
-        except Exception:
-            tick = Decimal("0.05")
-        if tick <= Decimal(0):
-            tick = Decimal("0.05")
+        tick = upstox_tick_to_rupees(row.get("tick_size"))
 
         isin = str(row.get("isin") or (identifier if identifier.startswith("IN") else "")).strip()
         broker_keys: dict[str, str] = {"upstox": key}

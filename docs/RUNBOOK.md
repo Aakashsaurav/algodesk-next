@@ -216,8 +216,8 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
   - Diagnostics: `algodesk login status`, `algodesk doctor --only zerodha.redirect`, `algodesk doctor --only zerodha.token`.
 - **Probe & instrument map**:
   - Read-only account probe: `uv run algodesk zerodha probe` (writes sanitized shapes to `results/probe_<timestamp>.json`; HTTP 403 instructs `algodesk login zerodha --force`).
-  - Fetch dump & propose missing derivatives: `uv run algodesk instruments zerodha-map --fetch` (writes `config/instruments/zerodha_map.proposed.toml` for review; never overwrites `config/instruments/zerodha_map.toml`).
-  - Check mapping coverage: `uv run algodesk instruments zerodha-map --check` (`N equities derived, M need mapping, K mapped (proposed: P)`).
+  - Fetch dump & propose missing derivatives: `uv run algodesk instruments zerodha-map --fetch` (loads stored master without aborting, writes non-conflicting proposals + `# TICK_DIFF:`/`# LOT_DIFF:`/`# AMBIGUOUS:`/`# MISSING:` comments to `config/instruments/zerodha_map.proposed.toml`, prints summary counts `verified`, `proposed`, `tick differences`, `lot differences`, `ambiguous`, `missing`, exits 0 with warning on tick-only diffs; never overwrites `config/instruments/zerodha_map.toml`).
+  - Check mapping coverage & tick policy: `uv run algodesk instruments zerodha-map --check` (prints coverage counts, tick-size policy `Upstox master stored in rupees (paise/100); Zerodha map validated on load.`, and known tick differences from the last fetch).
 - **Shadow mode**:
   - Run paper with Zerodha translation: `uv run algodesk run demo_shadow` (uses `sim` venue; never loads `venues/zerodha`).
   - Inspect shadow report: `uv run algodesk shadow report <run>` or `uv run algodesk session report <run>`.

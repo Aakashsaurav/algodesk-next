@@ -813,7 +813,7 @@ def test_instrument_store_applies_zerodha_map_at_load(tmp_project: Path) -> None
                 "segment": "EQ",
                 "tradingsymbol": "RELIANCE",
                 "lot_size": 1,
-                "tick_size": 0.05,
+                "tick_size": 5.0,
             }
         ]
     ).encode("utf-8")

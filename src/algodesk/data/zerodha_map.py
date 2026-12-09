@@ -150,6 +150,8 @@ class ZerodhaMapFetchResult:
     verified_equities: list[str] = field(default_factory=list)
     unverified_equities: list[str] = field(default_factory=list)
     proposed: dict[str, tuple[ZerodhaInstrumentEntry, ZerodhaDumpRow]] = field(default_factory=dict)
+    tick_differences: list[str] = field(default_factory=list)
+    lot_differences: list[str] = field(default_factory=list)
     mismatches: list[str] = field(default_factory=list)
     ambiguous: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
@@ -268,6 +270,35 @@ def match_canonical_in_dump(
     return matches[0], None
 
 
+def _record_instrument_mismatches(
+    sym: str,
+    inst: Instrument,
+    row: ZerodhaDumpRow,
+    res: ZerodhaMapFetchResult,
+) -> bool:
+    """Record lot/tick mismatches between stored Instrument and Zerodha dump row.
+
+    Returns True if any mismatch was recorded.
+    """
+    has_lot = inst.lot_size != row.lot_size
+    has_tick = inst.tick_size != row.tick_size
+    if has_lot:
+        msg = (
+            f"{sym} ({row.exchange}:{row.tradingsymbol}, row {row.row_number}): "
+            f"lot_size mismatch (stored={inst.lot_size}, dump={row.lot_size})"
+        )
+        res.lot_differences.append(msg)
+        res.mismatches.append(msg)
+    if has_tick:
+        msg = (
+            f"{sym} ({row.exchange}:{row.tradingsymbol}, row {row.row_number}): "
+            f"tick_size mismatch (stored={inst.tick_size}, dump={row.tick_size})"
+        )
+        res.tick_differences.append(msg)
+        res.mismatches.append(msg)
+    return has_lot or has_tick
+
+
 def build_zerodha_map_proposal(
     *,
     universe_symbols: Sequence[str],
@@ -284,6 +315,9 @@ def build_zerodha_map_proposal(
             row, _err = match_canonical_in_dump(sym, dump_rows)
             if row is not None:
                 res.verified_equities.append(sym)
+                inst = stored.get(sym)
+                if inst is not None:
+                    _record_instrument_mismatches(sym, inst, row, res)
             else:
                 res.unverified_equities.append(sym)
             continue
@@ -300,19 +334,8 @@ def build_zerodha_map_proposal(
             continue
 
         inst = stored.get(sym)
-        if inst is not None:
-            if inst.lot_size != row.lot_size:
-                res.mismatches.append(
-                    f"{sym} ({row.exchange}:{row.tradingsymbol}, row {row.row_number}): "
-                    f"lot_size mismatch (stored={inst.lot_size}, dump={row.lot_size})"
-                )
-                continue
-            if inst.tick_size != row.tick_size:
-                res.mismatches.append(
-                    f"{sym} ({row.exchange}:{row.tradingsymbol}, row {row.row_number}): "
-                    f"tick_size mismatch (stored={inst.tick_size}, dump={row.tick_size})"
-                )
-                continue
+        if inst is not None and _record_instrument_mismatches(sym, inst, row, res):
+            continue
 
         entry = ZerodhaInstrumentEntry(
             canonical_id=sym,
@@ -328,6 +351,11 @@ def build_zerodha_map_proposal(
 
 def render_proposed_zerodha_map(
     proposed: Mapping[str, tuple[ZerodhaInstrumentEntry, ZerodhaDumpRow]],
+    *,
+    tick_differences: Sequence[str] = (),
+    lot_differences: Sequence[str] = (),
+    ambiguous: Sequence[str] = (),
+    missing: Sequence[str] = (),
 ) -> str:
     """Render proposed Zerodha instrument map entries as a reviewable TOML file."""
     lines = [
@@ -349,4 +377,29 @@ def render_proposed_zerodha_map(
         lines.append(f"lot_size = {entry.lot_size}")
         lines.append(f'tick_size = "{entry.tick_size}"')
         lines.append("")
+
+    if tick_differences or lot_differences or ambiguous or missing:
+        lines.append("# Conflicting / unresolved instruments (not auto-proposed):")
+        for item in tick_differences:
+            lines.append(f"# TICK_DIFF: {item}")
+        for item in lot_differences:
+            lines.append(f"# LOT_DIFF: {item}")
+        for item in ambiguous:
+            lines.append(f"# AMBIGUOUS: {item}")
+        for item in missing:
+            lines.append(f"# MISSING: {item}")
+        lines.append("")
+
     return "\n".join(lines)
+
+
+def extract_tick_differences_from_proposed(path: Path) -> list[str]:
+    """Read known TICK_DIFF comments written by --fetch in zerodha_map.proposed.toml."""
+    if not path.is_file():
+        return []
+    prefix = "# TICK_DIFF:"
+    diffs: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(prefix):
+            diffs.append(line[len(prefix) :].strip())
+    return diffs

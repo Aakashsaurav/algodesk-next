@@ -582,6 +582,17 @@ ADR-072 not used (numbering gap).
   2. Remove `tag` reads from `parse_trade`, verify parsers/reconciler against probe-shaped fixtures, and add `instruments zerodha-map --fetch` writing `config/instruments/zerodha_map.proposed.toml` without overwriting `config/instruments/zerodha_map.toml`.
 - **Consequences:** M6 closes with full test coverage and documentation; M7 design is next.
 
+## ADR-115: Upstox tick-size paise-to-rupees conversion and non-aborting zerodha-map fetch (M6-6b)
+- **Status:** Accepted (2026-12-09)
+- **Context:** Stored Upstox instrument masters store `tick_size` in paise (10.0 for INFY = ₹0.10, 5.0 for HDFCBANK = ₹0.05, 100.0 for MCX GOLD FUT = ₹1.00, 0.25 for NCD_FO = ₹0.0025), whereas `Instrument.tick_size` and Zerodha's `/instruments` dump use rupees. Both `UpstoxInstrumentManager._map_row` and `InstrumentStore._map_stored_record` read `tick_size` verbatim, and `instruments zerodha-map --fetch` aborted in `InstrumentStore.load_master` on the first `apply_zerodha_map` mismatch without writing a proposal.
+- **Decision:**
+  1. Convert Upstox `tick_size` from paise to rupees (`Decimal(paise) / Decimal("100")`) once at the Upstox master boundary (`plugins/brokers/upstox/instruments.py` and `InstrumentStore.save_master`).
+  2. Bump stored Upstox master metadata to `schema_version = 2` (sidecar metadata JSON); `InstrumentStore.load_master` converts v1 Upstox snapshots on load and never divides v2 snapshots twice.
+  3. `instruments zerodha-map --fetch` loads the stored master with `apply_map=False`, collects every mismatch (`tick_differences`, `lot_differences`, `ambiguous`, `missing`), writes all non-conflicting proposals plus conflict comments (`# TICK_DIFF:`, `# LOT_DIFF:`, `# AMBIGUOUS:`, `# MISSING:`) to `config/instruments/zerodha_map.proposed.toml`, exits 0 with a warning when only tick-size differences remain, and never overwrites `config/instruments/zerodha_map.toml`.
+  4. `instruments zerodha-map --check` reports the tick-size policy in effect and any `# TICK_DIFF:` entries from the last fetch.
+- **Consequences:** `SimVenue` and `ZerodhaTranslator` validate LIMIT/STOP prices on the correct rupee tick grid; `brokers/upstox` conformance must be re-verified (`plugins test --all`) and a live paper session re-run by the owner.
+
+
 
 
 

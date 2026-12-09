@@ -201,7 +201,7 @@ params = { timeframe = "1m", fast = 5, slow = 10, qty = 1 }
                 "underlying_symbol": "GOLD",
                 "expiry": "2026-12-04",
                 "lot_size": 1,
-                "tick_size": 1.0,
+                "tick_size": 100.0,
             }
         ]
     ).encode("utf-8")
@@ -269,7 +269,8 @@ params = { timeframe = "1m", fast = 5, slow = 10, qty = 1 }
     )
     assert res_fetch.exit_code == 0, res_fetch.stdout
     assert (
-        "1 equities verified, 1 proposed, 0 mismatches, 1 ambiguous, 0 missing" in res_fetch.stdout
+        "1 equities verified, 1 proposed, 0 tick differences, 0 lot differences, "
+        "1 ambiguous, 0 missing" in res_fetch.stdout
     )
     assert "AMBIGUOUS:" in res_fetch.stdout
 

@@ -310,6 +310,7 @@ def instruments_zerodha_map_cmd(
     from algodesk.config.loader import load_run
     from algodesk.data.zerodha_map import (
         build_zerodha_map_proposal,
+        extract_tick_differences_from_proposed,
         is_equity_derived,
         load_zerodha_map,
         parse_zerodha_instruments_csv,
@@ -375,7 +376,7 @@ def instruments_zerodha_map_cmd(
             stored_map: dict[str, Any] = {}
             dates = store.list_dates("upstox")
             if dates:
-                for inst in store.load_master("upstox", dates[-1]):
+                for inst in store.load_master("upstox", dates[-1], apply_map=False):
                     stored_map[str(inst.id)] = inst
 
             fetch_res = build_zerodha_map_proposal(
@@ -385,10 +386,23 @@ def instruments_zerodha_map_cmd(
                 stored_instruments=stored_map,
             )
 
-            if fetch_res.proposed:
+            has_conflicts = bool(
+                fetch_res.tick_differences
+                or fetch_res.lot_differences
+                or fetch_res.ambiguous
+                or fetch_res.missing
+            )
+            if fetch_res.proposed or has_conflicts:
                 proposed_path.parent.mkdir(parents=True, exist_ok=True)
                 proposed_path.write_text(
-                    render_proposed_zerodha_map(fetch_res.proposed), encoding="utf-8"
+                    render_proposed_zerodha_map(
+                        fetch_res.proposed,
+                        tick_differences=fetch_res.tick_differences,
+                        lot_differences=fetch_res.lot_differences,
+                        ambiguous=fetch_res.ambiguous,
+                        missing=fetch_res.missing,
+                    ),
+                    encoding="utf-8",
                 )
 
             if is_json:
@@ -400,6 +414,8 @@ def instruments_zerodha_map_cmd(
                             "verified_equities": fetch_res.verified_equities,
                             "unverified_equities": fetch_res.unverified_equities,
                             "proposed": sorted(fetch_res.proposed.keys()),
+                            "tick_differences": fetch_res.tick_differences,
+                            "lot_differences": fetch_res.lot_differences,
                             "mismatches": fetch_res.mismatches,
                             "ambiguous": fetch_res.ambiguous,
                             "missing": fetch_res.missing,
@@ -413,20 +429,28 @@ def instruments_zerodha_map_cmd(
                 f"Fetched {len(dump_rows)} Zerodha instruments: "
                 f"{len(fetch_res.verified_equities)} equities verified, "
                 f"{len(fetch_res.proposed)} proposed, "
-                f"{len(fetch_res.mismatches)} mismatches, "
+                f"{len(fetch_res.tick_differences)} tick differences, "
+                f"{len(fetch_res.lot_differences)} lot differences, "
                 f"{len(fetch_res.ambiguous)} ambiguous, "
                 f"{len(fetch_res.missing)} missing"
             )
-            if fetch_res.proposed:
+            if fetch_res.proposed or has_conflicts:
                 typer.echo(f"Wrote proposals to {proposed_path} (review and copy to {map_path}).")
-            for m in fetch_res.mismatches:
-                typer.echo(f"  MISMATCH: {m}")
+            for m in fetch_res.tick_differences:
+                typer.echo(f"  TICK DIFF: {m}")
+            for m in fetch_res.lot_differences:
+                typer.echo(f"  LOT DIFF (hard review): {m}")
             for a in fetch_res.ambiguous:
                 typer.echo(f"  AMBIGUOUS: {a}")
             for u in fetch_res.unverified_equities:
                 typer.echo(f"  UNVERIFIED EQUITY: {u}")
             for ms in fetch_res.missing:
                 typer.echo(f"  MISSING: {ms}")
+            if fetch_res.tick_differences and not fetch_res.lot_differences:
+                typer.echo(
+                    f"WARNING: {len(fetch_res.tick_differences)} tick-size difference(s) found; "
+                    f"exiting 0 (see {proposed_path.name})."
+                )
             return
 
         derived = sorted(s for s in symbols if s not in z_map and is_equity_derived(s))
@@ -437,6 +461,8 @@ def instruments_zerodha_map_cmd(
             s for s in symbols if s not in z_map and not is_equity_derived(s) and s not in p_map
         )
         mapped = sorted(z_map.keys())
+        tick_policy = "Upstox master stored in rupees (paise/100); Zerodha map validated on load."
+        known_tick_diffs = extract_tick_differences_from_proposed(proposed_path)
 
         if is_json:
             typer.echo(
@@ -452,6 +478,8 @@ def instruments_zerodha_map_cmd(
                         "derived": derived,
                         "proposed": proposed,
                         "missing": missing,
+                        "tick_size_policy": tick_policy,
+                        "tick_differences": known_tick_diffs,
                         "check": check,
                     },
                     indent=2,
@@ -473,3 +501,10 @@ def instruments_zerodha_map_cmd(
                 typer.echo(f"  - {sym}")
         elif not proposed:
             typer.echo("All non-equity universe instruments have a Zerodha map entry.")
+        typer.echo(f"Tick-size policy: {tick_policy}")
+        if known_tick_diffs:
+            typer.echo(f"Known tick differences from last fetch ({len(known_tick_diffs)}):")
+            for td in known_tick_diffs:
+                typer.echo(f"  - {td}")
+        else:
+            typer.echo("Known tick differences from last fetch: none")

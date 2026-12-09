@@ -19,6 +19,24 @@ from typing import Any, cast
 from algodesk.api.errors import DataError
 from algodesk.api.market import Instrument, InstrumentId
 
+UPSTOX_MASTER_SCHEMA_VERSION = 2
+
+
+def _tick_paise_to_rupees(raw_val: Any) -> Decimal:
+    """Convert Upstox raw tick_size (in paise) to rupees as a Decimal."""
+    if raw_val is None or raw_val == "":
+        return Decimal("0.05")
+    try:
+        paise = Decimal(str(raw_val))
+    except Exception:
+        return Decimal("0.05")
+    if paise <= Decimal(0):
+        return Decimal("0.05")
+    rupees = paise / Decimal("100")
+    if rupees == rupees.to_integral_value():
+        return rupees.quantize(Decimal("1"))
+    return rupees.normalize()
+
 
 @dataclass(frozen=True, slots=True)
 class InstrumentChange:
@@ -56,6 +74,33 @@ class InstrumentStore:
     def _dir_path(self, source: str, dt: date) -> Path:
         return self._data_dir / "instruments" / f"source={source}" / f"date={dt.isoformat()}"
 
+    def _schema_version(self, pdir: Path) -> int:
+        meta_file = pdir / "meta.json"
+        if not meta_file.is_file():
+            return 1
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            return int(meta.get("schema_version", 1))
+        except Exception:
+            return 1
+
+    def _normalize_upstox_raw_bytes(self, raw_bytes: bytes) -> bytes:
+        decompressed = (
+            gzip.decompress(raw_bytes) if raw_bytes.startswith(b"\x1f\x8b") else raw_bytes
+        )
+        try:
+            parsed = json.loads(decompressed.decode("utf-8"))
+        except Exception:
+            return raw_bytes
+        if not isinstance(parsed, list):
+            return raw_bytes
+        for item in parsed:
+            if isinstance(item, dict) and "tick_size" in item:
+                raw_ts = item.get("tick_size")
+                if raw_ts is not None and raw_ts != "":
+                    item["tick_size"] = str(_tick_paise_to_rupees(raw_ts))
+        return json.dumps(parsed).encode("utf-8")
+
     def save_master(
         self,
         source: str,
@@ -63,17 +108,31 @@ class InstrumentStore:
         raw_bytes: bytes,
         instruments: list[Instrument] | None = None,
     ) -> Path:
-        """Store compressed daily master and compute sha256 checksum."""
+        """Store compressed daily master, schema metadata, and sha256 checksum."""
         pdir = self._dir_path(source, dt)
         pdir.mkdir(parents=True, exist_ok=True)
 
+        payload_bytes = raw_bytes
+        if source.lower() == "upstox":
+            payload_bytes = self._normalize_upstox_raw_bytes(raw_bytes)
+
         # Ensure gzipped
-        gz_bytes = raw_bytes if raw_bytes.startswith(b"\x1f\x8b") else gzip.compress(raw_bytes)
+        gz_bytes = (
+            payload_bytes if payload_bytes.startswith(b"\x1f\x8b") else gzip.compress(payload_bytes)
+        )
         master_file = pdir / "master.json.gz"
         master_file.write_bytes(gz_bytes)
 
         sha = hashlib.sha256(gz_bytes).hexdigest()
         (pdir / "checksum.sha256").write_text(f"{sha}  master.json.gz\n", encoding="utf-8")
+        (pdir / "meta.json").write_text(
+            json.dumps(
+                {"schema_version": UPSTOX_MASTER_SCHEMA_VERSION, "tick_size_unit": "rupees"},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         if instruments is not None:
             self._master_cache[(source, dt)] = list(instruments)
         else:
@@ -96,15 +155,23 @@ class InstrumentStore:
                     pass
         return sorted(dates)
 
-    def load_master(self, source: str, dt: date, parser: Any | None = None) -> list[Instrument]:
+    def load_master(
+        self,
+        source: str,
+        dt: date,
+        parser: Any | None = None,
+        *,
+        apply_map: bool = True,
+    ) -> list[Instrument]:
         """Load instruments for a given date and source."""
         if parser is None and (source, dt) in self._master_cache:
             cached = list(self._master_cache[(source, dt)])
-            z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
-            if z_map_path.is_file():
-                from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+            if apply_map:
+                z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
+                if z_map_path.is_file():
+                    from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
 
-                return apply_zerodha_map(cached, load_zerodha_map(z_map_path))
+                    return apply_zerodha_map(cached, load_zerodha_map(z_map_path))
             return cached
 
         pdir = self._dir_path(source, dt)
@@ -138,24 +205,30 @@ class InstrumentStore:
         if parser is not None:
             return cast(list[Instrument], parser(decompressed))
 
+        schema_ver = self._schema_version(pdir)
+        tick_in_paise = source.lower() == "upstox" and schema_ver < UPSTOX_MASTER_SCHEMA_VERSION
+
         parsed = json.loads(decompressed.decode("utf-8"))
         res: list[Instrument] = []
         for item in parsed:
             # Map item
-            inst = self._map_stored_record(item)
+            inst = self._map_stored_record(item, tick_in_paise=tick_in_paise)
             if inst is not None:
                 res.append(inst)
         if parser is None:
             self._master_cache[(source, dt)] = list(res)
-            z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
-            if z_map_path.is_file():
-                from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+            if apply_map:
+                z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
+                if z_map_path.is_file():
+                    from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
 
-                z_map = load_zerodha_map(z_map_path)
-                res = apply_zerodha_map(res, z_map)
+                    z_map = load_zerodha_map(z_map_path)
+                    res = apply_zerodha_map(res, z_map)
         return res
 
-    def _map_stored_record(self, item: dict[str, Any]) -> Instrument | None:
+    def _map_stored_record(
+        self, item: dict[str, Any], *, tick_in_paise: bool = False
+    ) -> Instrument | None:
         try:
             exch = str(item.get("exchange") or "NSE").upper()
             seg_raw = str(item.get("segment") or "EQ").upper()
@@ -213,7 +286,10 @@ class InstrumentStore:
                 opt_type = itype if itype in ("CE", "PE") else None
 
             lot = int(item.get("lot_size") or item.get("minimum_lot") or 1)
-            tick = Decimal(str(item.get("tick_size") or "0.05"))
+            if tick_in_paise:
+                tick = _tick_paise_to_rupees(item.get("tick_size"))
+            else:
+                tick = Decimal(str(item.get("tick_size") or "0.05"))
             isin = str(item.get("isin") or "")
 
             return Instrument(
