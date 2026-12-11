@@ -592,6 +592,17 @@ ADR-072 not used (numbering gap).
   4. `instruments zerodha-map --check` reports the tick-size policy in effect and any `# TICK_DIFF:` entries from the last fetch.
 - **Consequences:** `SimVenue` and `ZerodhaTranslator` validate LIMIT/STOP prices on the correct rupee tick grid; `brokers/upstox` conformance must be re-verified (`plugins test --all`) and a live paper session re-run by the owner.
 
+## ADR-116: Runner profile, fail-closed `secrets/file` provider, runner doctor checks, and `SIGTERM` parity (M7-1)
+- **Status:** Accepted (2026-12-11)
+- **Context:** Running AlgoDesk on a headless Linux micro host (951 MB RAM, 2 GB swap, no macOS Keychain or `caffeinate`) failed to store secrets, failed `paths.ready`, and recorded `SIGTERM` as `"interrupt"` rather than distinguishing process termination from Ctrl-C. Run files (`demo_shadow.toml`, `demo_paper_fast.toml`) declare `[secrets] plugin = "keychain"`, which profiles applied before run files could not override.
+- **Decision:**
+  1. Add `plugins/secrets/file` (`FileSecretsPlugin`): owner-only TOML store (`.algodesk/secrets.toml`, git-ignored, dir `0o700`, file `0o600`), atomic `mkstemp`/`fchmod`/`fsync`/`os.replace` writes, `Scrubber` registration on read, and fail-closed checks on loose permissions, wrong owner, symlinks, or corrupt TOML.
+  2. Add `config/profiles/runner.toml` (`[secrets] plugin = "file"`, `[params] "ops.keep_awake" = false`, project paths) and `config/params/runner.toml` (`runner.min_swap_mb` Proposed 1024, `runner.min_free_disk_gb` Proposed 10, `runner.secrets_path`). Profile `[secrets]` overrides run-file `[secrets]` without modifying run files; profile `[params]` overlays `ParamRegistry` in memory.
+  3. Add `algodesk runner init` (idempotent creation of `data`, `logs`, `results`, `.local`, `.algodesk`) and runner-profile doctor checks (`runner.profile`, `runner.secrets_permissions`, `runner.swap`, `runner.disk`, `runner.time_sync`).
+  4. Handle `SIGTERM` in `SessionRunner` identically to `SIGINT` (flush recorder, cancel open orders, mark-to-market, write results, `STOPPED`, exit 0) with stop reason `"terminated (SIGTERM)"`; skip `caffeinate` and `ops.power` cleanly on Linux.
+- **Consequences:** The same CLI and unchanged run files run on both Mac (default `keychain`) and Linux (`--profile runner`); live paper regression on Mac is required after shared engine signal edits.
+
+
 
 
 

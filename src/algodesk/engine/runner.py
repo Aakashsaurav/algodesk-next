@@ -447,7 +447,7 @@ class SessionRunner:
 
     def stop(self, reason: str = "interrupt") -> None:
         """Signal the session runner to stop event streaming and cleanly shut down."""
-        if reason == "interrupt":
+        if reason in ("interrupt", "terminated (SIGTERM)"):
             if not self._is_replay or self._user_interrupted:
                 self._stop_reason = reason
                 self._interrupted = True
@@ -542,15 +542,23 @@ class SessionRunner:
         loop = asyncio.get_running_loop()
         installed_signals: list[signal.Signals] = []
 
-        def _handle_sig() -> None:
-            logger.info("Interrupt signal received; stopping session.")
-            self._user_interrupted = True
-            self._interrupted = True
-            self.stop(reason="interrupt")
+        def _handle_sig(sig_num: signal.Signals) -> None:
+            if sig_num == signal.SIGTERM:
+                logger.info("Termination signal (SIGTERM) received; stopping session.")
+                self._user_interrupted = True
+                self._interrupted = True
+                self.stop(reason="terminated (SIGTERM)")
+            else:
+                logger.info("Interrupt signal received; stopping session.")
+                self._user_interrupted = True
+                self._interrupted = True
+                self.stop(reason="interrupt")
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, _handle_sig)
+                import functools
+
+                loop.add_signal_handler(sig, functools.partial(_handle_sig, sig))
                 installed_signals.append(sig)
             except (NotImplementedError, RuntimeError):
                 pass
@@ -848,9 +856,17 @@ class SessionRunner:
                 sec_cfg = {k: v for k, v in rc.secrets.model_dump().items() if k != "plugin"}
 
         if not p_name:
-            p_name = "keychain" if sys.platform == "darwin" else "env"
+            prof_sec = getattr(self.runtime.effective, "profile_secrets_plugin", None)
+            if prof_sec:
+                p_name = str(prof_sec)
+            else:
+                p_name = "keychain" if sys.platform == "darwin" else "env"
 
-        p_ctx = build_context(Mode.RESEARCH, run_id=f"{self.run_id}_secrets")
+        p_ctx = build_context(
+            Mode.RESEARCH,
+            run_id=f"{self.run_id}_secrets",
+            params=getattr(self.runtime, "params", None),
+        )
         try:
             self._secrets_provider = self.runtime.plugins.create(
                 PluginKind.SECRETS, p_name, config=sec_cfg, ctx=p_ctx
@@ -4180,7 +4196,11 @@ class SessionRunner:
             stop_reason = "feed halt"
             is_fail = True
         elif self._interrupted and (not self._is_replay or self._user_interrupted):
-            stop_reason = "interrupt"
+            stop_reason = (
+                "terminated (SIGTERM)"
+                if self._stop_reason == "terminated (SIGTERM)"
+                else "interrupt"
+            )
             is_fail = False
         elif self._stop_reason and "replay data ended" in self._stop_reason:
             stop_reason = self._stop_reason

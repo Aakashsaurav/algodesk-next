@@ -130,6 +130,16 @@ ALLOWED_NON_PARAM_NAMES = {
     "risk_state.json": "Persisted risk state JSON filename",
     "risk_profiles.toml": "Risk profile parameter defaults TOML filename",
     "test_replay_and_proofs.py": "Failure suite replay and architecture proof test module",
+    "demo_paper_fast.toml": "Fast paper run configuration TOML filename",
+    "demo_shadow.toml": "Shadow paper run configuration TOML filename",
+    "paths.ready": "Doctor diagnostic check ID for workspace directory readiness",
+    "runner.profile": "Doctor diagnostic check ID for runner profile activation",
+    "runner.secrets_permissions": "Doctor diagnostic check ID for secrets file permissions",
+    "runner.swap": "Doctor diagnostic check ID for Linux swap readiness",
+    "runner.disk": "Doctor diagnostic check ID for free disk space",
+    "runner.time_sync": "Doctor diagnostic check ID for Linux NTP synchronization",
+    "os.replace": "Python stdlib atomic file replacement function",
+    "secrets.toml": "File secrets store TOML filename",
 }
 
 KNOWN_RUNTIME_PREFIXES = (

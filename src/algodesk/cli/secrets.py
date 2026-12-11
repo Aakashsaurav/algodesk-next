@@ -64,12 +64,14 @@ def _resolve_secrets_provider(
     if not p_name:
         if rt.effective.run is not None and getattr(rt.effective.run, "secrets", None) is not None:
             p_name = rt.effective.run.secrets.plugin
+        elif getattr(rt.effective, "profile_secrets_plugin", None):
+            p_name = str(rt.effective.profile_secrets_plugin)
         elif sys.platform == "darwin":
             p_name = "keychain"
         else:
             p_name = "env"
 
-    p_ctx = build_context(Mode.RESEARCH, run_id="secrets_cli")
+    p_ctx = build_context(Mode.RESEARCH, run_id="secrets_cli", params=getattr(rt, "params", None))
     return rt.plugins.create("secrets", p_name, config={}, ctx=p_ctx)
 
 

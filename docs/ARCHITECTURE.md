@@ -43,7 +43,7 @@ Enforced by `import-linter` contracts in `.importlinter` (run by `scripts/check.
 
 ## 3. Start-up sequence (`open_runtime`)
 
-1. Find the project root; read `config/platform.toml` and layers (platform, profile, run, environment, CLI); validate; stop with a three-line error on any problem.
+1. Find the project root; read `config/platform.toml` and layers (platform, profile, run, environment, CLI; profiles such as `--profile runner` may override `[secrets]` and `[params]` without editing run files); validate; stop with a three-line error on any problem.
 2. Resolve paths inside the project folder; create directories only when asked.
 3. Open the parameter registry (if DB exists or creation requested) and load defaults from `config/params/*.toml`.
 4. Discover plugin manifests without importing plugin code.

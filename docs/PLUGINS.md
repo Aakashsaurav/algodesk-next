@@ -30,6 +30,7 @@ Plugins implement domain protocols defined in `algodesk.api.protocols` (re-expor
 | Plugin | Kind | Capabilities | Description |
 |---|---|---|---|
 | `secrets/keychain` | `secrets` | `get`, `set`, `delete`, `names` | macOS Keychain provider via system `security` CLI; maintains a names-only index under `.algodesk/`. |
+| `secrets/file` | `secrets` | `get`, `set`, `delete`, `names` | Owner-only TOML file provider (`.algodesk/secrets.toml`, dir `0o700`, file `0o600`), atomic writes, fail-closed permission/symlink/owner checks, `Scrubber` registration. |
 | `secrets/env` | `secrets` | `get`, `names` | Environment variable provider (`ALGODESK_SECRET_<NAME>`); read-only, `set`/`delete` raise `NotSupported`. |
 | `brokers/yfinance` | `broker` | `history`, `actions`, `fundamentals`, `info`, `options` | Historical equity data from Yahoo Finance with NSE/BSE mappings, raw/adjusted OHLCV, and rate limits. |
 | `brokers/upstox` | `broker` | `auth`, `instruments`, `history`, `stream` | Official Upstox v2/v3 thin client for OAuth/analytics auth, daily instrument master, history, and Protobuf feed. |

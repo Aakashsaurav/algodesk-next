@@ -1,0 +1,14 @@
+# Runner deployment profile (headless Linux server)
+# Overrides secrets provider to file and disables macOS keep_awake without editing run files.
+
+[paths]
+data_dir = "data"
+logs_dir = "logs"
+results_dir = "results"
+local_dir = ".local"
+
+[secrets]
+plugin = "file"
+
+[params]
+"ops.keep_awake" = false

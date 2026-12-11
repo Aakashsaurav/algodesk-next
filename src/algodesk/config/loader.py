@@ -507,7 +507,11 @@ def load_platform_with_provenance(
                 where=f"{profile_file} -> profile",
                 fix=f"Create '{profile_file}' or choose an existing profile",
             )
-        layers.append((str(profile_file), load_toml(profile_file)))
+        prof_data = load_toml(profile_file)
+        plat_allowed = set(PlatformConfig.model_fields.keys())
+        prof_plat = {k: v for k, v in prof_data.items() if k in plat_allowed}
+        if prof_plat:
+            layers.append((str(profile_file), prof_plat))
 
     effective_env = os.environ if env is None else env
     layers.extend(_extract_env_layers(effective_env, root_path))
@@ -556,6 +560,7 @@ def load_run_with_provenance(
         if plat_filtered:
             layers.append((str(platform_file), plat_filtered))
 
+    profile_secrets_layer: tuple[str, Mapping[str, Any]] | None = None
     if profile is not None:
         profiles_dir = root_path / "config" / "profiles"
         _validate_safe_name(profile, "profile", profiles_dir)
@@ -567,7 +572,13 @@ def load_run_with_provenance(
                 where=f"{profile_file} -> profile",
                 fix=f"Create '{profile_file}' or choose an existing profile",
             )
-        layers.append((str(profile_file), load_toml(profile_file)))
+        prof_data = load_toml(profile_file)
+        run_allowed = set(RunConfig.model_fields.keys())
+        prof_run_base = {k: v for k, v in prof_data.items() if k in run_allowed and k != "secrets"}
+        if prof_run_base:
+            layers.append((str(profile_file), prof_run_base))
+        if "secrets" in prof_data and isinstance(prof_data["secrets"], Mapping):
+            profile_secrets_layer = (str(profile_file), {"secrets": prof_data["secrets"]})
 
     runs_dir = root_path / "config" / "runs"
     _validate_safe_name(run_name, "run", runs_dir)
@@ -580,6 +591,8 @@ def load_run_with_provenance(
             fix=f"Create '{run_file}' or specify an existing run name",
         )
     layers.append((str(run_file), load_toml(run_file)))
+    if profile_secrets_layer is not None:
+        layers.append(profile_secrets_layer)
 
     effective_env = os.environ if env is None else env
     layers.extend(_extract_env_layers(effective_env, root_path))

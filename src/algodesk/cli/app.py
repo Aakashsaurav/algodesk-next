@@ -35,6 +35,7 @@ from algodesk.cli.plugins import new_app, plugins_app
 from algodesk.cli.recon import flatten_cmd, recon_app
 from algodesk.cli.risk import killswitch_app, risk_app
 from algodesk.cli.run_replay import replay_cmd, results_app, run_cmd
+from algodesk.cli.runner import runner_app
 from algodesk.cli.secrets import secrets_app
 from algodesk.cli.session import session_app
 from algodesk.cli.shadow import shadow_app
@@ -178,6 +179,7 @@ app.add_typer(session_app, name="session")
 app.add_typer(shadow_app, name="shadow")
 app.add_typer(zerodha_app, name="zerodha")
 app.add_typer(telegram_app, name="telegram")
+app.add_typer(runner_app, name="runner")
 app.add_typer(spike_app, name="spike")
 app.add_typer(
     __import__("algodesk.cli.indicators", fromlist=["indicators_app"]).indicators_app,

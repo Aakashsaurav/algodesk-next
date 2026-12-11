@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from algodesk.config.loader import (
     load_platform_with_provenance,
     load_run_with_provenance,
+    load_toml,
 )
 from algodesk.config.models import PlatformConfig, RunConfig
 
@@ -24,6 +25,9 @@ class EffectiveConfig:
     run: RunConfig | None
     sources: Mapping[str, str]
     hash: str
+    profile: str | None = None
+    profile_secrets_plugin: str | None = None
+    profile_params: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _compute_canonical_hash(
@@ -93,12 +97,28 @@ def build_effective(
         )
         sources.update(run_sources)
 
+    profile_secrets_plugin: str | None = None
+    profile_params: dict[str, Any] = {}
+    if profile is not None:
+        prof_file = Path(root) / "config" / "profiles" / f"{profile}.toml"
+        if prof_file.is_file():
+            prof_raw = load_toml(prof_file)
+            sec_raw = prof_raw.get("secrets")
+            if isinstance(sec_raw, Mapping) and "plugin" in sec_raw:
+                profile_secrets_plugin = str(sec_raw["plugin"])
+            params_raw = prof_raw.get("params")
+            if isinstance(params_raw, Mapping):
+                profile_params = dict(params_raw)
+
     eff_hash = _compute_canonical_hash(platform, run)
     return EffectiveConfig(
         platform=platform,
         run=run,
         sources=sources,
         hash=eff_hash,
+        profile=profile,
+        profile_secrets_plugin=profile_secrets_plugin,
+        profile_params=profile_params,
     )
 
 

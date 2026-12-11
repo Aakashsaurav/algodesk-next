@@ -227,4 +227,23 @@ On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `fe
   - Emergency reducing-only flatten (works under active kill-switch, INV-12): `algodesk flatten [--strategy S] [--instrument X] --reason "..."` (or Telegram `/flatten [instrument]` + `/confirm`). HTTP 428 requires CDSL TPIN authorisation before retrying.
 - **Kill-switch pre-start**: Status line shows `killswitch=CLEAR` or `killswitch=TRIPPED`; `doctor`, `run --prepare`, and `run` flag an ACTIVE kill-switch (`--allow-killed` overrides; `--observe` is exempt).
 
+## Runner: first setup and daily checks
+On `SERVER`, pass `--profile runner` after `algodesk` on every command.
+- **First setup (MAC)**:
+  - `MAC`: `git add -A && git commit -m "M7-1: runner profile, secrets file, doctor, sigterm" && git push`
+  - `MAC`: `uv run algodesk doctor > _workbench/doc_mac.log 2>&1; tail -8 _workbench/doc_mac.log`
+  - `MAC`: `uv run algodesk killswitch status`
+- **First setup (SERVER, after `ssh runner`)**:
+  - `SERVER`: `cd ~/algodesk-next && git pull && source $HOME/.local/bin/env && uv sync`
+  - `SERVER`: `uv run algodesk runner init` (with `--profile runner`)
+  - `SERVER`: `uv run algodesk plugins test --all --run demo_shadow > ~/pt.log 2>&1; tail -12 ~/pt.log`
+  - `SERVER`: `uv run algodesk secrets set telegram_bot_token` (with `--profile runner`; repeat for `telegram_chat_id`, `upstox_analytics_token`; never set Zerodha or Upstox order/OAuth secrets on the server)
+  - `SERVER`: `uv run algodesk secrets list` (with `--profile runner`) and `ls -la .algodesk` (verify `700` dir, `600` `secrets.toml`)
+- **Daily checks & observe session**:
+  - `SERVER`: `uv run algodesk doctor > ~/doc_server.log 2>&1; tail -30 ~/doc_server.log` (with `--profile runner`)
+  - `SERVER`: `uv run algodesk run demo_shadow --prepare > ~/prep.log 2>&1; tail -8 ~/prep.log` (with `--profile runner`)
+  - `SERVER`: `uv run algodesk run demo_shadow --observe` (with `--profile runner`; stop cleanly with `kill -TERM <pid>`, verify `Verdict: STOPPED` and `terminated (SIGTERM)`)
+  - `MAC`: `uv run algodesk run demo_paper_fast` (regression check: replay equal `True`, no duplicate BUY, `killswitch status` CLEARED, `risk status` CLEAR)
+
+
 

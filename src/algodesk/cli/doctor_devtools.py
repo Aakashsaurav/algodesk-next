@@ -101,8 +101,14 @@ def doctor_cmd(
         checks.extend(build_tool_checks(rt))
         if run_name:
             checks.extend(build_run_checks(rt, run_name))
+        seen_ids: set[str] = set()
+        deduped_checks = []
+        for c in checks:
+            if c.id not in seen_ids:
+                seen_ids.add(c.id)
+                deduped_checks.append(c)
         registry = DoctorRegistry()
-        registry.register_many(checks)
+        registry.register_many(deduped_checks)
         report = registry.run(only=only)
 
     if is_json:

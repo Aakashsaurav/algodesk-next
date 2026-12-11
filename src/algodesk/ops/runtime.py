@@ -5,13 +5,31 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from algodesk.api.kinds import Mode
+from algodesk.api.services import ParamValue
 from algodesk.config.loader import ResolvedPaths, ensure_dirs, resolve_paths
 from algodesk.config.snapshot import EffectiveConfig, build_effective
 from algodesk.ops.paths import StatePaths, find_project_root
 from algodesk.params.registry import ParamRegistry
 from algodesk.registry.registry import PluginRegistry
+
+
+class _ProfileParamProxy:
+    """Thin overlay applying profile-level [params] overrides without mutating params.db."""
+
+    def __init__(self, inner: ParamRegistry, overrides: Mapping[str, Any]) -> None:
+        self._inner = inner
+        self._overrides = dict(overrides)
+
+    def get(self, name: str, scope: str | None = None) -> ParamValue:
+        if name in self._overrides:
+            return self._overrides[name]  # type: ignore[no-any-return]
+        return self._inner.get(name, scope=scope)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
 
 
 @dataclass(frozen=True)
@@ -22,7 +40,7 @@ class Runtime:
     effective: EffectiveConfig
     paths: ResolvedPaths
     state: StatePaths
-    params: ParamRegistry | None
+    params: Any
     plugins: PluginRegistry
 
     def close(self) -> None:
@@ -87,7 +105,9 @@ def open_runtime(
 
     state = StatePaths.resolve(root_path, paths.data)
     effective_mode = effective.run.run.mode if effective.run is not None else mode
-    params = _init_param_registry(root_path, state, effective_mode, ensure=ensure)
+    params: Any = _init_param_registry(root_path, state, effective_mode, ensure=ensure)
+    if params is not None and effective.profile_params:
+        params = _ProfileParamProxy(params, effective.profile_params)
 
     if ensure:
         state.conformance_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

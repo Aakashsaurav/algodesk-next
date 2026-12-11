@@ -1,0 +1,35 @@
+# Runner deployment profile parameters (M7-1)
+# Proposed values are marked as such and tuned for small headless Linux hosts.
+
+[[param]]
+name = "runner.min_swap_mb"
+type = "int"
+default = 1024
+min = 0
+max = 65536
+unit = "MB"
+scope = "global"
+tighten = "up"
+description = "Proposed: minimum active swap space in MB required when host RAM is below 2 GB"
+owner = "ops"
+
+[[param]]
+name = "runner.min_free_disk_gb"
+type = "int"
+default = 10
+min = 1
+max = 10000
+unit = "GB"
+scope = "global"
+tighten = "up"
+description = "Proposed: minimum free disk space in GB recommended on a runner host"
+owner = "ops"
+
+[[param]]
+name = "runner.secrets_path"
+type = "str"
+default = ".algodesk/secrets.toml"
+scope = "global"
+tighten = "none"
+description = "Relative path inside project root for the secrets/file TOML store"
+owner = "ops"

@@ -475,6 +475,8 @@ def _resolve_doctor_secrets(runtime: Runtime) -> Any:
     run_cfg = getattr(eff, "run", None) if eff is not None else None
     if run_cfg is not None and getattr(run_cfg, "secrets", None) is not None:
         p_name = run_cfg.secrets.plugin
+    elif eff is not None and getattr(eff, "profile_secrets_plugin", None):
+        p_name = str(eff.profile_secrets_plugin)
     elif sys.platform == "darwin":
         p_name = "keychain"
     else:
@@ -482,7 +484,9 @@ def _resolve_doctor_secrets(runtime: Runtime) -> Any:
     try:
         from algodesk.ops.context import build_context
 
-        p_ctx = build_context(Mode.RESEARCH, run_id="doctor_control")
+        p_ctx = build_context(
+            Mode.RESEARCH, run_id="doctor_control", params=getattr(runtime, "params", None)
+        )
         return plugins.create("secrets", p_name, config={}, ctx=p_ctx)
     except Exception:
         return None
@@ -1326,6 +1330,19 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
             run=lambda: _check_zerodha_redirect(runtime),
         )
     )
+    eff = getattr(runtime, "effective", None)
+    if eff is not None and getattr(eff, "profile", None) == "runner":
+        from algodesk.ops.runner_checks import build_runner_checks
+
+        checks.extend(build_runner_checks(runtime))
+        if getattr(eff, "run", None) is None:
+            checks.append(
+                DoctorCheck(
+                    id="run.safety.no_order_capable_credentials",
+                    severity=Severity.CRITICAL,
+                    run=lambda: _check_paper_credentials(runtime),
+                )
+            )
     return checks
 
 
@@ -1337,7 +1354,8 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
 
     checks: list[DoctorCheck] = []
     try:
-        eff = build_effective(runtime.root, run_name=run_name)
+        active_profile = getattr(getattr(runtime, "effective", None), "profile", None)
+        eff = build_effective(runtime.root, run_name=run_name, profile=active_profile)
     except Exception as exc:
         err = str(exc)
         checks.append(
@@ -1600,5 +1618,9 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
             run=lambda: _check_risk_state(runtime),
         )
     )
+    if getattr(eff, "profile", None) == "runner":
+        from algodesk.ops.runner_checks import build_runner_checks
+
+        checks.extend(build_runner_checks(runtime))
 
     return checks

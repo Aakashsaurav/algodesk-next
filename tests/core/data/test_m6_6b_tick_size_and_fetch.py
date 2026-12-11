@@ -780,6 +780,7 @@ def test_cli_check_without_proposed_file(
     tmp_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALGODISK_TEST", "1")
+    (tmp_project / "config" / "instruments" / "zerodha_map.proposed.toml").unlink(missing_ok=True)
     (tmp_project / "config" / "runs").mkdir(parents=True, exist_ok=True)
     (tmp_project / "config" / "runs" / "r1.toml").write_text(
         'allocated_capital = 100000\n[run]\nname = "r1"\nmode = "paper"\n'
