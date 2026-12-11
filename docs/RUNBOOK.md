@@ -243,5 +243,11 @@ On `SERVER`, set `export ALGODESK_PROFILE=runner` in `~/.bashrc` (printed by `al
   - `MAC`: `uv run algodesk backtest run rotation_1d_bt --dry-run > _workbench/rot.log 2>&1; tail -8 _workbench/rot.log`
   - `MAC`: `uv run algodesk run demo_paper_fast` (regression check: replay equal `True`, no duplicate BUY, `killswitch status` CLEARED, `risk status` CLEAR)
 
+## Runner: doctor, secrets store, finding contracts
+- `SERVER`: `uv run algodesk doctor > ~/doc_server.log 2>&1; tail -12 ~/doc_server.log` (expect 0 critical; `.algodesk/secrets.toml` skipped only when mode `600`, owner-only, non-symlink, and gitignored)
+- `SERVER`: `uv run algodesk doctor --only secrets.scan --verbose > ~/scan.log 2>&1; tail -6 ~/scan.log` (verifies `secrets store: skipped (owner-only, N names)` without printing values)
+- `MAC`: `uv run algodesk instruments find GOLD --exchange MCX --kind fut --limit 10 > _workbench/find.log 2>&1; tail -15 _workbench/find.log` (read-only lookup of canonical `[universe] symbols` ids from the latest stored master)
+- `MAC` / `SERVER`: `uv run algodesk run <run> --prepare` refuses expired contracts (`universe.expiry` critical, prints exact `algodesk instruments find` command); contracts expiring within `instruments.expiry_warn_days` (default 3) warn and still start.
+
 
 

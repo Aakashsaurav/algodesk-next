@@ -10,8 +10,8 @@ from typing import Any
 
 import typer
 
-from algodesk.api.errors import ConfigError
-from algodesk.api.market import InstrumentId
+from algodesk.api.errors import ConfigError, DataError
+from algodesk.api.market import Instrument, InstrumentId
 from algodesk.cli.common import _open_rt, format_table, handle_cli_errors
 from algodesk.data.aliases import resolve_alias
 from algodesk.data.groups import get_group, list_group_details
@@ -508,3 +508,213 @@ def instruments_zerodha_map_cmd(
                 typer.echo(f"  - {td}")
         else:
             typer.echo("Known tick differences from last fetch: none")
+
+
+_KIND_TO_SEG = {
+    "eq": "EQ",
+    "equity": "EQ",
+    "fut": "FUT",
+    "future": "FUT",
+    "opt": "OPT",
+    "option": "OPT",
+    "idx": "INDEX",
+    "index": "INDEX",
+}
+
+
+def _parse_find_filters(
+    kind: str | None,
+    expiry_from: str | None,
+    expiry_to: str | None,
+) -> tuple[str | None, date | None, date | None]:
+    seg_filter: str | None = None
+    if kind is not None:
+        seg_filter = _KIND_TO_SEG.get(kind.strip().lower())
+        if seg_filter is None:
+            raise ConfigError(
+                what=f"Invalid --kind '{kind}'",
+                where="instruments.find",
+                fix="Use one of: eq, fut, opt, idx",
+            )
+    d_from = date.fromisoformat(expiry_from) if expiry_from else None
+    d_to = date.fromisoformat(expiry_to) if expiry_to else None
+    return seg_filter, d_from, d_to
+
+
+def _matches_find_query(
+    q: str,
+    symbol: str,
+    trading_symbol: str,
+    underlying: str,
+    exchange: str,
+    segment: str,
+    expiry: date | None,
+    ex_filter: str | None,
+    seg_filter: str | None,
+    und_filter: str | None,
+    d_from: date | None,
+    d_to: date | None,
+) -> bool:
+    if q not in symbol.lower() and q not in trading_symbol.lower() and q not in underlying.lower():
+        return False
+    if ex_filter and exchange.upper() != ex_filter:
+        return False
+    if seg_filter and segment.upper() != seg_filter:
+        return False
+    if und_filter and underlying.upper() != und_filter:
+        return False
+    if d_from is not None and (expiry is None or expiry < d_from):
+        return False
+    if d_to is not None and (expiry is None or expiry > d_to):
+        return False
+    return True
+
+
+def _filter_find_results(
+    valid: list[Instrument],
+    unusable: list[dict[str, str]],
+    text: str,
+    exchange: str | None,
+    kind: str | None,
+    underlying: str | None,
+    expiry_from: str | None,
+    expiry_to: str | None,
+) -> tuple[list[Instrument], list[dict[str, str]]]:
+    seg_filter, d_from, d_to = _parse_find_filters(kind, expiry_from, expiry_to)
+    ex_filter = exchange.strip().upper() if exchange else None
+    und_filter = underlying.strip().upper() if underlying else None
+    q = text.strip().lower()
+
+    matched: list[Instrument] = [
+        inst
+        for inst in valid
+        if _matches_find_query(
+            q,
+            inst.symbol,
+            inst.trading_symbol or "",
+            inst.underlying or "",
+            inst.exchange,
+            inst.segment,
+            inst.expiry,
+            ex_filter,
+            seg_filter,
+            und_filter,
+            d_from,
+            d_to,
+        )
+    ]
+    matched.sort(key=lambda i: (i.expiry or date.max, i.symbol, str(i.id)))
+
+    matched_unusable: list[dict[str, str]] = []
+    for u in unusable:
+        u_exp: date | None = None
+        if u.get("expiry"):
+            try:
+                u_exp = date.fromisoformat(u["expiry"])
+            except ValueError:
+                u_exp = None
+        if _matches_find_query(
+            q,
+            u.get("symbol", ""),
+            u.get("trading_symbol", ""),
+            u.get("underlying", ""),
+            u.get("exchange", ""),
+            u.get("segment", ""),
+            u_exp,
+            ex_filter,
+            seg_filter,
+            und_filter,
+            d_from,
+            d_to,
+        ):
+            matched_unusable.append(u)
+    return matched, matched_unusable
+
+
+@instruments_app.command("find")
+@handle_cli_errors
+def instruments_find_cmd(
+    ctx: typer.Context,
+    text: str = typer.Argument(..., help="Search text (symbol, trading symbol, or underlying)"),
+    exchange: str | None = typer.Option(None, "--exchange", "-e", help="Exchange (NSE|BSE|MCX)"),
+    kind: str | None = typer.Option(None, "--kind", "-k", help="Kind (eq|fut|opt|idx)"),
+    underlying: str | None = typer.Option(None, "--underlying", "-u", help="Underlying symbol"),
+    expiry_from: str | None = typer.Option(None, "--expiry-from", help="Expiry >= YYYY-MM-DD"),
+    expiry_to: str | None = typer.Option(None, "--expiry-to", help="Expiry <= YYYY-MM-DD"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Maximum results to display"),
+    source: str = typer.Option("upstox", "--source", "-s", help="Broker master source"),
+    json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Find tradable contract ids from the latest stored instrument master (read-only)."""
+    with _open_rt(ctx, ensure=False) as rt:
+        store = InstrumentStore(rt.paths.data)
+        latest = store.latest_date(source)
+        if latest is None:
+            raise DataError(
+                what=f"No stored instrument master found for '{source}'",
+                where="instruments.find",
+                fix="run `algodesk run <run> --prepare` to download it",
+            )
+        valid, unusable = store.load_master_with_unusable(source, latest)
+
+    matched, matched_unusable = _filter_find_results(
+        valid, unusable, text, exchange, kind, underlying, expiry_from, expiry_to
+    )
+    shown = matched[: max(0, limit)]
+    truncated = max(0, len(matched) - len(shown))
+
+    if json_out:
+        payload = {
+            "source": source,
+            "date": latest.isoformat(),
+            "query": text,
+            "total_matches": len(matched),
+            "shown": len(shown),
+            "truncated": truncated,
+            "matches": [
+                {
+                    "id": str(i.id),
+                    "trading_symbol": i.trading_symbol or i.symbol,
+                    "symbol": i.symbol,
+                    "underlying": i.underlying,
+                    "kind": i.kind,
+                    "expiry": i.expiry.isoformat() if i.expiry else None,
+                    "lot_size": i.lot_size,
+                    "tick_size": str(i.tick_size),
+                    "exchange": i.exchange,
+                    "segment": i.segment,
+                }
+                for i in shown
+            ],
+            "not_usable_as_ids": matched_unusable,
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    if not shown and not matched_unusable:
+        typer.echo(f"No instruments matched '{text}' in {source} master ({latest.isoformat()}).")
+        return
+
+    if shown:
+        rows = [
+            [
+                str(i.id),
+                i.trading_symbol or i.symbol,
+                i.expiry.isoformat() if i.expiry else "-",
+                str(i.lot_size),
+                str(i.tick_size),
+                f"{i.exchange}:{i.segment}",
+            ]
+            for i in shown
+        ]
+        headers = ["ID", "TRADING_SYMBOL", "EXPIRY", "LOT_SIZE", "TICK_SIZE", "EXCHANGE_SEGMENT"]
+        typer.echo(format_table(headers, rows))
+        if truncated > 0:
+            typer.echo(f"{truncated} more not shown")
+
+    if matched_unusable:
+        typer.echo("not usable as ids:")
+        for u in matched_unusable:
+            label = u.get("trading_symbol") or u.get("symbol") or "?"
+            ex_seg = f"{u.get('exchange', '')}:{u.get('segment', '')}".strip(":")
+            typer.echo(f"  - {label} ({ex_seg}): {u.get('reason', 'invalid')}")

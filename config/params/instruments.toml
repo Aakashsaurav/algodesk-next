@@ -1,0 +1,13 @@
+# Instrument lifecycle and expiry parameters (M7-1c)
+
+[[param]]
+name = "instruments.expiry_warn_days"
+type = "int"
+default = 3
+min = 0
+max = 30
+unit = "days"
+scope = "global"
+tighten = "up"
+description = "Proposed: warn when a universe instrument expires within this many days"
+owner = "data"

@@ -247,3 +247,146 @@ def test_secretscan_excludes_agents_and_workbench(tmp_path: Path) -> None:
 
     rep = run_secretscan(tmp_path)
     assert len(rep.findings) == 0
+
+
+def _setup_runner_store_env(tmp_path: Path, *, gitignore: bool = True) -> Path:
+    _setup_scan_env(tmp_path)
+    if gitignore:
+        (tmp_path / ".gitignore").write_text(".algodesk/\n.algodesk/secrets.toml\n")
+    algodesk_dir = tmp_path / ".algodesk"
+    algodesk_dir.mkdir(parents=True, exist_ok=True)
+    algodesk_dir.chmod(0o700)
+    return algodesk_dir / "secrets.toml"
+
+
+def _fake_store_payload() -> tuple[str, str, str]:
+    tok1 = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+    tok2 = "super_high_entropy_secret_string_998877"
+    body = f'telegram_bot_token = "{tok1}"\napi_key = "{tok2}"\n'
+    return body, tok1, tok2
+
+
+def test_secrets_store_600_and_ignored_skipped_with_verbose_count(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=True)
+    body, tok1, tok2 = _fake_store_payload()
+    store.write_text(body)
+    store.chmod(0o600)
+
+    class FakeRuntime:
+        root = tmp_path
+        params = None
+
+    rt = FakeRuntime()
+    rep = run_secretscan(tmp_path, runtime=rt)
+    assert rep.exit_code == 0
+    assert len(rep.findings) == 0
+    assert rep.skipped_store_names == 2
+    txt = format_secretscan_text(rep)
+    assert "secrets store: skipped (owner-only, 2 names)" in txt
+    assert tok1 not in txt and tok2 not in txt
+
+    chk = make_secretscan_check(rt)
+    res = chk.run()
+    assert res.ok is True
+    assert "secrets store: skipped (owner-only, 2 names)" in res.message
+    assert tok1 not in res.message and tok2 not in res.message
+
+
+def test_secrets_store_644_reported_critical(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=True)
+    body, tok1, tok2 = _fake_store_payload()
+    store.write_text(body)
+    store.chmod(0o644)
+
+    class FakeRuntime:
+        root = tmp_path
+        params = None
+
+    chk = make_secretscan_check(FakeRuntime())
+    res = chk.run()
+    assert res.ok is False
+    assert chk.severity == Severity.CRITICAL
+    assert res.fix
+    assert tok1 not in res.message and tok2 not in res.message
+
+
+def test_secrets_store_symlink_reported_critical(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=True)
+    body, _, _ = _fake_store_payload()
+    target = tmp_path / "real_target.toml"
+    target.write_text(body)
+    target.chmod(0o600)
+    store.symlink_to(target)
+
+    class FakeRuntime:
+        root = tmp_path
+        params = None
+
+    chk = make_secretscan_check(FakeRuntime())
+    res = chk.run()
+    assert res.ok is False
+    assert chk.severity == Severity.CRITICAL
+    assert res.fix
+
+
+def test_secrets_store_not_gitignored_reported_critical(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=False)
+    body, _, _ = _fake_store_payload()
+    store.write_text(body)
+    store.chmod(0o600)
+
+    class FakeRuntime:
+        root = tmp_path
+        params = None
+
+    chk = make_secretscan_check(FakeRuntime())
+    res = chk.run()
+    assert res.ok is False
+    assert chk.severity == Severity.CRITICAL
+
+
+def test_other_file_under_algodesk_still_scanned_critical(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=True)
+    body, _, tok2 = _fake_store_payload()
+    store.write_text(body)
+    store.chmod(0o600)
+
+    other = tmp_path / ".algodesk" / "other.toml"
+    other.write_text(f'api_key = "{tok2}"\n')
+    other.chmod(0o600)
+
+    rep = run_secretscan(tmp_path)
+    assert rep.exit_code == 1
+    assert len(rep.findings) == 1
+    assert rep.findings[0].path == ".algodesk/other.toml"
+    assert tok2 not in format_secretscan_text(rep)
+
+
+def test_tracked_looking_file_still_scanned_critical(tmp_path: Path) -> None:
+    store = _setup_runner_store_env(tmp_path, gitignore=True)
+    body, _, tok2 = _fake_store_payload()
+    store.write_text(body)
+    store.chmod(0o600)
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "leaked.py").write_text(f'api_key = "{tok2}"\n')
+
+    rep = run_secretscan(tmp_path)
+    assert rep.exit_code == 1
+    assert len(rep.findings) == 1
+    assert rep.findings[0].path == "src/leaked.py"
+
+
+def test_no_secrets_store_no_change(tmp_path: Path) -> None:
+    _setup_scan_env(tmp_path)
+    (tmp_path / "app.py").write_text("clean = True\n")
+
+    class FakeRuntime:
+        root = tmp_path
+        params = None
+
+    chk = make_secretscan_check(FakeRuntime())
+    res = chk.run()
+    assert res.ok is True
+    assert "skipped" not in res.message

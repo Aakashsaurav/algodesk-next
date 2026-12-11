@@ -612,6 +612,15 @@ ADR-072 not used (numbering gap).
   4. Enforce ADR-115 at runtime: `apply_zerodha_map_to_instrument` keeps Upstox `tick_size` for `SimVenue`, attaches `broker_keys["zerodha_tick_size"]` for `ZerodhaTranslator` / `ShadowRecorder`, keeps `lot_size` mismatch as a hard `DataError`, journals `instruments.tick_diff` once per run in `_resolve_universe`, and surfaces `instruments.tick_diff` as a `WARNING` count in `doctor`.
 - **Consequences:** Fresh `git pull` on the runner server passes `plugins test --all`, honours `ALGODESK_PROFILE=runner` without per-command flags, and runs universes containing symbols with Zerodha tick differences; live paper regression on Mac is required after the `_resolve_universe` change.
 
+## ADR-118: Secrets-store scan exemption, `instruments find`, and pre-start expiry guard (M7-1c)
+- **Status:** Accepted (2026-12-11)
+- **Context:** On the headless runner, `secrets.scan` flagged `.algodesk/secrets.toml` (mode `0600`) as a critical exposed credential, while a run containing an expired MCX gold future ran with zero ticks because there was no contract lookup CLI and no pre-start expiry guard.
+- **Decision:**
+  1. Exempt only the single resolved `runner.secrets_path` from `secrets.scan` when it is inside the project, gitignored, regular non-symlink, mode `0600`, owned by the current user, and passes `runner.secrets_permissions`; report `"secrets store: skipped (owner-only, N names)"` without values. Any failure or any other file remains critical.
+  2. Add read-only `algodesk instruments find` over the latest stored master, printing canonical `[universe] symbols` ids (and listing unmappable records under `"not usable as ids"`).
+  3. Add `universe.expiry` to `build_run_checks` (active in `paper`, `shadow`, `observe`, `live`; `backtest` exempt): critical on expired contracts (printing `algodesk instruments find`), warning within `instruments.expiry_warn_days` (`Proposed` 3, bounds 0–30).
+- **Consequences:** `doctor` reports 0 critical on a properly configured runner without weakening secret scanning elsewhere; expired derivative contracts are refused before a session starts.
+
 
 
 

@@ -1628,7 +1628,118 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
         checks.extend(build_runner_checks(runtime))
 
     checks.extend(_build_linux_keychain_and_tick_diff_checks(runtime))
+    if mode_str in ("paper", "shadow", "observe", "live"):
+        checks.append(_build_universe_expiry_check(runtime, eff.run))
     return checks
+
+
+def _resolve_expiry_warn_days(runtime: Runtime) -> int:
+    if getattr(runtime, "params", None) is not None:
+        try:
+            val = runtime.params.get("instruments.expiry_warn_days")
+            if val is not None:
+                return int(val)
+        except Exception:
+            pass
+    inst_toml = runtime.root / "config" / "params" / "instruments.toml"
+    v = _read_toml_param(inst_toml, "instruments.expiry_warn_days")
+    return int(v) if v is not None else 3
+
+
+def _collect_universe_symbol_strings(runtime: Runtime, run_cfg: Any) -> list[str]:
+    u_cfg = getattr(run_cfg, "universe", None)
+    if u_cfg is None:
+        return []
+    if getattr(u_cfg, "symbols", None):
+        return [str(s) for s in u_cfg.symbols]
+    if getattr(u_cfg, "group", None):
+        try:
+            from algodesk.data.catalog import resolve_selector
+            from algodesk.data.manifest import DataManifest
+
+            manifest_db = runtime.paths.data / "state" / "data_manifest.db"
+            if not manifest_db.exists() and (runtime.paths.data / "manifest.db").exists():
+                manifest_db = runtime.paths.data / "manifest.db"
+            manifest = DataManifest(manifest_db)
+            groups_dir = runtime.root / "config" / "groups"
+            raw_syms = resolve_selector(f"@{u_cfg.group}", manifest, groups_dir=groups_dir)
+            return [str(s) for s in raw_syms]
+        except Exception:
+            return []
+    return []
+
+
+def _build_universe_expiry_check(runtime: Runtime, run_cfg: Any) -> DoctorCheck:
+    """Build critical/warning check for expired or expiring contracts in the run universe."""
+
+    def _check_expiry() -> CheckResult:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from algodesk.api.market import parse_id
+        from algodesk.data.aliases import resolve_alias
+
+        today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        warn_days = _resolve_expiry_warn_days(runtime)
+        symbols = _collect_universe_symbol_strings(runtime, run_cfg)
+
+        expired: list[tuple[str, str, str, str, Any]] = []
+        expiring: list[tuple[str, str, str, str, Any, int]] = []
+        for raw_sym in symbols:
+            try:
+                cid = resolve_alias(raw_sym)
+                parts = parse_id(cid)
+            except Exception:
+                continue
+            if parts.expiry is None:
+                continue
+            und = parts.underlying or parts.symbol
+            if parts.expiry < today_ist:
+                expired.append((str(cid), und, parts.exchange, parts.segment, parts.expiry))
+            else:
+                days_left = (parts.expiry - today_ist).days
+                if days_left <= warn_days:
+                    expiring.append(
+                        (str(cid), und, parts.exchange, parts.segment, parts.expiry, days_left)
+                    )
+
+        if expired:
+            exp_cid, und, exch, seg, exp = expired[0]
+            k_flag = "opt" if seg == "OPT" else "fut"
+            find_cmd = f"algodesk instruments find {und} --exchange {exch} --kind {k_flag}"
+            extra = f" (+{len(expired) - 1} more)" if len(expired) > 1 else ""
+            return CheckResult(
+                ok=False,
+                severity=Severity.CRITICAL,
+                message=(
+                    f"Expired contract in universe: {exp_cid} (expired {exp.isoformat()}){extra}"
+                ),
+                fix=f"Replace with a live contract: {find_cmd}",
+            )
+        if expiring:
+            exp_cid, und, exch, seg, exp, days_left = expiring[0]
+            k_flag = "opt" if seg == "OPT" else "fut"
+            find_cmd = f"algodesk instruments find {und} --exchange {exch} --kind {k_flag}"
+            extra = f" (+{len(expiring) - 1} more)" if len(expiring) > 1 else ""
+            return CheckResult(
+                ok=False,
+                severity=Severity.WARNING,
+                message=(
+                    f"Contract in universe expiring soon: {exp_cid} "
+                    f"(expires {exp.isoformat()}, in {days_left}d){extra}"
+                ),
+                fix=f"Check next contract: {find_cmd}",
+            )
+        return CheckResult(
+            ok=True,
+            message=f"All universe contracts are live ({len(symbols)} instrument(s) checked)",
+        )
+
+    return DoctorCheck(
+        id="universe.expiry",
+        severity=Severity.CRITICAL,
+        run=_check_expiry,
+    )
 
 
 def _build_linux_keychain_and_tick_diff_checks(runtime: Runtime) -> list[DoctorCheck]:

@@ -52,7 +52,7 @@ def test_stale_receive_per_exchange_nse_and_mcx(
     """stale_receive blocks entries per exchange (NSE 5s, MCX 90s) and auto-resets on tick."""
     venue_calls = install_venue_order_path_guard(monkeypatch)
     nse_inst = InstrumentId("NSE:EQ:RELIANCE")
-    mcx_inst = InstrumentId("MCX:FNO:GOLD FUT 04 DEC 26")
+    mcx_inst = InstrumentId("MCX:FUT:GOLD:2027-02-05")
     configure_paper_run(
         tmp_project,
         allocated_capital=2000000.0,

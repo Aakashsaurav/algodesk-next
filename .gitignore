@@ -3,6 +3,7 @@
 /results/
 _workbench/
 .algodesk/
+.algodesk/secrets.toml
 .venv/
 .local/
 __pycache__/

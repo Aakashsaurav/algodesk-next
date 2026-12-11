@@ -73,6 +73,8 @@ ALLOWED_NON_PARAM_NAMES = {
     ),
     "rt.effective.profile": "Effective profile name attribute on Runtime",
     "secrets.linux_keychain": "Doctor check ID warning when keychain secrets is active on Linux",
+    "secrets.scan": "Doctor check ID for secret scanner",
+    "universe.expiry": "Doctor check ID for universe contract expiry guard",
     "feed.connected": "Journal event type for feed connected",
     "tick.stats": "Journal event type for tick stats",
     "bar.stats": "Journal event type for bar stats",

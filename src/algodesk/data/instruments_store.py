@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from algodesk.api.errors import DataError
-from algodesk.api.market import Instrument, InstrumentId
+from algodesk.api.market import Instrument, InstrumentId, parse_id
 
 UPSTOX_MASTER_SCHEMA_VERSION = 2
 
@@ -155,29 +155,17 @@ class InstrumentStore:
                     pass
         return sorted(dates)
 
-    def load_master(
-        self,
-        source: str,
-        dt: date,
-        parser: Any | None = None,
-        *,
-        apply_map: bool = True,
-    ) -> list[Instrument]:
-        """Load instruments for a given date and source."""
-        if parser is None and (source, dt) in self._master_cache:
-            cached = list(self._master_cache[(source, dt)])
-            if apply_map:
-                z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
-                if z_map_path.is_file():
-                    from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+    def latest_date(self, source: str = "upstox") -> date | None:
+        """Return the latest stored master snapshot date for a source, or None."""
+        dates = self.list_dates(source)
+        return dates[-1] if dates else None
 
-                    return apply_zerodha_map(cached, load_zerodha_map(z_map_path))
-            return cached
-
+    def _read_master_payload(
+        self, source: str, dt: date, parser: Any | None = None
+    ) -> tuple[Any, bool]:
         pdir = self._dir_path(source, dt)
         master_file = pdir / "master.json.gz"
         if not master_file.is_file():
-            # Check alternative filename
             master_file = pdir / "instruments.json.gz"
             if not master_file.is_file():
                 raise DataError(
@@ -203,28 +191,119 @@ class InstrumentStore:
 
         decompressed = gzip.decompress(content) if content.startswith(b"\x1f\x8b") else content
         if parser is not None:
-            return cast(list[Instrument], parser(decompressed))
+            return parser(decompressed), False
 
         schema_ver = self._schema_version(pdir)
         tick_in_paise = source.lower() == "upstox" and schema_ver < UPSTOX_MASTER_SCHEMA_VERSION
+        return json.loads(decompressed.decode("utf-8")), tick_in_paise
 
-        parsed = json.loads(decompressed.decode("utf-8"))
+    def _apply_optional_zerodha_map(self, instruments: list[Instrument]) -> list[Instrument]:
+        z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
+        if z_map_path.is_file():
+            from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+
+            return apply_zerodha_map(instruments, load_zerodha_map(z_map_path))
+        return instruments
+
+    def load_master(
+        self,
+        source: str,
+        dt: date,
+        parser: Any | None = None,
+        *,
+        apply_map: bool = True,
+    ) -> list[Instrument]:
+        """Load instruments for a given date and source."""
+        if parser is None and (source, dt) in self._master_cache:
+            cached = list(self._master_cache[(source, dt)])
+            return self._apply_optional_zerodha_map(cached) if apply_map else cached
+
+        payload, tick_in_paise = self._read_master_payload(source, dt, parser=parser)
+        if parser is not None:
+            return cast(list[Instrument], payload)
+
         res: list[Instrument] = []
-        for item in parsed:
-            # Map item
+        for item in payload:
             inst = self._map_stored_record(item, tick_in_paise=tick_in_paise)
             if inst is not None:
                 res.append(inst)
-        if parser is None:
-            self._master_cache[(source, dt)] = list(res)
-            if apply_map:
-                z_map_path = self._data_dir.parent / "config" / "instruments" / "zerodha_map.toml"
-                if z_map_path.is_file():
-                    from algodesk.data.zerodha_map import apply_zerodha_map, load_zerodha_map
+        self._master_cache[(source, dt)] = list(res)
+        return self._apply_optional_zerodha_map(res) if apply_map else res
 
-                    z_map = load_zerodha_map(z_map_path)
-                    res = apply_zerodha_map(res, z_map)
-        return res
+    def load_master_with_unusable(
+        self,
+        source: str,
+        dt: date,
+        *,
+        apply_map: bool = True,
+    ) -> tuple[list[Instrument], list[dict[str, str]]]:
+        """Load valid instruments and unusable raw records (with reasons) for a snapshot."""
+        payload, tick_in_paise = self._read_master_payload(source, dt)
+        valid: list[Instrument] = []
+        unusable: list[dict[str, str]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            inst, reason = self._inspect_stored_record(item, tick_in_paise=tick_in_paise)
+            if inst is not None:
+                valid.append(inst)
+            else:
+                tsym = str(
+                    item.get("tradingsymbol")
+                    or item.get("trading_symbol")
+                    or item.get("symbol")
+                    or ""
+                ).upper()
+                und = str(
+                    item.get("underlying_symbol")
+                    or item.get("asset_symbol")
+                    or item.get("underlying")
+                    or ""
+                ).upper()
+                itype = str(item.get("instrument_type") or "").upper()
+                seg_raw = str(item.get("segment") or "").upper()
+                if itype == "FUT":
+                    u_seg = "FUT"
+                elif itype in ("CE", "PE"):
+                    u_seg = "OPT"
+                elif itype == "INDEX" or "INDEX" in seg_raw:
+                    u_seg = "INDEX"
+                elif "EQ" in seg_raw or itype in ("EQ", "EQUITY"):
+                    u_seg = "EQ"
+                else:
+                    u_seg = seg_raw or itype
+                unusable.append(
+                    {
+                        "exchange": str(item.get("exchange") or "").upper(),
+                        "segment": u_seg,
+                        "symbol": str(item.get("symbol") or "").upper(),
+                        "trading_symbol": tsym,
+                        "underlying": und,
+                        "expiry": str(item.get("expiry") or item.get("last_trading_date") or ""),
+                        "reason": reason or "cannot form canonical id",
+                    }
+                )
+        if apply_map:
+            valid = self._apply_optional_zerodha_map(valid)
+        return valid, unusable
+
+    def _inspect_stored_record(
+        self, item: dict[str, Any], *, tick_in_paise: bool = False
+    ) -> tuple[Instrument | None, str | None]:
+        inst = self._map_stored_record(item, tick_in_paise=tick_in_paise)
+        if inst is None:
+            return None, "invalid or unparseable instrument fields"
+        if inst.segment in ("FUT", "OPT") and inst.expiry is None:
+            return None, f"missing expiry for {inst.segment} contract"
+        if inst.segment == "OPT" and (
+            inst.strike is None or inst.strike <= Decimal(0) or inst.option_type not in ("CE", "PE")
+        ):
+            return None, "missing or invalid strike/option_type for OPT contract"
+        try:
+            parse_id(str(inst.id))
+        except Exception as exc:
+            return None, str(exc)
+        return inst, None
 
     def _map_stored_record(
         self, item: dict[str, Any], *, tick_in_paise: bool = False
