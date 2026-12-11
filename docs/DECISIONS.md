@@ -621,6 +621,17 @@ ADR-072 not used (numbering gap).
   3. Add `universe.expiry` to `build_run_checks` (active in `paper`, `shadow`, `observe`, `live`; `backtest` exempt): critical on expired contracts (printing `algodesk instruments find`), warning within `instruments.expiry_warn_days` (`Proposed` 3, bounds 0–30).
 - **Consequences:** `doctor` reports 0 critical on a properly configured runner without weakening secret scanning elsewhere; expired derivative contracts are refused before a session starts.
 
+## ADR-119: Runner manifest, online SQLite backup, pull/merge sync, and read-only probe (M7-4)
+- **Status:** Accepted (2026-12-11)
+- **Context:** Moving recorded ticks, finished run results, and database backups from the headless Ubuntu micro runner (`ssh runner`) to the Mac must never expose live state/secrets (`data/state/*`, `.algodesk/*`), never corrupt active SQLite WAL databases, and never overwrite or lose same-day ticks recorded on both machines.
+- **Decision:**
+  1. `runner manifest` emits SHA-256 metadata strictly for the fixed allow-list (`results/<run_id>/**` for finished runs, `data/ticks/**`, `data/backup/**`), refusing symlinks and path traversal.
+  2. `runner backup-db` uses `sqlite3` online backup API (`mode=ro` source) into `data/backup/<IST date>/` with `PRAGMA integrity_check`, `.sha256` sidecars, and `runner.backup_keep_days` (`Proposed` 14, bounds 1–90) pruning.
+  3. `runner pull` runs `ssh` with explicit environment setup (`cd <remote_dir> && source scripts/env.sh && ALGODESK_PROFILE=runner uv run algodesk runner manifest --json`), fetches via `rsync -avz --partial --files-from=-` (compatible with macOS `openrsync` 2.6.9 and GNU `rsync`; never `--delete`), verifies SHA-256 into `data/runner_inbox/<host>/` (one retry on mismatch), and journals the pull event.
+  4. `runner merge` merges inbox ticks into `data/ticks` via `merge_tick_partition` (deduplicating on `(session_id, seq)`, sorting deterministically, updating `DataManifest` transactionally), copies only absent `results/<run_id>` folders into `results/` and `results_index.db`, and leaves DB backups in the inbox so `replay --session <server run>` works on the Mac.
+  5. `runner probe` measures unauthenticated HTTPS `GET /` timings (DNS, connect, TLS, total p50/p95/max), memory/RSS, SNTP clock offset, synthetic tick-to-bar overhead p95, and optional `--session` per-exchange feed delay; `--compare A.json B.json` renders side-by-side ratios with `"these are read timings, not order timings"`.
+- **Consequences:** Server data transfers safely and idempotently to the Mac without touching live state or secrets; replay of pulled server sessions must be verified by the owner.
+
 
 
 

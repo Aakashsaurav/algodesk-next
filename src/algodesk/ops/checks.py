@@ -1468,44 +1468,24 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
 
     # 5. SNTP clock offset check
     def _check_sntp() -> CheckResult:
-        import socket
-        import struct
-        import time
+        from algodesk.ops.runner_probe import measure_sntp_offset_ms
 
-        server = "time.google.com"
         allowed_offset_ms = _resolve_max_clock_offset_ms(runtime)
-
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.settimeout(1.0)
-                pkt = bytearray(48)
-                pkt[0] = 0x1B
-                t1 = time.time()
-                s.sendto(pkt, (server, 123))
-                data, _ = s.recvfrom(48)
-                t4 = time.time()
-            sec, frac = struct.unpack("!II", data[40:48])
-            t3 = (sec - 2208988800) + (frac / 4294967296.0)
-            sec_r, frac_r = struct.unpack("!II", data[32:40])
-            t2 = (sec_r - 2208988800) + (frac_r / 4294967296.0)
-            offset_ms = abs(((t2 - t1) + (t3 - t4)) / 2.0) * 1000.0
-            if offset_ms <= allowed_offset_ms:
-                msg = f"Clock offset {offset_ms:.1f} ms meets guidance (<= {allowed_offset_ms} ms)"
-                return CheckResult(
-                    ok=True,
-                    message=msg,
-                )
-            return CheckResult(
-                ok=False,
-                severity=Severity.WARNING,
-                message=f"Clock offset {offset_ms:.1f} ms exceeds limit {allowed_offset_ms} ms",
-                fix="Sync system clock with NTP reference",
-            )
-        except Exception as exc:
+        offset_ms = measure_sntp_offset_ms("time.google.com", timeout_s=1.0)
+        if offset_ms is None:
             return CheckResult(
                 ok=True,
-                message=f"SNTP clock check skipped or offline: {exc}",
+                message="SNTP clock check skipped or offline",
             )
+        if offset_ms <= allowed_offset_ms:
+            msg = f"Clock offset {offset_ms:.1f} ms meets guidance (<= {allowed_offset_ms} ms)"
+            return CheckResult(ok=True, message=msg)
+        return CheckResult(
+            ok=False,
+            severity=Severity.WARNING,
+            message=f"Clock offset {offset_ms:.1f} ms exceeds limit {allowed_offset_ms} ms",
+            fix="Sync system clock with NTP reference",
+        )
 
     checks.append(
         DoctorCheck(

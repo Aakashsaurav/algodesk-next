@@ -43,6 +43,13 @@ def index_finalized_run(run_dir: Path) -> bool:
     return idx.upsert_run(run_dir)
 
 
+def register_pulled_run(data_dir: Path, run_dir: Path) -> bool:
+    """Register a pulled and merged results directory into data/state/results_index.db."""
+    db_path = Path(data_dir) / "state" / "results_index.db"
+    idx = ResultsIndex(db_path)
+    return idx.upsert_run(run_dir)
+
+
 class ResultsIndex:
     """Manages the persistent SQLite results index at data/state/results_index.db."""
 

@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 import typer
 
 from algodesk.cli.common import _open_rt, handle_cli_errors
+from algodesk.ops.runner_probe import format_probe_compare, run_probe
+from algodesk.ops.runner_sync import (
+    backup_runner_dbs,
+    build_runner_manifest,
+    merge_runner_inbox,
+    pull_from_runner,
+)
 
 runner_app = typer.Typer(help="Runner host setup and initialization commands.")
 
@@ -50,3 +59,249 @@ def runner_init_cmd(ctx: typer.Context) -> None:
     if sys.platform.startswith("linux"):
         typer.echo("Add to ~/.bashrc to enable the runner profile by default:")
         typer.echo("  export ALGODESK_PROFILE=runner")
+
+
+@runner_app.command("manifest")
+@handle_cli_errors
+def runner_manifest_cmd(
+    ctx: typer.Context,
+    since: str | None = typer.Option(
+        None, "--since", help="Only include files modified on or after YYYY-MM-DD (IST)"
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """List allow-listed transferable files (results, ticks, backups) with sha256."""
+    since_date: date | None = None
+    if since is not None:
+        try:
+            since_date = datetime.strptime(since.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise typer.BadParameter(
+                f"Invalid date '{since}'. Use YYYY-MM-DD format.",
+                param_hint="--since",
+            ) from None
+
+    with _open_rt(ctx, ensure=False) as rt:
+        manifest = build_runner_manifest(rt.root, since=since_date)
+
+    if json_out:
+        typer.echo(json.dumps(manifest, indent=2))
+        return
+
+    files = manifest["files"]
+    total_bytes = sum(int(f["bytes"]) for f in files)
+    typer.echo(f"Manifest files: {len(files)}, total bytes: {total_bytes}")
+    for f in files:
+        typer.echo(f"  {f['path']}  ({f['bytes']} B)  sha256={f['sha256'][:12]}")
+
+
+@runner_app.command("backup-db")
+@handle_cli_errors
+def runner_backup_db_cmd(ctx: typer.Context) -> None:
+    """Safely back up SQLite state databases via online backup API with integrity check."""
+    with _open_rt(ctx, ensure=True) as rt:
+        keep_days = 14
+        if rt.params is not None:
+            val = rt.params.get("runner.backup_keep_days")
+            if val is not None:
+                keep_days = int(val)
+        summary = backup_runner_dbs(rt.root, data_dir=rt.paths.data, keep_days=keep_days)
+
+    typer.echo(f"Backup directory: {summary.backup_dir}")
+    for f in summary.files:
+        if f.status == "ok":
+            sha_short = (f.sha256 or "")[:12]
+            typer.echo(f"  {f.name}: ok ({f.bytes} B, sha256={sha_short})")
+        else:
+            typer.echo(f"  {f.name}: {f.status}")
+    if summary.pruned_dirs:
+        typer.echo(f"Pruned old backups: {', '.join(summary.pruned_dirs)}")
+
+
+def _journal_runner_pull(rt: object, payload: dict[str, object]) -> None:
+    """Journal runner.pull through the runtime journal without failing if unavailable."""
+    try:
+        from algodesk.journal.kinds import register_event_kind
+        from algodesk.journal.writer import Journal, JournalSettings
+
+        register_event_kind("runner.pull")
+        p = getattr(rt, "params", None)
+        s = JournalSettings(
+            flush_interval_ms=int(p.get("journal.flush_interval_ms")) if p else 50,
+            max_buffer_events=int(p.get("journal.max_buffer_events")) if p else 1000,
+            backpressure_timeout_ms=int(p.get("journal.backpressure_timeout_ms")) if p else 5000,
+        )
+        state = getattr(rt, "state", None)
+        if state is None:
+            return
+        with Journal(state.journal_db, settings=s) as jnl:
+            jnl.start_run("research", "core", "maint", "runner_pull")
+            jnl.append("runner.pull", payload, durable=True)
+            jnl.end_run("ok")
+    except Exception:
+        pass
+
+
+@runner_app.command("pull")
+@handle_cli_errors
+def runner_pull_cmd(
+    ctx: typer.Context,
+    since: str | None = typer.Option(
+        None, "--since", help="Only fetch files modified on or after YYYY-MM-DD (IST)"
+    ),
+    what: str | None = typer.Option(
+        None, "--what", help="Comma-separated categories: ticks,results,backup"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show planned transfer without running rsync"
+    ),
+) -> None:
+    """Fetch allow-listed files from remote runner into data/runner_inbox/<host>/ and verify."""
+    since_date: date | None = None
+    if since is not None:
+        try:
+            since_date = datetime.strptime(since.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise typer.BadParameter(
+                f"Invalid date '{since}'. Use YYYY-MM-DD format.",
+                param_hint="--since",
+            ) from None
+
+    with _open_rt(ctx, ensure=not dry_run) as rt:
+        ssh_host = "runner"
+        remote_dir = "algodesk-next"
+        if rt.params is not None:
+            h_val = rt.params.get("runner.ssh_host")
+            if h_val:
+                ssh_host = str(h_val)
+            d_val = rt.params.get("runner.remote_dir")
+            if d_val:
+                remote_dir = str(d_val)
+
+        summary = pull_from_runner(
+            rt.root,
+            data_dir=rt.paths.data,
+            ssh_host=ssh_host,
+            remote_dir=remote_dir,
+            since=since_date,
+            what=what,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            _journal_runner_pull(
+                rt,
+                {
+                    "host": summary.ssh_host,
+                    "since": since_date.isoformat() if since_date else None,
+                    "what": what or "ticks,results,backup",
+                    "files": summary.total_files,
+                    "transferred": summary.transferred_files,
+                    "bytes": summary.total_bytes,
+                    "verified": summary.verified_files,
+                },
+            )
+
+    prefix = "[dry-run] " if summary.dry_run else ""
+    typer.echo(
+        f"{prefix}Runner pull ({summary.ssh_host} -> {summary.inbox_dir}): "
+        f"files={summary.total_files} (pending/transferred={summary.transferred_files}), "
+        f"bytes={summary.total_bytes}, verified={summary.verified_files}"
+    )
+
+
+@runner_app.command("merge")
+@handle_cli_errors
+def runner_merge_cmd(
+    ctx: typer.Context,
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show planned merges without modifying local stores"
+    ),
+) -> None:
+    """Merge verified ticks and new results from data/runner_inbox/ into Mac stores."""
+    with _open_rt(ctx, ensure=not dry_run) as rt:
+        summary = merge_runner_inbox(
+            rt.root,
+            data_dir=rt.paths.data,
+            results_dir=rt.paths.results,
+            dry_run=dry_run,
+        )
+
+    prefix = "[dry-run] " if summary.dry_run else ""
+    typer.echo(f"{prefix}Tick partitions merged: {len(summary.tick_partitions)}")
+    for tp in summary.tick_partitions:
+        typer.echo(
+            f"  {tp.instrument} {tp.date}: existing={tp.existing_rows}, "
+            f"incoming={tp.incoming_rows}, merged={tp.merged_rows} "
+            f"(+{tp.added_rows}, dedup={tp.skipped_duplicates})"
+        )
+    typer.echo(f"{prefix}Results copied: {len(summary.results_copied)}")
+    for r_id in summary.results_copied:
+        typer.echo(f"  + {r_id}")
+    if summary.results_skipped:
+        typer.echo(f"{prefix}Results skipped (already present): {len(summary.results_skipped)}")
+    typer.echo(f"{prefix}Backups left in inbox: {summary.backups_left_in_inbox}")
+
+
+@runner_app.command("probe")
+@handle_cli_errors
+def runner_probe_cmd(
+    ctx: typer.Context,
+    samples: int = typer.Option(10, "--samples", help="Unauthenticated GET samples per host"),
+    session: str | None = typer.Option(
+        None, "--session", help="Recorded session ID for per-exchange feed delay stats"
+    ),
+    json_path: Path | None = typer.Option(
+        None, "--json", help="Output JSON path (default results/probe_runner_<UTC>.json)"
+    ),
+    compare: tuple[Path, Path] | None = typer.Option(
+        None, "--compare", help="Compare two probe JSON files side-by-side"
+    ),
+) -> None:
+    """Measure runner network, memory, clock offset, synthetic overhead, and feed delay."""
+    if compare is not None:
+        typer.echo(format_probe_compare(compare[0], compare[1]))
+        return
+
+    with _open_rt(ctx, ensure=False) as rt:
+        hosts: tuple[str, ...] = ("api.kite.trade", "api.upstox.com")
+        if rt.params is not None:
+            raw_hosts = rt.params.get("runner.probe_hosts")
+            if raw_hosts:
+                parsed = tuple(h.strip() for h in str(raw_hosts).split(",") if h.strip())
+                if parsed:
+                    hosts = parsed
+
+        payload, out_path = run_probe(
+            rt.root,
+            data_dir=rt.paths.data,
+            results_dir=rt.paths.results,
+            hosts=hosts,
+            samples=samples,
+            session_id=session,
+            json_path=json_path,
+        )
+
+    m = payload["machine"]
+    mem = payload["memory"]
+    typer.echo(
+        f"Machine: {m['architecture']}, {m['cores']} cores, "
+        f"RAM={mem['total_mb']} MB, RSS={mem['probe_rss_mb']} MB"
+    )
+    typer.echo(
+        f"Clock offset: {payload['clock_offset_ms']} ms | "
+        f"Platform overhead p95: {payload['platform_overhead_p95_ms']} ms"
+    )
+    for h in payload["hosts"]:
+        typer.echo(
+            f"  {h['host']}: ok={h['ok_samples']}/{h['samples']} "
+            f"connect_p50={h['connect_p50_ms']}ms total_p50={h['total_p50_ms']}ms "
+            f"total_p95={h['total_p95_ms']}ms"
+        )
+    if "feed_delay_by_exchange" in payload:
+        for exch, stats in payload["feed_delay_by_exchange"].items():
+            typer.echo(
+                f"  Feed delay {exch}: p50={stats['p50_ms']}ms "
+                f"p95={stats['p95_ms']}ms p99={stats['p99_ms']}ms"
+            )
+    typer.echo("Note: these are read timings, not order timings.")
+    typer.echo(f"Probe JSON written to: {out_path}")
