@@ -44,20 +44,30 @@ class EnvSecretsPlugin(PluginBase, SecretsProvider):
 
     def set(self, name: str, value: str) -> None:
         """Setting secrets in the env provider is not supported (read-only)."""
-        self.require("write")
         raise NotSupported(
-            what="The env secrets provider is strictly read-only and does not support set()",
+            what=(
+                "the 'env' secrets provider is read-only; "
+                "use the runner profile (set ALGODESK_PROFILE=runner) or `--profile runner`"
+            ),
             where="EnvSecretsPlugin.set",
-            fix=f'Export the environment variable export {_ENV_PREFIX}{name.upper()}="..."',
+            fix=(
+                "Set ALGODESK_PROFILE=runner or pass --profile runner "
+                f'(set() is not supported; or export {_ENV_PREFIX}{name.upper()}="...")'
+            ),
         )
 
     def delete(self, name: str) -> None:
         """Deleting secrets in the env provider is not supported (read-only)."""
-        self.require("delete")
         raise NotSupported(
-            what="The env secrets provider is strictly read-only and does not support delete()",
+            what=(
+                "the 'env' secrets provider is read-only; "
+                "use the runner profile (set ALGODESK_PROFILE=runner) or `--profile runner`"
+            ),
             where="EnvSecretsPlugin.delete",
-            fix=f"Unset the environment variable unset {_ENV_PREFIX}{name.upper()}",
+            fix=(
+                "Set ALGODESK_PROFILE=runner or pass --profile runner "
+                f"(delete() is not supported; or unset {_ENV_PREFIX}{name.upper()})"
+            ),
         )
 
     def names(self) -> Sequence[str]:

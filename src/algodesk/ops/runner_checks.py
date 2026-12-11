@@ -57,7 +57,7 @@ def check_runner_profile(runtime: Runtime) -> CheckResult:
             ok=False,
             severity=Severity.CRITICAL,
             message=f"Runner profile is not active (got {profile!r})",
-            fix="Run with --profile runner",
+            fix="Run with ALGODESK_PROFILE=runner or --profile runner",
         )
     if prof_sec != "file":
         return CheckResult(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,6 +71,15 @@ def _filter_env(
     return filtered
 
 
+def resolve_profile(profile: str | None, env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve configuration profile, preferring explicit flag over ALGODESK_PROFILE."""
+    if profile is not None:
+        return profile
+    env_map = env if env is not None else os.environ
+    raw = env_map.get("ALGODESK_PROFILE", "").strip()
+    return raw or None
+
+
 def build_effective(
     root: Path | str,
     run_name: str | None = None,
@@ -78,6 +88,7 @@ def build_effective(
     overrides: Mapping[str, object] | None = None,
 ) -> EffectiveConfig:
     """Build effective configuration from platform, profile, run, env, and CLI overrides."""
+    profile = resolve_profile(profile, env)
     plat_fields = set(PlatformConfig.model_fields.keys())
     run_fields = set(RunConfig.model_fields.keys())
 

@@ -59,7 +59,7 @@ def run_cmd(
     if refresh_master:
         os.environ["UPSTOX_REFRESH_MASTER"] = "1"
     with _open_rt(ctx, ensure=True) as rt:
-        eff = build_effective(rt.root, run_name=run_name)
+        eff = build_effective(rt.root, run_name=run_name, profile=rt.effective.profile)
         if eff.run is None:
             raise ConfigError(
                 what=f"Run configuration '{run_name}' not found",
@@ -360,7 +360,7 @@ def replay_cmd(
 
             run_config, session_warnings = load_recorded_session_config(sess_dir, rt)
         else:
-            eff = build_effective(rt.root, run_name=run_name)
+            eff = build_effective(rt.root, run_name=run_name, profile=rt.effective.profile)
             if eff.run is None:
                 raise ConfigError(
                     what=f"Run configuration '{run_name}' could not be loaded",

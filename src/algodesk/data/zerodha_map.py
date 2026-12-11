@@ -78,7 +78,7 @@ def apply_zerodha_map_to_instrument(
     inst: Instrument,
     z_map: Mapping[str, ZerodhaInstrumentEntry],
 ) -> Instrument:
-    """Validate lot/tick size and attach broker_keys['zerodha'] if mapped."""
+    """Validate lot size and attach broker_keys['zerodha'] and map tick_size if mapped."""
     entry = z_map.get(str(inst.id))
     if entry is None:
         return inst
@@ -91,17 +91,9 @@ def apply_zerodha_map_to_instrument(
             where="data.zerodha_map",
             fix="Update config/instruments/zerodha_map.toml or the stored instrument master",
         )
-    if inst.tick_size != entry.tick_size:
-        raise DataError(
-            what=(
-                f"Zerodha map tick_size mismatch for {inst.id}: "
-                f"stored instrument has {inst.tick_size}, map has {entry.tick_size}"
-            ),
-            where="data.zerodha_map",
-            fix="Update config/instruments/zerodha_map.toml or the stored instrument master",
-        )
     keys = dict(inst.broker_keys)
     keys["zerodha"] = entry.tradingsymbol
+    keys["zerodha_tick_size"] = str(entry.tick_size)
     return dataclasses.replace(inst, broker_keys=keys)
 
 

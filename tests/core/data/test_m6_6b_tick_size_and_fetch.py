@@ -267,18 +267,19 @@ def test_instrument_store_load_master_apply_map_false_skips_validation(tmp_proje
     map_file.parent.mkdir(parents=True, exist_ok=True)
     map_file.write_text(
         '["NSE:EQ:INFY"]\nexchange = "NSE"\ntradingsymbol = "INFY"\n'
-        'lot_size = 1\ntick_size = "0.05"\n',
+        'lot_size = 5\ntick_size = "0.05"\n',
         encoding="utf-8",
     )
     dt = date(2026, 11, 4)
     store = InstrumentStore(tmp_project / "data")
     store.save_master("upstox", dt, json.dumps([_UPSTOX_INFY_ROW]).encode("utf-8"))
 
-    with pytest.raises(DataError, match="tick_size mismatch"):
+    with pytest.raises(DataError, match="lot_size mismatch"):
         store.load_master("upstox", dt, apply_map=True)
 
     loaded = store.load_master("upstox", dt, apply_map=False)
     assert loaded[0].tick_size == Decimal("0.10")
+    assert "zerodha" not in loaded[0].broker_keys
 
 
 # ---------------------------------------------------------------------------

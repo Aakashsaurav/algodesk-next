@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from algodesk.api.errors import ConfigError, PluginError, SafetyViolation
+from algodesk.api.errors import AlgoDeskError, ConfigError, PluginError, SafetyViolation
 from algodesk.api.kinds import Mode, PluginKind
 from algodesk.api.manifest import PluginManifest
 from algodesk.api.plugin import Plugin
@@ -269,6 +269,8 @@ class PluginRegistry:
 
         try:
             instance = cls(info.manifest, config, ctx)
+        except AlgoDeskError:
+            raise
         except Exception as exc:
             raise PluginError(
                 what=f"Failed to instantiate plugin '{cls_name}': {type(exc).__name__}: {exc}",

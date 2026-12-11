@@ -602,6 +602,16 @@ ADR-072 not used (numbering gap).
   4. Handle `SIGTERM` in `SessionRunner` identically to `SIGINT` (flush recorder, cancel open orders, mark-to-market, write results, `STOPPED`, exit 0) with stop reason `"terminated (SIGTERM)"`; skip `caffeinate` and `ops.power` cleanly on Linux.
 - **Consequences:** The same CLI and unchanged run files run on both Mac (default `keychain`) and Linux (`--profile runner`); live paper regression on Mac is required after shared engine signal edits.
 
+## ADR-117: Tracked plugin fixtures, `ALGODESK_PROFILE` selection, and runtime tick-difference policy (M7-1b)
+- **Status:** Accepted (2026-12-11)
+- **Context:** Fresh server clones missed `plugins/brokers/upstox/tests/fixtures/*.json` due to `.gitignore`'s `*.json` rule, `ALGODESK_PROFILE` was not honoured across CLI subcommands (`secrets`, `telegram`, `plugins test --run`, `run`, `replay`), `PluginRegistry` masked plugin `__init__` `AlgoDeskError` fixes, and `apply_zerodha_map_to_instrument` aborted runs on Zerodha-vs-Upstox tick-size differences despite ADR-115.
+- **Decision:**
+  1. Narrow `.gitignore` with `!plugins/**/tests/fixtures/*.json` so all plugin test fixtures are tracked in git, guarded by a test.
+  2. Resolve `ALGODESK_PROFILE` in `resolve_profile` (`--profile` flag takes precedence), exclude `ALGODESK_PROFILE` from `ALGODESK_*` config key parsing, and pass `rt.effective.profile` through `secrets`, `telegram`, `plugins test`, `run`, `replay`, and `backtest`. `runner init` prints `export ALGODESK_PROFILE=runner` on Linux without editing `~/.bashrc`.
+  3. Preserve `AlgoDeskError` from plugin constructors in `PluginRegistry._load_and_instantiate`, make `secrets/env` `set`/`delete` and `secrets/keychain` on Linux name the `runner` profile fix, and add a `WARNING` `doctor` check (`secrets.linux_keychain`) on Linux when the effective secrets plugin is `keychain`.
+  4. Enforce ADR-115 at runtime: `apply_zerodha_map_to_instrument` keeps Upstox `tick_size` for `SimVenue`, attaches `broker_keys["zerodha_tick_size"]` for `ZerodhaTranslator` / `ShadowRecorder`, keeps `lot_size` mismatch as a hard `DataError`, journals `instruments.tick_diff` once per run in `_resolve_universe`, and surfaces `instruments.tick_diff` as a `WARNING` count in `doctor`.
+- **Consequences:** Fresh `git pull` on the runner server passes `plugins test --all`, honours `ALGODESK_PROFILE=runner` without per-command flags, and runs universes containing symbols with Zerodha tick differences; live paper regression on Mac is required after the `_resolve_universe` change.
+
 
 
 

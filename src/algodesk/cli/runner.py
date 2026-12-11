@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import typer
@@ -46,3 +47,6 @@ def runner_init_cmd(ctx: typer.Context) -> None:
 
     for label, path, status in outcomes:
         typer.echo(f"{status}: {label} ({path})")
+    if sys.platform.startswith("linux"):
+        typer.echo("Add to ~/.bashrc to enable the runner profile by default:")
+        typer.echo("  export ALGODESK_PROFILE=runner")

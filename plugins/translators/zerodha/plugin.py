@@ -366,8 +366,11 @@ class ZerodhaTranslator(PluginBase):
         }
         form.update(extra_form)
 
+        raw_map_tick = instrument.broker_keys.get("zerodha_tick_size")
+        eff_tick = Decimal(raw_map_tick) if raw_map_tick is not None else instrument.tick_size
+
         if kite_ot in ("LIMIT", "SL"):
-            p = _validate_tick_price("price", spec.price, instrument.tick_size, problems)
+            p = _validate_tick_price("price", spec.price, eff_tick, problems)
             if p is not None:
                 form["price"] = _format_decimal(p)
         if kite_ot in ("SL", "SL-M") or variety == "co":
@@ -376,7 +379,7 @@ class ZerodhaTranslator(PluginBase):
                 raw_tp = ext["zerodha.cover"].get("trigger_price")
                 if raw_tp is not None:
                     tp_val = Decimal(str(raw_tp))
-            tp = _validate_tick_price("trigger_price", tp_val, instrument.tick_size, problems)
+            tp = _validate_tick_price("trigger_price", tp_val, eff_tick, problems)
             if tp is not None:
                 form["trigger_price"] = _format_decimal(tp)
 

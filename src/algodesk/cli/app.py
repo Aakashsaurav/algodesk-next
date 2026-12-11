@@ -212,7 +212,15 @@ def main_callback(
     debug: Annotated[bool, typer.Option("--debug", help="Print debug traceback on errors")] = False,
 ) -> None:
     """AlgoDesk command-line workbench."""
-    ctx.obj = CliState(root=root, profile=profile, run=run, json=json_opt, debug=debug)
+    from algodesk.config.snapshot import resolve_profile
+
+    ctx.obj = CliState(
+        root=root,
+        profile=resolve_profile(profile),
+        run=run,
+        json=json_opt,
+        debug=debug,
+    )
 
 
 @app.command("version")

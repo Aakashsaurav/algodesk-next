@@ -49,17 +49,15 @@ def _resolve_secrets_provider(
 ) -> Any:
     p_name = provider_name
     if not p_name and run:
-        from algodesk.config.loader import load_toml
+        from algodesk.config.snapshot import build_effective
 
-        run_path = rt.root / "config" / "runs" / f"{run}.toml"
-        if run_path.is_file():
-            try:
-                rc = load_toml(run_path)
-                sec_dict = rc.get("secrets", {})
-                if isinstance(sec_dict, dict) and "plugin" in sec_dict:
-                    p_name = str(sec_dict["plugin"])
-            except Exception:
-                pass
+        eff_run = build_effective(
+            rt.root,
+            run_name=run,
+            profile=getattr(getattr(rt, "effective", None), "profile", None),
+        )
+        if eff_run.run is not None and getattr(eff_run.run, "secrets", None) is not None:
+            p_name = eff_run.run.secrets.plugin
 
     if not p_name:
         if rt.effective.run is not None and getattr(rt.effective.run, "secrets", None) is not None:

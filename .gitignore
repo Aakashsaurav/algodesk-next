@@ -14,6 +14,7 @@ token*.json
 .DS_Store
 *.csv
 *.json
+!plugins/**/tests/fixtures/*.json
 *.zip
 .graphifyignore
 /graphify-out/

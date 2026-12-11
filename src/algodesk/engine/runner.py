@@ -2120,6 +2120,8 @@ class SessionRunner:
         z_map = load_zerodha_map(z_map_path) if z_map_path.is_file() else {}
 
         inst_map: dict[InstrumentId, Instrument] = {}
+        tick_diffs: list[tuple[str, str, str]] = []
+        seen_tick_diffs: set[str] = set()
         for s in sorted(symbols, key=str):
             canonical_id = resolve_alias(s)
             p = parse_id(canonical_id)
@@ -2139,6 +2141,14 @@ class SessionRunner:
             )
             if z_map:
                 inst = apply_zerodha_map_to_instrument(inst, z_map)
+                entry = z_map.get(str(inst.id))
+                if (
+                    entry is not None
+                    and inst.tick_size != entry.tick_size
+                    and str(inst.id) not in seen_tick_diffs
+                ):
+                    seen_tick_diffs.add(str(inst.id))
+                    tick_diffs.append((str(inst.id), str(inst.tick_size), str(entry.tick_size)))
             inst_map[canonical_id] = inst
             if str(canonical_id) != str(s):
                 inst_map[InstrumentId(s)] = inst
@@ -2160,6 +2170,15 @@ class SessionRunner:
                         "instruments": sorted_keys,
                     },
                 )
+                for inst_s, stored_t, map_t in tick_diffs:
+                    j_writer.append(
+                        "instruments.tick_diff",
+                        {
+                            "instrument": inst_s,
+                            "stored": stored_t,
+                            "map": map_t,
+                        },
+                    )
             except Exception:
                 pass
 

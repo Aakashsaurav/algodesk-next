@@ -332,7 +332,7 @@ def _extract_env_layers(
             continue
         if not var_name.startswith("ALGODESK_"):
             continue
-        if var_name.startswith("ALGODESK_SECRET_"):
+        if var_name.startswith("ALGODESK_SECRET_") or var_name == "ALGODESK_PROFILE":
             continue
         suffix = var_name.removeprefix("ALGODESK_")
         if not suffix:

@@ -117,7 +117,7 @@ def backtest_check_cmd(
 ) -> None:
     """Check data readiness and universe coverage before backtest execution."""
     with _open_rt(ctx, ensure=True) as rt:
-        eff = build_effective(rt.root, run_name=name)
+        eff = build_effective(rt.root, run_name=name, profile=rt.effective.profile)
         if eff.run is None:
             raise ConfigError(
                 what=f"Run configuration '{name}' not found",
@@ -229,7 +229,7 @@ def backtest_run_cmd(
 ) -> None:
     """Execute a backtest session using composed SessionRunner and cached bars."""
     with _open_rt(ctx, ensure=True) as rt:
-        eff = build_effective(rt.root, run_name=name)
+        eff = build_effective(rt.root, run_name=name, profile=rt.effective.profile)
         if eff.run is None:
             raise ConfigError(
                 what=f"Run configuration '{name}' not found",

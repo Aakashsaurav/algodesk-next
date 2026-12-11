@@ -103,7 +103,7 @@ def plugins_test(
         targets: list[tuple[str, str]] = []
         if all_plugins or run:
             if run:
-                eff = build_effective(rt.root, run_name=run)
+                eff = build_effective(rt.root, run_name=run, profile=rt.effective.profile)
                 if eff.run is None:
                     raise ConfigError(
                         what=f"Run configuration '{run}' not found",

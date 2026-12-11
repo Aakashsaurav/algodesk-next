@@ -49,7 +49,6 @@ def _create_synthetic_backtest_project(
 
     shutil.copyfile(root_dir / "pyproject.toml", project_dir / "pyproject.toml")
     shutil.copytree(root_dir / "config", project_dir / "config")
-    (project_dir / "config" / "instruments" / "zerodha_map.toml").unlink(missing_ok=True)
     shutil.copytree(root_dir / "plugins", project_dir / "plugins")
     (project_dir / "data").mkdir(parents=True, exist_ok=True)
     (project_dir / "logs").mkdir(parents=True, exist_ok=True)

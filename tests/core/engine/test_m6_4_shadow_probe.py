@@ -784,7 +784,7 @@ def test_zerodha_map_validation_lot_and_tick_mismatch() -> None:
     with pytest.raises(DataError, match="1.*5"):
         apply_zerodha_map_to_instrument(inst, bad_lot)
 
-    bad_tick = {
+    diff_tick = {
         "NSE:EQ:RELIANCE": ZerodhaInstrumentEntry(
             canonical_id="NSE:EQ:RELIANCE",
             exchange="NSE",
@@ -793,8 +793,10 @@ def test_zerodha_map_validation_lot_and_tick_mismatch() -> None:
             tick_size=Decimal("0.10"),
         )
     }
-    with pytest.raises(DataError, match="0.05.*0.10"):
-        apply_zerodha_map_to_instrument(inst, bad_tick)
+    res = apply_zerodha_map_to_instrument(inst, diff_tick)
+    assert res.tick_size == Decimal("0.05")
+    assert res.broker_keys["zerodha"] == "RELIANCE"
+    assert res.broker_keys["zerodha_tick_size"] == "0.10"
 
 
 def test_instrument_store_applies_zerodha_map_at_load(tmp_project: Path) -> None:

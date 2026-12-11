@@ -170,7 +170,8 @@ def test_cli_doctor_check_ids_include_devtools(
     assert res.exit_code in (0, 1)
     data = json.loads(res.output)
     check_ids = [r["id"] for r in data["results"]]
-    assert len(check_ids) == 30
+    assert len(check_ids) == 31
+    assert "instruments.tick_diff" in check_ids
     assert "risk.killswitch" in check_ids
     assert "zerodha.token" in check_ids
     assert "zerodha.redirect" in check_ids

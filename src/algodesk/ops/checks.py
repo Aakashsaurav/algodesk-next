@@ -1343,6 +1343,7 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
                     run=lambda: _check_paper_credentials(runtime),
                 )
             )
+    checks.extend(_build_linux_keychain_and_tick_diff_checks(runtime))
     return checks
 
 
@@ -1388,13 +1389,16 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
                 checks.extend(p.doctor_checks())
             return p
         except Exception as exc:
+            from algodesk.api.errors import AlgoDeskError
+
             err = str(exc)
+            fix_msg = exc.fix if isinstance(exc, AlgoDeskError) else f"Check {role} configuration"
 
             def _fail() -> CheckResult:
                 return CheckResult(
                     ok=False,
                     message=f"Could not initialize {role}: {err}",
-                    fix=f"Check {role} configuration",
+                    fix=fix_msg,
                 )
 
             checks.append(DoctorCheck(id=c_id, severity=Severity.WARNING, run=_fail))
@@ -1622,5 +1626,114 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
         from algodesk.ops.runner_checks import build_runner_checks
 
         checks.extend(build_runner_checks(runtime))
+
+    checks.extend(_build_linux_keychain_and_tick_diff_checks(runtime))
+    return checks
+
+
+def _build_linux_keychain_and_tick_diff_checks(runtime: Runtime) -> list[DoctorCheck]:
+    """Build Linux keychain warning and Zerodha map tick-difference warning checks."""
+    checks: list[DoctorCheck] = []
+    eff = getattr(runtime, "effective", None)
+
+    if sys.platform.startswith("linux"):
+
+        def _check_linux_keychain() -> CheckResult:
+            sec_name: str | None = None
+            if eff is not None:
+                if eff.run is not None and getattr(eff.run, "secrets", None) is not None:
+                    sec_name = eff.run.secrets.plugin
+                elif getattr(eff, "profile_secrets_plugin", None):
+                    sec_name = str(eff.profile_secrets_plugin)
+            if sec_name == "keychain":
+                return CheckResult(
+                    ok=False,
+                    message=(
+                        "Effective secrets plugin is 'keychain', which is not supported on Linux"
+                    ),
+                    fix=(
+                        "Use the runner profile (set ALGODESK_PROFILE=runner) "
+                        "or pass --profile runner"
+                    ),
+                )
+            return CheckResult(ok=True, message="Linux secrets provider is not keychain")
+
+        checks.append(
+            DoctorCheck(
+                id="secrets.linux_keychain",
+                severity=Severity.WARNING,
+                run=_check_linux_keychain,
+            )
+        )
+
+    def _check_zerodha_tick_diffs() -> CheckResult:
+        from decimal import Decimal
+
+        from algodesk.data.aliases import resolve_alias
+        from algodesk.data.groups import get_group
+        from algodesk.data.instruments_store import InstrumentStore
+        from algodesk.data.zerodha_map import (
+            extract_tick_differences_from_proposed,
+            load_zerodha_map,
+        )
+
+        root_dir = Path(runtime.root)
+        map_path = root_dir / "config" / "instruments" / "zerodha_map.toml"
+        if not map_path.is_file():
+            return CheckResult(ok=True, message="0 Zerodha map tick_size differences")
+        z_map = load_zerodha_map(map_path)
+        if not z_map:
+            return CheckResult(ok=True, message="0 Zerodha map tick_size differences")
+
+        univ_ids: set[str] | None = None
+        run_cfg = getattr(eff, "run", None) if eff is not None else None
+        if run_cfg is not None and getattr(run_cfg, "universe", None) is not None:
+            univ_ids = {str(resolve_alias(s)) for s in (run_cfg.universe.symbols or [])}
+            if run_cfg.universe.group:
+                try:
+                    for s in get_group(run_cfg.universe.group) or []:
+                        univ_ids.add(str(resolve_alias(s)))
+                except Exception:
+                    pass
+
+        diff_syms: list[str] = []
+        store = InstrumentStore(runtime.paths.data)
+        dates = store.list_dates("upstox")
+        if dates:
+            for inst in store.load_master("upstox", dates[-1], apply_map=False):
+                cid = str(inst.id)
+                if univ_ids is not None and cid not in univ_ids:
+                    continue
+                entry = z_map.get(cid)
+                if entry is not None and inst.tick_size != entry.tick_size:
+                    diff_syms.append(cid)
+        elif univ_ids is not None:
+            for cid in sorted(univ_ids):
+                entry = z_map.get(cid)
+                if entry is not None and entry.tick_size != Decimal("0.05"):
+                    diff_syms.append(cid)
+        else:
+            prop_path = root_dir / "config" / "instruments" / "zerodha_map.proposed.toml"
+            diff_syms = extract_tick_differences_from_proposed(prop_path)
+
+        count = len(diff_syms)
+        if count > 0:
+            return CheckResult(
+                ok=False,
+                message=(
+                    f"{count} instrument(s) have Zerodha map tick_size differences "
+                    "(Upstox tick kept for sim; Zerodha tick used for translator)"
+                ),
+                fix="Review config/instruments/zerodha_map.toml (informational per ADR-115)",
+            )
+        return CheckResult(ok=True, message="0 Zerodha map tick_size differences")
+
+    checks.append(
+        DoctorCheck(
+            id="instruments.tick_diff",
+            severity=Severity.WARNING,
+            run=_check_zerodha_tick_diffs,
+        )
+    )
 
     return checks

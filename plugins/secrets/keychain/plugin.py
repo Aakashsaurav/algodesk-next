@@ -53,7 +53,10 @@ class KeychainSecretsPlugin(PluginBase, SecretsProvider):
             raise ConfigError(
                 what=f"Keychain secrets provider is not supported on platform '{sys.platform}'",
                 where="KeychainSecretsPlugin.__init__",
-                fix="Use the 'env' secrets provider or run AlgoDesk on macOS",
+                fix=(
+                    "Use the runner profile (set ALGODESK_PROFILE=runner or pass --profile runner) "
+                    "for file-based secrets on Linux, or run on macOS"
+                ),
             )
 
     def _resolve_index_file(self) -> Path:

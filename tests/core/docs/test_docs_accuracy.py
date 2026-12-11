@@ -68,6 +68,11 @@ ALLOWED_NON_PARAM_NAMES = {
     "manual.pause": "Risk state block rule name for manual Telegram pause",
     "registry.snapshot": "Journal event type for registry snapshot",
     "instruments.loaded": "Journal event type for instruments loaded",
+    "instruments.tick_diff": (
+        "Journal event type and doctor check ID for Zerodha map tick differences"
+    ),
+    "rt.effective.profile": "Effective profile name attribute on Runtime",
+    "secrets.linux_keychain": "Doctor check ID warning when keychain secrets is active on Linux",
     "feed.connected": "Journal event type for feed connected",
     "tick.stats": "Journal event type for tick stats",
     "bar.stats": "Journal event type for bar stats",
