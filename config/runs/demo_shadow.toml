@@ -36,6 +36,7 @@ symbols = [
     "NSE:EQ:HDFCBANK",
     "NSE:EQ:INFY",
     "NSE:EQ:ICICIBANK",
+    "MCX:FUT:GOLD:2027-02-05"
 ]
 
 [[strategies]]
