@@ -4,7 +4,7 @@ Owner: Aakash · Version: 1.7 · Date: 12 December 2026
 
 ## Summary
 
-Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets/file`, `ALGODESK_PROFILE`, `instruments find`, `universe.expiry`, runner sync/probe, non-interactive wrapper, pull preflight, honest probe overhead) are done. Next: server soak, M7-2.
+Milestones M0–M6 are complete; M7-1..M7-4b, M7-3 (`runner` profile, `secrets/file`, `ALGODESK_PROFILE`, `instruments find`, `universe.expiry`, runner sync/probe, non-interactive wrapper, pull preflight, honest probe overhead, unattended `runner morning`, Healthchecks `runner heartbeat`, systemd units, `runner status`) are done. Next: server soak, M7-2.
 
 ## Milestones
 
@@ -17,7 +17,7 @@ Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets/file`, 
 | M4 | Backtester and reports | Done |
 | M5 | Risk and control | Done |
 | M6 | Zerodha plugin and shadow | Done (M6-1..M6-6b, ADR-107..115) |
-| M7 to M9 | Remote, extended paper, live | In progress (M7-1c, M7-4, M7-4b done, ADR-116..120) |
+| M7 to M9 | Remote, extended paper, live | In progress (M7-1c, M7-3, M7-4, M7-4b done, ADR-116..121) |
 
 ## M4, M5 & M6 Evidence
 

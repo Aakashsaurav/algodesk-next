@@ -642,6 +642,15 @@ ADR-072 not used (numbering gap).
   4. Replace the fake `0.0 ms` overhead measurement with `runner probe --overhead` running the real `SessionRunner` pipeline offline in a temporary project on a deterministic `synth_ticks` (`pattern="trend"`) + `sma_cross` fixture; report `null` (JSON), `"not measured"` / `"not measured (use --overhead)"` (CLI), and `"n/a"` (`--compare`) whenever unmeasured or when `bars == 0` or `intents == 0`.
 - **Consequences:** Remote `runner pull` works over non-interactive SSH without shell edits, preflight pinpoints setup errors before transfer, and `runner probe` never reports a misleading `0.0 ms` overhead.
 
+## ADR-121: Unattended runner morning, Healthchecks dead-man heartbeat, systemd units, and runner status (M7-3)
+- **Status:** Accepted (2026-12-12)
+- **Context:** On the 951 MB Ubuntu micro runner (lowest observed available RAM 216 MB with six instruments), no second heavy process may run alongside a trading session. The runner needs unattended weekday startup with late-start tolerance, holiday exit, crash-loop protection, and an out-of-band dead-man heartbeat that never takes the SQLite writer lock.
+- **Decision:**
+  1. Add `runner morning [--run NAME] [--dry-run]` (`src/algodesk/ops/runner_morning.py`): checks today's calendar sessions for the run's universe (exiting 0 with `"market closed today"` on holidays), runs pre-start prepare/doctor (raising `SafetyViolation` on criticals), enforces a daily atomic restart counter under `data/state/runner_restarts.json` (`runner.max_restarts_per_day`, Proposed `3`; corrupt file treated as limit reached), polls data-source token readiness (`runner.ready_poll_seconds`, Proposed `60`), sends one Telegram wait alert at `runner.login_wait_until` (`09:10` IST) and reminders every `runner.login_reminder_minutes` (`15`) until `runner.latest_start` (`15:00` IST), and runs the session in-process through `SessionRunner`.
+  2. Add `runner heartbeat [--dry-run]` (`src/algodesk/ops/runner_heartbeat.py`) and doctor check `runner.heartbeat` (`WARNING` when `secret:healthchecks_ping_url` is missing): inspects the newest run's latest `tick.stats`/`proc.stats` event via `JournalReader` (`?mode=ro`, never taking the writer lock), sends at most one Healthchecks ping (`idle` outside active session + `runner.heartbeat_open_grace_seconds` (`300s`), `journal busy` on unreadable journal, `/fail` on stale/missing stats beyond `runner.heartbeat_max_age_seconds` (`180s`)), ignores HTTP errors, and scrubs the URL from all bodies.
+  3. Add systemd templates in `deploy/runner/` (`algodesk-runner.service`, `algodesk-runner.timer` at `03:00:00 UTC` = `08:30 IST`, `algodesk-heartbeat.service`, `algodesk-heartbeat.timer` every 5m `Persistent=true`, `README.md`) and `runner status` for one-screen unit, session, restart, heartbeat, backup, and resource visibility.
+- **Consequences:** The runner starts its own trading day unattended without a second long-lived process, alerts on missing login or crash loops, and reports liveness to Healthchecks safely.
+
 
 
 

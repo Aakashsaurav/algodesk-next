@@ -1,0 +1,10 @@
+[Unit]
+Description=AlgoDesk Next heartbeat timer (every 5 minutes)
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+Unit=algodesk-heartbeat.service
+
+[Install]
+WantedBy=timers.target

@@ -145,6 +145,7 @@ ALLOWED_NON_PARAM_NAMES = {
     "runner.swap": "Doctor diagnostic check ID for Linux swap readiness",
     "runner.disk": "Doctor diagnostic check ID for free disk space",
     "runner.time_sync": "Doctor diagnostic check ID for Linux NTP synchronization",
+    "runner.heartbeat": "Doctor diagnostic check ID for Healthchecks ping URL",
     "os.replace": "Python stdlib atomic file replacement function",
     "secrets.toml": "File secrets store TOML filename",
 }

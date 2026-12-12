@@ -1,0 +1,10 @@
+[Unit]
+Description=AlgoDesk Next dead-man heartbeat ping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/algodesk-next
+ExecStart=/home/ubuntu/algodesk-next/scripts/runner_exec.sh runner heartbeat

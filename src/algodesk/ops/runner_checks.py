@@ -299,6 +299,35 @@ def check_runner_time_sync(
     )
 
 
+def check_runner_heartbeat(runtime: Runtime) -> CheckResult:
+    """Warn when secret:healthchecks_ping_url is not configured on the runner profile."""
+    from algodesk.api.services import resolve_secret_ref
+    from algodesk.ops.runner_morning import resolve_ops_secrets
+
+    secrets = resolve_ops_secrets(runtime)
+
+    val: str | None = None
+    if secrets is not None:
+        try:
+            raw = resolve_secret_ref("secret:healthchecks_ping_url", secrets)
+            if raw and str(raw).strip():
+                val = str(raw).strip()
+        except Exception:
+            val = None
+
+    if not val:
+        return CheckResult(
+            ok=False,
+            severity=Severity.WARNING,
+            message="Healthchecks ping URL is not configured (secret:healthchecks_ping_url)",
+            fix="Run 'bash scripts/runner_exec.sh secrets set healthchecks_ping_url'",
+        )
+    return CheckResult(
+        ok=True,
+        message="Healthchecks ping URL is configured (secret:healthchecks_ping_url)",
+    )
+
+
 def build_runner_checks(runtime: Runtime) -> list[DoctorCheck]:
     """Build runner-profile-specific doctor checks."""
     C, W = Severity.CRITICAL, Severity.WARNING
@@ -312,4 +341,5 @@ def build_runner_checks(runtime: Runtime) -> list[DoctorCheck]:
         DoctorCheck(id="runner.swap", severity=W, run=lambda: check_runner_swap(runtime)),
         DoctorCheck(id="runner.disk", severity=W, run=lambda: check_runner_disk(runtime)),
         DoctorCheck(id="runner.time_sync", severity=W, run=lambda: check_runner_time_sync(runtime)),
+        DoctorCheck(id="runner.heartbeat", severity=W, run=lambda: check_runner_heartbeat(runtime)),
     ]

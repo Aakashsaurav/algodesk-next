@@ -81,3 +81,89 @@ scope = "global"
 tighten = "none"
 description = "Proposed: comma-separated HTTPS hosts measured by runner probe"
 owner = "ops"
+
+[[param]]
+name = "runner.default_run"
+type = "str"
+default = "demo_shadow"
+scope = "global"
+tighten = "none"
+description = "Proposed: default run configuration name used by runner morning and heartbeat"
+owner = "ops"
+
+[[param]]
+name = "runner.login_wait_until"
+type = "str"
+default = "09:10"
+scope = "global"
+tighten = "none"
+description = "Proposed: IST HH:MM time to emit first readiness wait alert if data-source login is missing"
+owner = "ops"
+
+[[param]]
+name = "runner.ready_poll_seconds"
+type = "int"
+default = 60
+min = 1
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Proposed: polling interval in seconds while waiting for data-source login readiness"
+owner = "ops"
+
+[[param]]
+name = "runner.login_reminder_minutes"
+type = "int"
+default = 15
+min = 1
+max = 240
+unit = "min"
+scope = "global"
+tighten = "none"
+description = "Proposed: interval in minutes between Telegram readiness reminder alerts"
+owner = "ops"
+
+[[param]]
+name = "runner.latest_start"
+type = "str"
+default = "15:00"
+scope = "global"
+tighten = "none"
+description = "Proposed: IST HH:MM cutoff after which runner morning will not start a session"
+owner = "ops"
+
+[[param]]
+name = "runner.max_restarts_per_day"
+type = "int"
+default = 3
+min = 1
+max = 20
+scope = "global"
+tighten = "down"
+description = "Proposed: maximum unattended session starts allowed per IST date before crash-loop guard trips"
+owner = "ops"
+
+[[param]]
+name = "runner.heartbeat_open_grace_seconds"
+type = "int"
+default = 300
+min = 0
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Proposed: grace period in seconds after session open before heartbeat expects fresh stats"
+owner = "ops"
+
+[[param]]
+name = "runner.heartbeat_max_age_seconds"
+type = "int"
+default = 180
+min = 10
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Proposed: maximum age in seconds of latest tick.stats/proc.stats event for healthy heartbeat"
+owner = "ops"

@@ -1,0 +1,595 @@
+"""Unattended morning startup, readiness wait, and crash-loop guard for runner hosts."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from algodesk.api.checks import Severity
+from algodesk.api.errors import ConfigError, SafetyViolation
+from algodesk.api.kinds import Mode, PluginKind
+from algodesk.api.market import parse_id
+from algodesk.api.protocols import Message
+from algodesk.api.services import resolve_secret_ref
+from algodesk.config.snapshot import build_effective
+from algodesk.ops.checks import _check_killswitch, build_run_checks
+from algodesk.ops.context import build_context
+from algodesk.ops.doctor import DoctorRegistry
+from algodesk.ops.runtime import Runtime
+
+IST = ZoneInfo("Asia/Kolkata")
+logger = logging.getLogger("algodesk.ops.runner_morning")
+
+
+@dataclass(frozen=True)
+class MorningResult:
+    """Outcome of a runner morning invocation."""
+
+    status: str
+    run_name: str
+    sessions_today: list[dict[str, str]]
+    ready: bool
+    restarts_used: int
+    max_restarts: int
+    alerts_sent: int
+    exit_code: int
+    message: str
+
+
+def restarts_file_path(data_dir: Path) -> Path:
+    """Return path to the daily session restart counter file under data/state."""
+    return data_dir / "state" / "runner_restarts.json"
+
+
+def read_restart_count(path: Path, today_ist: date) -> tuple[int, bool]:
+    """Read today's restart count from path. Returns (count, is_corrupt)."""
+    if not path.exists():
+        return 0, False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return 0, True
+        rec_date = raw.get("date")
+        rec_count = raw.get("count")
+        if (
+            not isinstance(rec_date, str)
+            or isinstance(rec_count, bool)
+            or not isinstance(rec_count, int)
+        ):
+            return 0, True
+        if rec_count < 0:
+            return 0, True
+        if rec_date != today_ist.isoformat():
+            return 0, False
+        return rec_count, False
+    except Exception:
+        return 0, True
+
+
+def write_restart_count(path: Path, today_ist: date, count: int) -> None:
+    """Atomically write the daily session restart counter file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"date": today_ist.isoformat(), "count": int(count)}
+    fd, tmp_name = tempfile.mkstemp(prefix=".runner_restarts_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_ist_hhmm(hhmm: str, d: date) -> datetime:
+    """Parse HH:MM IST string on date d into a timezone-aware UTC datetime."""
+    parts = hhmm.strip().split(":")
+    if len(parts) != 2:
+        raise ConfigError(
+            what=f"Invalid HH:MM time value '{hhmm}'",
+            where="runner_morning",
+            fix="Set HH:MM format in config/params/runner.toml (e.g. '09:10')",
+        )
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+        dt_ist = datetime(d.year, d.month, d.day, hour, minute, tzinfo=IST)
+    except ValueError as exc:
+        raise ConfigError(
+            what=f"Invalid time '{hhmm}': {exc}",
+            where="runner_morning",
+            fix="Set valid HH:MM format in config/params/runner.toml",
+        ) from exc
+    return dt_ist.astimezone(UTC)
+
+
+def _read_param(rt: Runtime, key: str, default: Any) -> Any:
+    if rt.params is not None:
+        try:
+            val = rt.params.get(key)
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    return default
+
+
+def _parse_expiry_utc(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            d = date.fromisoformat(text)
+            return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=IST).astimezone(UTC)
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def resolve_ops_secrets(rt: Runtime, run_cfg: Any | None = None) -> Any:
+    """Resolve secrets provider from runtime/run config without importing CLI helpers."""
+    existing = getattr(rt, "secrets", None)
+    if existing is not None:
+        return existing
+    eff = getattr(rt, "effective", None)
+    cfg = run_cfg if run_cfg is not None else getattr(eff, "run", None)
+    p_name = getattr(getattr(cfg, "secrets", None), "plugin", None) or getattr(
+        eff, "profile_secrets_plugin", None
+    )
+    if not p_name:
+        p_name = "file" if getattr(eff, "profile", None) == "runner" else "keychain"
+    s_cfg = dict(getattr(getattr(cfg, "secrets", None), "config", {}) or {})
+    if p_name == "file" and "path" not in s_cfg:
+        raw_p = Path(str(_read_param(rt, "runner.secrets_path", ".algodesk/secrets.toml")))
+        if not raw_p.is_absolute():
+            raw_p = rt.root / raw_p
+        s_cfg["path"] = str(raw_p)
+    try:
+        ctx = build_context(
+            Mode.RESEARCH,
+            run_id="ops_secrets",
+            params=rt.params,
+            scrubber=getattr(rt, "scrubber", None),
+        )
+        return rt.plugins.create(PluginKind.SECRETS, str(p_name), config=s_cfg, ctx=ctx)
+    except Exception:
+        return None
+
+
+def _resolve_secret_safe(secrets: Any, name: str) -> str | None:
+    if secrets is None:
+        return None
+    try:
+        val = resolve_secret_ref(f"secret:{name}", secrets)
+        return str(val).strip() if val else None
+    except Exception:
+        return None
+
+
+def check_run_readiness(
+    rt: Runtime,
+    run_config: Any,
+    secrets: Any,
+    now_utc: datetime,
+    *,
+    validate_fn: Callable[[str, str], bool] | None = None,
+) -> tuple[bool, str]:
+    """Check whether required data-source (and live broker) tokens are present and not expired."""
+    _ = rt
+    ds_cfg = getattr(run_config, "data_source", None)
+    ds_plugin = str(getattr(ds_cfg, "plugin", "") or "").lower()
+    if ds_plugin == "upstox":
+        ana_tok = _resolve_secret_safe(secrets, "upstox_analytics_token")
+        oauth_tok = _resolve_secret_safe(secrets, "upstox_access_token")
+        tok = ana_tok or oauth_tok
+        tok_kind = "analytics" if ana_tok else "oauth"
+        if not tok:
+            return False, "upstox token missing"
+        exp_key = (
+            "upstox_analytics_token_expires"
+            if tok_kind == "analytics"
+            else "upstox_access_token_expires"
+        )
+        exp_raw = _resolve_secret_safe(secrets, exp_key)
+        if exp_raw is not None:
+            exp_dt = _parse_expiry_utc(exp_raw)
+            if exp_dt is None or now_utc > exp_dt:
+                return False, f"upstox {tok_kind} token expired"
+        if validate_fn is not None and not validate_fn("upstox", tok):
+            return False, f"upstox {tok_kind} token failed validation"
+
+    run_mode = str(getattr(getattr(run_config, "run", None), "mode", "paper") or "paper").lower()
+    if run_mode == "live":
+        z_tok = _resolve_secret_safe(secrets, "zerodha_access_token")
+        if not z_tok:
+            return False, "zerodha access token missing"
+        z_exp_raw = _resolve_secret_safe(secrets, "zerodha_access_token_expires")
+        if z_exp_raw is not None:
+            z_exp = _parse_expiry_utc(z_exp_raw)
+            if z_exp is None or now_utc > z_exp:
+                return False, "zerodha access token expired"
+        if validate_fn is not None and not validate_fn("zerodha", z_tok):
+            return False, "zerodha access token failed validation"
+
+    return True, "ready"
+
+
+def collect_sessions_for_date(rt: Runtime, run_config: Any, d: date) -> list[dict[str, str]]:
+    """Query calendar plugins for today's tradable sessions across the run's universe."""
+    cals: dict[str, Any] = {}
+    p_ctx = build_context(Mode.RESEARCH, run_id="runner_morning_cal", params=rt.params)
+    for cal_ref in getattr(run_config, "calendars", []) or []:
+        cfg = dict(getattr(cal_ref, "config", {}) or {})
+        exch = str(cfg.get("exchange", "")).upper()
+        try:
+            inst = rt.plugins.create(PluginKind.CALENDAR, cal_ref.plugin, config=cfg, ctx=p_ctx)
+            if exch:
+                cals[exch] = inst
+        except Exception as exc:
+            logger.debug("Could not create calendar %s: %s", cal_ref.plugin, exc)
+
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    universe = getattr(run_config, "universe", None)
+    for sym in getattr(universe, "symbols", []) or []:
+        try:
+            parts = parse_id(sym)
+            pair = (parts.exchange.upper(), parts.segment.lower())
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                pairs.append(pair)
+        except Exception:
+            continue
+
+    for exch, _seg in pairs:
+        if exch not in cals:
+            try:
+                cals[exch] = rt.plugins.create(
+                    PluginKind.CALENDAR,
+                    "exchange",
+                    config={"exchange": exch.lower()},
+                    ctx=p_ctx,
+                )
+            except Exception:
+                pass
+
+    results: list[dict[str, str]] = []
+    for exch, seg in pairs:
+        cal = cals.get(exch)
+        if cal is None:
+            continue
+        cal_seg = "com" if exch == "MCX" else seg
+        if not cal.is_trading_day(d, segment=cal_seg):
+            continue
+        for sess in cal.sessions(d, segment=cal_seg):
+            if not getattr(sess, "tradable", True):
+                continue
+            results.append(
+                {
+                    "exchange": exch,
+                    "segment": cal_seg,
+                    "name": str(sess.name),
+                    "start_ist": sess.start.astimezone(IST).strftime("%H:%M"),
+                    "end_ist": sess.end.astimezone(IST).strftime("%H:%M"),
+                    "start_utc": sess.start.isoformat(),
+                    "end_utc": sess.end.isoformat(),
+                }
+            )
+    return results
+
+
+def _run_prepare_steps(rt: Runtime, run_name: str, run_config: Any) -> None:
+    """Refresh instrument master and run pre-start doctor; raise SafetyViolation on critical."""
+    try:
+        from algodesk.data.manifest import DataManifest
+        from algodesk.data.quarantine import QuarantineManager
+        from algodesk.data.session_bars import SessionBarStore
+
+        m_db = rt.paths.data / "state" / "data_manifest.db"
+        if not m_db.exists() and (rt.paths.data / "manifest.db").exists():
+            m_db = rt.paths.data / "manifest.db"
+        if m_db.exists():
+            m_inst = DataManifest(m_db)
+            QuarantineManager(rt.paths.data, m_inst, params=rt.params).purge_expired()
+            m_inst.close()
+        SessionBarStore(rt.paths.data, params=rt.params).purge_older_than()
+    except Exception:
+        pass
+
+    ds_cfg = getattr(run_config, "data_source", None)
+    if ds_cfg is not None:
+        try:
+            p_ds_ctx = build_context(
+                Mode.RESEARCH, run_id=f"morning_ds_{run_name}", params=rt.params
+            )
+            ds_p = rt.plugins.create(PluginKind.BROKER, ds_cfg.plugin, ctx=p_ds_ctx)
+            if hasattr(ds_p, "instruments"):
+                _ = list(ds_p.instruments())
+        except Exception as exc:
+            logger.debug("Instrument master refresh skipped/failed: %s", exc)
+
+    checks = build_run_checks(rt, run_name)
+    reg = DoctorRegistry()
+    reg.register_many(checks)
+    report = reg.run()
+    ks_res = _check_killswitch(rt)
+    crit_results = [r for r in report.results if not r.ok and r.severity == Severity.CRITICAL]
+    crit_count = len(crit_results) + (0 if ks_res.ok else 1)
+    if crit_count > 0:
+        first_msg = ks_res.message if not ks_res.ok else crit_results[0].message
+        raw_fix = ks_res.fix if not ks_res.ok else crit_results[0].fix
+        first_fix = str(raw_fix or f"Run 'algodesk doctor --run {run_name}'")
+        raise SafetyViolation(
+            what=f"Pre-start doctor check failed ({crit_count} critical): {first_msg}",
+            where="runner.morning",
+            fix=first_fix,
+        )
+
+
+def _send_telegram_safe(
+    rt: Runtime,
+    run_config: Any,
+    secrets: Any,
+    title: str,
+    text: str,
+    severity: str = "INFO",
+) -> None:
+    """Send a notification via configured notifiers; never raises."""
+    notifiers = getattr(run_config, "notifiers", []) or []
+    for n_ref in notifiers:
+        try:
+            n_ctx = build_context(
+                Mode.RESEARCH,
+                run_id="runner_morning_notify",
+                params=rt.params,
+                secrets=secrets,
+                scrubber=getattr(rt, "scrubber", None),
+            )
+            plugin: Any = rt.plugins.create(
+                PluginKind.NOTIFIER,
+                n_ref.plugin,
+                config=dict(getattr(n_ref, "config", {}) or {}),
+                ctx=n_ctx,
+            )
+            plugin.send(Message(title=title, text=text, severity=severity))
+            if hasattr(plugin, "close"):
+                plugin.close()
+        except Exception as exc:
+            logger.debug("Morning notification failed safely: %s", exc)
+
+
+def run_morning(
+    rt: Runtime,
+    *,
+    run_name: str | None = None,
+    dry_run: bool = False,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep_fn: Callable[[float], None] = time.sleep,
+    calendar_fn: Callable[[date], list[dict[str, str]]] | None = None,
+    readiness_fn: Callable[[], tuple[bool, str]] | None = None,
+    notify_fn: Callable[[str, str, str], None] | None = None,
+    prepare_fn: Callable[[], None] | None = None,
+    run_fn: Callable[[str], int] | None = None,
+    echo_fn: Callable[[str], None] = print,
+) -> MorningResult:
+    """Run unattended morning startup: calendar check, prepare, readiness wait, crash-loop guard."""
+    resolved_run = run_name or str(_read_param(rt, "runner.default_run", "demo_shadow"))
+    eff = build_effective(rt.root, run_name=resolved_run, profile=rt.effective.profile)
+    if eff.run is None:
+        raise ConfigError(
+            what=f"Run configuration '{resolved_run}' not found",
+            where="runner.morning",
+            fix=f"Verify config/runs/{resolved_run}.toml exists",
+        )
+
+    now_utc = now_fn()
+    today_ist = now_utc.astimezone(IST).date()
+    sessions_today = (
+        calendar_fn(today_ist)
+        if calendar_fn is not None
+        else collect_sessions_for_date(rt, eff.run, today_ist)
+    )
+    if not sessions_today:
+        echo_fn("market closed today")
+        return MorningResult(
+            status="market_closed",
+            run_name=resolved_run,
+            sessions_today=[],
+            ready=False,
+            restarts_used=0,
+            max_restarts=int(_read_param(rt, "runner.max_restarts_per_day", 3)),
+            alerts_sent=0,
+            exit_code=0,
+            message="market closed today",
+        )
+
+    wait_until_str = str(_read_param(rt, "runner.login_wait_until", "09:10"))
+    poll_seconds = int(_read_param(rt, "runner.ready_poll_seconds", 60))
+    reminder_minutes = int(_read_param(rt, "runner.login_reminder_minutes", 15))
+    latest_start_str = str(_read_param(rt, "runner.latest_start", "15:00"))
+    max_restarts = int(_read_param(rt, "runner.max_restarts_per_day", 3))
+
+    restarts_path = restarts_file_path(rt.paths.data)
+    restarts_used, is_corrupt = read_restart_count(restarts_path, today_ist)
+
+    secrets = resolve_ops_secrets(rt, eff.run)
+
+    def _check_ready(ts: datetime) -> tuple[bool, str]:
+        if readiness_fn is not None:
+            return readiness_fn()
+        return check_run_readiness(rt, eff.run, secrets, ts)
+
+    if dry_run:
+        ready_now, ready_reason = _check_ready(now_utc)
+        sess_desc = ", ".join(
+            f"{s['exchange']}:{s['name']}({s['start_ist']}-{s['end_ist']})" for s in sessions_today
+        )
+        restarts_label = f"{restarts_used}/{max_restarts}" + (" (corrupt)" if is_corrupt else "")
+        plan_lines = [
+            f"[dry-run] Runner morning plan for '{resolved_run}' ({today_ist.isoformat()} IST)",
+            f"  Sessions today:   {sess_desc}",
+            f"  Readiness:        {'ready' if ready_now else f'not ready ({ready_reason})'}",
+            f"  Wait alert at:    {wait_until_str} IST "
+            f"(remind every {reminder_minutes}m, poll {poll_seconds}s)",
+            f"  Latest start:     {latest_start_str} IST",
+            f"  Restarts used:    {restarts_label}",
+        ]
+        for line in plan_lines:
+            echo_fn(line)
+        return MorningResult(
+            status="dry_run",
+            run_name=resolved_run,
+            sessions_today=sessions_today,
+            ready=ready_now,
+            restarts_used=restarts_used,
+            max_restarts=max_restarts,
+            alerts_sent=0,
+            exit_code=0,
+            message="dry-run complete",
+        )
+
+    if prepare_fn is not None:
+        prepare_fn()
+    else:
+        _run_prepare_steps(rt, resolved_run, eff.run)
+
+    alerts_sent = 0
+
+    def _alert(title: str, text: str, severity: str = "WARNING") -> None:
+        nonlocal alerts_sent
+        alerts_sent += 1
+        if notify_fn is not None:
+            try:
+                notify_fn(title, text, severity)
+            except Exception as exc:
+                logger.debug("notify_fn failed safely: %s", exc)
+            return
+        _send_telegram_safe(rt, eff.run, secrets, title, text, severity=severity)
+
+    if is_corrupt or restarts_used >= max_restarts:
+        reason = (
+            "restart counter corrupt"
+            if is_corrupt
+            else f"restarts {restarts_used}/{max_restarts} reached"
+        )
+        msg = f"Runner crash-loop guard stopped '{resolved_run}' ({reason}); no session started."
+        _alert("Runner crash-loop guard", msg, "CRITICAL")
+        echo_fn(msg)
+        return MorningResult(
+            status="restart_limit",
+            run_name=resolved_run,
+            sessions_today=sessions_today,
+            ready=False,
+            restarts_used=restarts_used,
+            max_restarts=max_restarts,
+            alerts_sent=alerts_sent,
+            exit_code=0,
+            message=msg,
+        )
+
+    wait_until_utc = _parse_ist_hhmm(wait_until_str, today_ist)
+    latest_start_utc = _parse_ist_hhmm(latest_start_str, today_ist)
+    wait_alert_sent = False
+    last_alert_utc: datetime | None = None
+
+    while True:
+        cur_utc = now_fn()
+        ready_now, ready_reason = _check_ready(cur_utc)
+        if ready_now:
+            if cur_utc > latest_start_utc:
+                msg = (
+                    f"Runner missed latest start {latest_start_str} IST "
+                    f"for '{resolved_run}'; no session started."
+                )
+                _alert("Runner latest start missed", msg, "CRITICAL")
+                echo_fn(msg)
+                return MorningResult(
+                    status="latest_start_missed",
+                    run_name=resolved_run,
+                    sessions_today=sessions_today,
+                    ready=True,
+                    restarts_used=restarts_used,
+                    max_restarts=max_restarts,
+                    alerts_sent=alerts_sent,
+                    exit_code=0,
+                    message=msg,
+                )
+            new_count = restarts_used + 1
+            write_restart_count(restarts_path, today_ist, new_count)
+            if run_fn is None:
+                raise ConfigError(
+                    what="No session runner callback provided to run_morning",
+                    where="runner.morning",
+                    fix="Invoke via 'algodesk runner morning' or pass run_fn",
+                )
+            rc = run_fn(resolved_run)
+            return MorningResult(
+                status="started",
+                run_name=resolved_run,
+                sessions_today=sessions_today,
+                ready=True,
+                restarts_used=new_count,
+                max_restarts=max_restarts,
+                alerts_sent=alerts_sent,
+                exit_code=rc,
+                message=f"started '{resolved_run}' (restart {new_count}/{max_restarts})",
+            )
+
+        if cur_utc >= latest_start_utc:
+            msg = (
+                f"Runner readiness timed out after {latest_start_str} IST for '{resolved_run}' "
+                f"({ready_reason}); no session started."
+            )
+            _alert("Runner latest start missed", msg, "CRITICAL")
+            echo_fn(msg)
+            return MorningResult(
+                status="latest_start_missed",
+                run_name=resolved_run,
+                sessions_today=sessions_today,
+                ready=False,
+                restarts_used=restarts_used,
+                max_restarts=max_restarts,
+                alerts_sent=alerts_sent,
+                exit_code=0,
+                message=msg,
+            )
+
+        if cur_utc >= wait_until_utc:
+            if not wait_alert_sent:
+                _alert(
+                    "Runner waiting for login",
+                    f"'{resolved_run}' not ready at {wait_until_str} IST ({ready_reason}); "
+                    f"polling every {poll_seconds}s.",
+                    "WARNING",
+                )
+                wait_alert_sent = True
+                last_alert_utc = cur_utc
+            elif (
+                last_alert_utc is not None
+                and (cur_utc - last_alert_utc).total_seconds() >= reminder_minutes * 60
+            ):
+                _alert(
+                    "Runner login reminder",
+                    f"'{resolved_run}' still waiting for login ({ready_reason}).",
+                    "WARNING",
+                )
+                last_alert_utc = cur_utc
+
+        sleep_fn(float(poll_seconds))

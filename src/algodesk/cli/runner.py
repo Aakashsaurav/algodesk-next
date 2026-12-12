@@ -451,3 +451,75 @@ def runner_probe_cmd(
             )
     typer.echo("Note: these are read timings, not order timings.")
     typer.echo(f"Probe JSON written to: {out_path}")
+
+
+@runner_app.command("morning")
+@handle_cli_errors
+def runner_morning_cmd(
+    ctx: typer.Context,
+    run: str | None = typer.Option(None, "--run", help="Run configuration name"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print plan and start nothing"),
+) -> None:
+    """Unattended morning startup: calendar check, prepare, readiness wait, and session run."""
+    from algodesk.cli.secrets import _resolve_secrets_provider
+    from algodesk.config.snapshot import build_effective
+    from algodesk.engine.runner import SessionRunner
+    from algodesk.ops.runner_morning import run_morning
+
+    def _run_session(rt_obj: object, name: str) -> int:
+        eff = build_effective(rt_obj.root, run_name=name, profile=rt_obj.effective.profile)  # type: ignore[attr-defined]
+        sec_prov = _resolve_secrets_provider(rt_obj, run=name)
+        sr = SessionRunner(
+            rt_obj,  # type: ignore[arg-type]
+            run_config=eff.run,
+            observe=False,
+            dry_run=False,
+            secrets=sec_prov,
+            quiet=False,
+        )
+        asyncio.run(sr.run())
+        return 0
+
+    with _open_rt(ctx, ensure=not dry_run) as rt:
+        res = run_morning(
+            rt,
+            run_name=run,
+            dry_run=dry_run,
+            run_fn=lambda name: _run_session(rt, name),
+            echo_fn=typer.echo,
+        )
+    if res.exit_code != 0:
+        raise typer.Exit(code=res.exit_code)
+
+
+@runner_app.command("heartbeat")
+@handle_cli_errors
+def runner_heartbeat_cmd(
+    ctx: typer.Context,
+    run: str | None = typer.Option(None, "--run", help="Run configuration name"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print ping status without HTTP call"),
+) -> None:
+    """Send a single Healthchecks dead-man ping from read-only journal inspection."""
+    from algodesk.ops.runner_heartbeat import run_heartbeat
+
+    with _open_rt(ctx, ensure=False) as rt:
+        res = run_heartbeat(rt, run_name=run, dry_run=dry_run, echo_fn=typer.echo)
+    if res.exit_code != 0:
+        raise typer.Exit(code=res.exit_code)
+
+
+@runner_app.command("status")
+@handle_cli_errors
+def runner_status_cmd(
+    ctx: typer.Context,
+    json_out: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """Show one-screen runner operational status (units, session, restarts, heartbeat, host)."""
+    from algodesk.ops.runner_heartbeat import collect_runner_status, format_runner_status
+
+    with _open_rt(ctx, ensure=False) as rt:
+        st = collect_runner_status(rt)
+    if json_out:
+        typer.echo(json.dumps(st, indent=2))
+        return
+    typer.echo(format_runner_status(st))

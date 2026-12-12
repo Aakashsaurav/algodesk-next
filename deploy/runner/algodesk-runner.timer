@@ -1,0 +1,12 @@
+# Schedule: 08:30 IST on weekdays (Mon-Fri).
+# IST is UTC+05:30, so 08:30 IST = 03:00 UTC.
+[Unit]
+Description=AlgoDesk Next morning runner timer (08:30 IST weekdays)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 03:00:00 UTC
+Persistent=true
+Unit=algodesk-runner.service
+
+[Install]
+WantedBy=timers.target

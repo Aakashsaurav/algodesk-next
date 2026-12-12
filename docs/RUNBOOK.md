@@ -264,5 +264,26 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 - `SERVER` / `MAC`: `bash scripts/runner_exec.sh runner probe [--samples 10] [--overhead] [--session RUN] [--json PATH]` (unauthenticated HTTPS GET timings, memory/RSS, SNTP offset, optional `--overhead` offline `SessionRunner` benchmark, optional session feed delay; no IP/hostname/tokens)
 - `MAC`: `uv run algodesk runner probe --compare _workbench/probe_mac.json <server_probe.json>` (side-by-side ratios; `n/a` for `null`; read timings only, not order timings)
 
+## Runner: unattended day
+- **Install & enable (SERVER)**:
+  - `SERVER`: `bash scripts/runner_exec.sh secrets set healthchecks_ping_url` (paste the Healthchecks ping URL at the prompt only; never commit or paste into logs)
+  - `SERVER`: `bash scripts/runner_exec.sh runner morning --dry-run > ~/morning.log 2>&1; tail -15 ~/morning.log`
+  - `SERVER`: `bash scripts/runner_exec.sh runner heartbeat --dry-run > ~/hb.log 2>&1; tail -8 ~/hb.log`
+  - `SERVER`: `sudo cp /home/ubuntu/algodesk-next/deploy/runner/algodesk-*.service /home/ubuntu/algodesk-next/deploy/runner/algodesk-*.timer /etc/systemd/system/`
+  - `SERVER`: `sudo systemctl daemon-reload`
+  - `SERVER`: `sudo systemctl enable --now algodesk-heartbeat.timer`
+  - `SERVER`: `sudo systemctl enable --now algodesk-runner.timer` (enable after verifying manual session)
+- **Inspect & stop / rollback (SERVER)**:
+  - `SERVER`: `bash scripts/runner_exec.sh runner status > ~/status.log 2>&1; tail -20 ~/status.log`
+  - `SERVER`: `sudo systemctl stop algodesk-runner.service algodesk-heartbeat.service`
+  - `SERVER`: `sudo systemctl disable --now algodesk-runner.timer algodesk-heartbeat.timer`
+  - `SERVER`: `sudo rm -f /etc/systemd/system/algodesk-runner.service /etc/systemd/system/algodesk-runner.timer /etc/systemd/system/algodesk-heartbeat.service /etc/systemd/system/algodesk-heartbeat.timer && sudo systemctl daemon-reload`
+- **What each alert means**:
+  - `Runner waiting for login` (at `09:10` IST) / `Runner login reminder` (every `15m`): data-source token is missing or expired; update token on `SERVER` via `secrets set` before `15:00` IST.
+  - `Runner latest start missed` (after `15:00` IST): token remained invalid past `runner.latest_start`; no session was started today.
+  - `Runner crash-loop guard`: `runner.max_restarts_per_day` (`3`) was reached or `data/state/runner_restarts.json` is corrupt; inspect logs before clearing `data/state/runner_restarts.json`.
+  - Healthchecks `/fail` (`stale stats`, `no run yet`, `no stats`): during an active session window (after `300s` open grace), `tick.stats`/`proc.stats` is older than `180s` or missing; check `runner status` and session logs on `SERVER`.
+  - Healthchecks `Down` (missed ping): `algodesk-heartbeat.timer` stopped, host is offline, or `network-online` failed.
+
 
 
