@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import shutil
 import sys
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 
 import typer
 
+from algodesk.api.kinds import Mode
 from algodesk.cli.common import _open_rt, handle_cli_errors
-from algodesk.ops.runner_probe import format_probe_compare, run_probe
+from algodesk.ops.runner_probe import (
+    OverheadResult,
+    format_probe_compare,
+    normalize_overhead_result,
+    run_probe,
+)
 from algodesk.ops.runner_sync import (
     backup_runner_dbs,
     build_runner_manifest,
+    format_preflight_table,
     merge_runner_inbox,
+    preflight_runner_pull,
     pull_from_runner,
 )
 
@@ -155,6 +166,11 @@ def runner_pull_cmd(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Show planned transfer without running rsync"
     ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Run SSH, remote directory, wrapper, rsync, and manifest preflight checks",
+    ),
 ) -> None:
     """Fetch allow-listed files from remote runner into data/runner_inbox/<host>/ and verify."""
     since_date: date | None = None
@@ -167,9 +183,10 @@ def runner_pull_cmd(
                 param_hint="--since",
             ) from None
 
-    with _open_rt(ctx, ensure=not dry_run) as rt:
+    with _open_rt(ctx, ensure=not (dry_run or check)) as rt:
         ssh_host = "runner"
         remote_dir = "algodesk-next"
+        remote_script = "scripts/runner_exec.sh"
         if rt.params is not None:
             h_val = rt.params.get("runner.ssh_host")
             if h_val:
@@ -177,12 +194,27 @@ def runner_pull_cmd(
             d_val = rt.params.get("runner.remote_dir")
             if d_val:
                 remote_dir = str(d_val)
+            s_val = rt.params.get("runner.remote_script")
+            if s_val:
+                remote_script = str(s_val)
+
+        if check:
+            preflight = preflight_runner_pull(
+                ssh_host=ssh_host,
+                remote_dir=remote_dir,
+                remote_script=remote_script,
+            )
+            typer.echo(format_preflight_table(preflight))
+            if not preflight.all_ok:
+                raise typer.Exit(code=1)
+            return
 
         summary = pull_from_runner(
             rt.root,
             data_dir=rt.paths.data,
             ssh_host=ssh_host,
             remote_dir=remote_dir,
+            remote_script=remote_script,
             since=since_date,
             what=what,
             dry_run=dry_run,
@@ -242,6 +274,107 @@ def runner_merge_cmd(
     typer.echo(f"{prefix}Backups left in inbox: {summary.backups_left_in_inbox}")
 
 
+def measure_pipeline_overhead(root: Path) -> OverheadResult:
+    """Run the real pipeline offline on a deterministic synthetic recording in a temp project."""
+    from algodesk.data.manifest import DataManifest
+    from algodesk.data.synth import synth_ticks
+    from algodesk.engine.runner import SessionRunner
+    from algodesk.ops.runtime import open_runtime
+
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        proj = Path(tmp_dir_str) / "probe_proj"
+        proj.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / "pyproject.toml", proj / "pyproject.toml")
+        shutil.copytree(root / "config", proj / "config")
+        shutil.copytree(root / "plugins", proj / "plugins")
+        for sub in ("data", "logs", "results", ".algodesk"):
+            (proj / sub).mkdir(parents=True, exist_ok=True)
+        conf_json = root / ".algodesk" / "conformance.json"
+        if conf_json.is_file():
+            shutil.copyfile(conf_json, proj / ".algodesk" / "conformance.json")
+
+        (proj / "data" / "state").mkdir(parents=True, exist_ok=True)
+        man = DataManifest(proj / "data" / "state" / "data_manifest.db")
+        try:
+            synth_ticks(
+                ["NSE:EQ:RELIANCE"],
+                days=1,
+                rows_per_day=800,
+                seed=42,
+                data_dir=proj / "data",
+                manifest=man,
+                pattern="trend",
+            )
+        finally:
+            man.close()
+
+        cfg_path = proj / "config" / "runs" / "probe_overhead.toml"
+        cfg_path.write_text(
+            """allocated_capital = 100000.0
+
+[run]
+name = "probe_overhead"
+mode = "paper"
+
+[data_source]
+plugin = "upstox"
+
+[execution_venue]
+plugin = "sim"
+seed = 42
+
+[fees]
+schedule = "zerodha_nse"
+fallback = "earliest"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "nse"
+
+[secrets]
+plugin = "file"
+
+[universe]
+symbols = ["NSE:EQ:RELIANCE"]
+
+[[strategies]]
+plugin = "sma_cross"
+risk_profile = "conservative"
+params = { timeframe = "1m", fast = 3, slow = 7, qty = 1, product = "MIS" }
+""",
+            encoding="utf-8",
+        )
+
+        with open_runtime(proj, run="probe_overhead", ensure=True) as rt:
+            sr = SessionRunner(
+                runtime=rt,
+                run_config=rt.effective.run,
+                mode=Mode.PAPER,
+                replay_dates=["2026-10-26"],
+                quiet=True,
+            )
+            asyncio.run(sr.run())
+            metrics_path = rt.paths.results / sr.run_id / "metrics.json"
+            if not metrics_path.is_file():
+                return OverheadResult(False, None, None, 0, 0)
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+
+        bars_map = metrics.get("bars_by_timeframe") or {}
+        bars = sum(int(v) for v in bars_map.values()) if isinstance(bars_map, dict) else 0
+        intents = int(metrics.get("signals", 0) or 0)
+        plat = metrics.get("platform_p95_ms")
+        bcd = metrics.get("bar_close_delay_p95_ms")
+        return normalize_overhead_result(
+            OverheadResult(
+                measured=bars > 0 and intents > 0 and plat is not None,
+                platform_p95_ms=float(plat) if plat is not None else None,
+                bar_close_delay_p95_ms=float(bcd) if bcd is not None else None,
+                bars=bars,
+                intents=intents,
+            )
+        )
+
+
 @runner_app.command("probe")
 @handle_cli_errors
 def runner_probe_cmd(
@@ -256,8 +389,13 @@ def runner_probe_cmd(
     compare: tuple[Path, Path] | None = typer.Option(
         None, "--compare", help="Compare two probe JSON files side-by-side"
     ),
+    overhead: bool = typer.Option(
+        False,
+        "--overhead",
+        help="Run offline synthetic pipeline benchmark for platform and bar-close overhead",
+    ),
 ) -> None:
-    """Measure runner network, memory, clock offset, synthetic overhead, and feed delay."""
+    """Measure runner network, memory, clock offset, optional overhead, and feed delay."""
     if compare is not None:
         typer.echo(format_probe_compare(compare[0], compare[1]))
         return
@@ -279,6 +417,7 @@ def runner_probe_cmd(
             samples=samples,
             session_id=session,
             json_path=json_path,
+            overhead_fn=(lambda: measure_pipeline_overhead(rt.root)) if overhead else None,
         )
 
     m = payload["machine"]
@@ -287,10 +426,17 @@ def runner_probe_cmd(
         f"Machine: {m['architecture']}, {m['cores']} cores, "
         f"RAM={mem['total_mb']} MB, RSS={mem['probe_rss_mb']} MB"
     )
-    typer.echo(
-        f"Clock offset: {payload['clock_offset_ms']} ms | "
-        f"Platform overhead p95: {payload['platform_overhead_p95_ms']} ms"
-    )
+    ov = payload["overhead"]
+    if not ov["requested"]:
+        ov_str = "not measured (use --overhead)"
+    elif not ov["measured"] or ov["platform_p95_ms"] is None:
+        ov_str = f"not measured (bars={ov['bars']}, intents={ov['intents']})"
+    else:
+        ov_str = (
+            f"{ov['platform_p95_ms']} ms | Bar-close delay p95: "
+            f"{ov['bar_close_delay_p95_ms']} ms (bars={ov['bars']}, intents={ov['intents']})"
+        )
+    typer.echo(f"Clock offset: {payload['clock_offset_ms']} ms | Platform overhead p95: {ov_str}")
     for h in payload["hosts"]:
         typer.echo(
             f"  {h['host']}: ok={h['ok_samples']}/{h['samples']} "

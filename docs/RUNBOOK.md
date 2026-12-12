@@ -249,14 +249,20 @@ On `SERVER`, set `export ALGODESK_PROFILE=runner` in `~/.bashrc` (printed by `al
 - `MAC`: `uv run algodesk instruments find GOLD --exchange MCX --kind fut --limit 10 > _workbench/find.log 2>&1; tail -15 _workbench/find.log` (read-only lookup of canonical `[universe] symbols` ids from the latest stored master)
 - `MAC` / `SERVER`: `uv run algodesk run <run> --prepare` refuses expired contracts (`universe.expiry` critical, prints exact `algodesk instruments find` command); contracts expiring within `instruments.expiry_warn_days` (default 3) warn and still start.
 
+## Runner: how remote commands run
+Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bin` is not on `PATH`. All remote `algodesk` commands run via `scripts/runner_exec.sh` (which sources `scripts/env.sh` quietly, defaults `ALGODESK_PROFILE=runner` if unset, and locates `$HOME/.local/bin/uv` or `uv` on `PATH`).
+- `SERVER`: `bash scripts/runner_exec.sh --selftest` (verifies `uv` and `ALGODESK_PROFILE` without running `algodesk`)
+- `SERVER`: `bash scripts/runner_exec.sh <args>` (runs any `algodesk` command on the server without any interactive shell setup, e.g. `bash scripts/runner_exec.sh runner backup-db`)
+- `MAC`: `uv run algodesk runner pull --check` (runs 6 ordered SSH preflight checks: reachability, remote dir, wrapper present, wrapper `--selftest`, `rsync`, and `runner manifest`; prints exact fix per failure)
+
 ## Runner: pull, merge, backups, probe
-- `SERVER`: `uv run algodesk runner backup-db > ~/bk.log 2>&1; tail -8 ~/bk.log` (online SQLite backup of journal, data manifest, and results index DBs into `data/backup/<IST date>/` with `PRAGMA integrity_check` and SHA-256 sidecars; safe mid-run)
-- `SERVER`: `uv run algodesk runner manifest [--since YYYY-MM-DD] [--json] > ~/mf.log 2>&1; tail -8 ~/mf.log` (lists only allow-listed `results/<run_id>/**`, `data/ticks/**`, `data/backup/**`)
-- `MAC`: `uv run algodesk runner pull [--since YYYY-MM-DD] [--what ticks,results,backup] [--dry-run]` (fetches via `ssh`/`rsync --partial` into `data/runner_inbox/<host>/`, verifies SHA-256 with one retry, journals the pull event)
+- `SERVER`: `bash scripts/runner_exec.sh runner backup-db > ~/bk.log 2>&1; tail -8 ~/bk.log` (online SQLite backup of journal, data manifest, and results index DBs into `data/backup/<IST date>/` with `PRAGMA integrity_check` and SHA-256 sidecars; safe mid-run)
+- `SERVER`: `bash scripts/runner_exec.sh runner manifest [--since YYYY-MM-DD] [--json] > ~/mf.log 2>&1; tail -8 ~/mf.log` (lists only allow-listed `results/<run_id>/**`, `data/ticks/**`, `data/backup/**`)
+- `MAC`: `uv run algodesk runner pull [--since YYYY-MM-DD] [--what ticks,results,backup] [--dry-run] [--check]` (runs preflight first, fetches via `ssh`/`rsync --partial` into `data/runner_inbox/<host>/`, verifies SHA-256 with one retry, journals the pull event)
 - `MAC`: `uv run algodesk runner merge [--dry-run]` (merges inbox ticks into `data/ticks` by `(session_id, seq)` idempotently, copies absent `results/<run_id>` into `results/` and `results_index.db`, leaves backups in inbox)
 - `MAC`: `uv run algodesk replay --session <server run id> --run demo_shadow` and `uv run algodesk results compare <server run id> <replay run id>` (expect `equal: True`)
-- `SERVER` / `MAC`: `uv run algodesk runner probe [--samples 10] [--session RUN] [--json PATH]` (unauthenticated HTTPS GET timings, memory/RSS, SNTP offset, synthetic overhead p95, optional session feed delay; no IP/hostname/tokens)
-- `MAC`: `uv run algodesk runner probe --compare _workbench/probe_mac.json <server_probe.json>` (side-by-side ratios; read timings only, not order timings)
+- `SERVER` / `MAC`: `bash scripts/runner_exec.sh runner probe [--samples 10] [--overhead] [--session RUN] [--json PATH]` (unauthenticated HTTPS GET timings, memory/RSS, SNTP offset, optional `--overhead` offline `SessionRunner` benchmark, optional session feed delay; no IP/hostname/tokens)
+- `MAC`: `uv run algodesk runner probe --compare _workbench/probe_mac.json <server_probe.json>` (side-by-side ratios; `n/a` for `null`; read timings only, not order timings)
 
 
 

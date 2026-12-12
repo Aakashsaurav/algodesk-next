@@ -11,20 +11,16 @@ import socket
 import ssl
 import struct
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
-
 from algodesk.api.errors import ConfigError, DataError
-from algodesk.api.market import InstrumentId, Quote, Tick
+from algodesk.api.market import Quote, Tick
 from algodesk.data.replay import ReplayFeed
-from algodesk.data.schema import events_to_table
 
 _MEMINFO_KB_RE = re.compile(r"^(\w+):\s+(\d+)\s+kB", re.MULTILINE)
 
@@ -41,8 +37,20 @@ class HttpSample:
     error: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OverheadResult:
+    """Result of an offline synthetic pipeline overhead measurement."""
+
+    measured: bool
+    platform_p95_ms: float | None
+    bar_close_delay_p95_ms: float | None
+    bars: int
+    intents: int
+
+
 HttpProbeFn = Callable[[str], HttpSample]
 SntpOffsetFn = Callable[[], float | None]
+OverheadFn = Callable[[], OverheadResult]
 
 
 def percentile(values: Sequence[float], pct: float) -> float | None:
@@ -166,35 +174,41 @@ def collect_memory_stats() -> dict[str, float | None]:
     }
 
 
-def measure_synthetic_overhead_p95_ms(num_ticks: int = 200) -> float:
-    """Run a short deterministic synthetic replay fixture and return p95 step latency in ms."""
-    inst = InstrumentId("NSE:EQ:RELIANCE")
-    t0 = datetime(2026, 12, 11, 3, 45, 0, tzinfo=UTC)
-    ticks = [
-        Tick(
-            instrument=inst,
-            exch_ts=t0 + timedelta(seconds=i),
-            recv_ts=t0 + timedelta(seconds=i),
-            ltp=2500.0 + float(i % 10),
-            ltq=1,
-            volume=100 + i,
+def normalize_overhead_result(res: OverheadResult | None) -> OverheadResult:
+    """Ensure missing/zero-intent/zero-bar overhead measurements map to None, never 0.0."""
+    if res is None or not res.measured or res.bars <= 0 or res.intents <= 0:
+        return OverheadResult(
+            measured=False,
+            platform_p95_ms=None,
+            bar_close_delay_p95_ms=None,
+            bars=res.bars if res is not None else 0,
+            intents=res.intents if res is not None else 0,
         )
-        for i in range(num_ticks)
-    ]
-    latencies: list[float] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        pq_path = Path(tmp) / "fixture.parquet"
-        pq.write_table(events_to_table(ticks), pq_path, compression="zstd")
-        feed = ReplayFeed(files=[pq_path])
-        high_px = 0.0
-        low_px = 999999999.0
-        for ev, _ in feed.iter_with_seq():
-            start = time.perf_counter()
-            if isinstance(ev, Tick):
-                high_px = max(high_px, ev.ltp)
-                low_px = min(low_px, ev.ltp)
-            latencies.append((time.perf_counter() - start) * 1000.0)
-    return percentile(latencies, 0.95) or 0.0
+    plat = (
+        res.platform_p95_ms
+        if (res.platform_p95_ms is not None and res.platform_p95_ms > 0.0)
+        else None
+    )
+    bcd = (
+        res.bar_close_delay_p95_ms
+        if (res.bar_close_delay_p95_ms is not None and res.bar_close_delay_p95_ms >= 0.0)
+        else None
+    )
+    if plat is None:
+        return OverheadResult(
+            measured=False,
+            platform_p95_ms=None,
+            bar_close_delay_p95_ms=None,
+            bars=res.bars,
+            intents=res.intents,
+        )
+    return OverheadResult(
+        measured=True,
+        platform_p95_ms=round(float(plat), 3),
+        bar_close_delay_p95_ms=round(float(bcd), 3) if bcd is not None else None,
+        bars=res.bars,
+        intents=res.intents,
+    )
 
 
 def measure_session_feed_delay(
@@ -282,8 +296,9 @@ def run_probe(
     json_path: Path | None = None,
     http_probe_fn: HttpProbeFn | None = None,
     sntp_fn: SntpOffsetFn | None = None,
+    overhead_fn: OverheadFn | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    """Run hardware, network, clock, overhead, and optional session feed-delay probe."""
+    """Run hardware, network, clock, optional pipeline overhead, and feed-delay probe."""
     if samples < 1:
         raise DataError(
             what=f"Invalid --samples={samples}; must be >= 1",
@@ -306,7 +321,8 @@ def run_probe(
         _summarize_host_samples(h, [probe_fn(h) for _ in range(samples)]) for h in hosts
     ]
     clock_offset = clock_fn()
-    overhead_p95 = measure_synthetic_overhead_p95_ms()
+    raw_overhead = overhead_fn() if overhead_fn is not None else None
+    overhead = normalize_overhead_result(raw_overhead)
 
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -315,7 +331,16 @@ def run_probe(
         "machine": machine,
         "memory": mem,
         "clock_offset_ms": clock_offset,
-        "platform_overhead_p95_ms": overhead_p95,
+        "platform_overhead_p95_ms": overhead.platform_p95_ms,
+        "bar_close_delay_p95_ms": overhead.bar_close_delay_p95_ms,
+        "overhead": {
+            "requested": overhead_fn is not None,
+            "measured": overhead.measured,
+            "platform_p95_ms": overhead.platform_p95_ms,
+            "bar_close_delay_p95_ms": overhead.bar_close_delay_p95_ms,
+            "bars": overhead.bars,
+            "intents": overhead.intents,
+        },
         "hosts": host_results,
     }
     if session_id is not None:
@@ -334,7 +359,7 @@ def run_probe(
 
 def _fmt_val(val: Any) -> str:
     if val is None:
-        return "N/A"
+        return "n/a"
     if isinstance(val, float):
         return f"{val:.2f}"
     return str(val)
@@ -343,7 +368,7 @@ def _fmt_val(val: Any) -> str:
 def _fmt_ratio(a: Any, b: Any) -> str:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b > 0:
         return f"{a / b:.2f}x"
-    return "N/A"
+    return "n/a"
 
 
 def format_probe_compare(path_a: Path, path_b: Path) -> str:
@@ -399,6 +424,11 @@ def format_probe_compare(path_a: Path, path_b: Path) -> str:
         "Platform overhead p95 ms",
         a.get("platform_overhead_p95_ms"),
         b.get("platform_overhead_p95_ms"),
+    )
+    _add_row(
+        "Bar-close delay p95 ms",
+        a.get("bar_close_delay_p95_ms"),
+        b.get("bar_close_delay_p95_ms"),
     )
     lines.append("Note: these are read timings, not order timings.")
     return "\n".join(lines)

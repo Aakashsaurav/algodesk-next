@@ -18,11 +18,12 @@ from algodesk.data.manifest import DataManifest
 from algodesk.data.recorder import Recorder
 from algodesk.ops.runner_probe import (
     HttpSample,
+    OverheadResult,
     collect_memory_stats,
     format_probe_compare,
     measure_session_feed_delay,
     measure_sntp_offset_ms,
-    measure_synthetic_overhead_p95_ms,
+    normalize_overhead_result,
     percentile,
     run_probe,
 )
@@ -60,9 +61,13 @@ def test_collect_memory_stats_has_positive_rss_and_total() -> None:
     assert mem["total_mb"] is not None and mem["total_mb"] > 0
 
 
-def test_measure_synthetic_overhead_p95_positive() -> None:
-    p95 = measure_synthetic_overhead_p95_ms(num_ticks=50)
-    assert p95 >= 0.0
+def test_normalize_overhead_result_honest_null() -> None:
+    res = normalize_overhead_result(OverheadResult(True, 1.25, 0.5, bars=10, intents=2))
+    assert res.measured is True
+    assert res.platform_p95_ms == 1.25
+    zero_intents = normalize_overhead_result(OverheadResult(True, 1.25, 0.5, bars=10, intents=0))
+    assert zero_intents.measured is False
+    assert zero_intents.platform_p95_ms is None
 
 
 def test_measure_sntp_offset_offline_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,7 +90,8 @@ def test_run_probe_writes_json_without_ip_hostname_or_tokens(tmp_project: Path) 
     assert out_path.name.startswith("probe_runner_")
     assert payload["disclaimer"] == "these are read timings, not order timings"
     assert payload["clock_offset_ms"] == 1.5
-    assert payload["platform_overhead_p95_ms"] >= 0.0
+    assert payload["platform_overhead_p95_ms"] is None
+    assert payload["overhead"]["measured"] is False
     assert set(payload["machine"].keys()) == {"architecture", "cores", "ram_total_mb"}
     raw = out_path.read_text(encoding="utf-8")
     assert socket.gethostname() not in raw

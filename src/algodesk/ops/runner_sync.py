@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -485,12 +486,185 @@ def _run_rsync_files(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class PreflightCheckResult:
+    """Single preflight check outcome for runner pull --check."""
+
+    name: str
+    ok: bool
+    detail: str
+    fix: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightSummary:
+    """Overall preflight result for runner pull --check."""
+
+    ssh_host: str
+    remote_dir: str
+    remote_script: str
+    checks: tuple[PreflightCheckResult, ...]
+
+    @property
+    def all_ok(self) -> bool:
+        """Return True when every preflight check passed."""
+        return bool(self.checks) and all(c.ok for c in self.checks)
+
+    @property
+    def first_failure(self) -> PreflightCheckResult | None:
+        """Return the first failed check, or None when all passed."""
+        for c in self.checks:
+            if not c.ok:
+                return c
+        return None
+
+
+def _remote_script_path(remote_dir: str, remote_script: str) -> str:
+    if remote_script.startswith("/"):
+        return remote_script
+    return f"{remote_dir.rstrip('/')}/{remote_script.lstrip('/')}"
+
+
+def build_remote_exec_command(
+    remote_dir: str,
+    remote_script: str,
+    algodesk_args: Sequence[str],
+) -> str:
+    """Build a shlex-quoted non-interactive SSH command invoking runner_exec.sh."""
+    script_path = _remote_script_path(remote_dir, remote_script)
+    return " ".join(shlex.quote(part) for part in ("bash", script_path, *algodesk_args))
+
+
+def _classify_ssh_failure(ssh_host: str, res: CommandResult, default_fix: str) -> str:
+    if res.returncode == 255:
+        return f"check `ssh {ssh_host}` works and the host key is known"
+    stderr_l = res.stderr.lower()
+    if res.returncode == 127 or "uv: command not found" in stderr_l or "uv not found" in stderr_l:
+        return "uv not found on this machine; install uv as in docs/RUNBOOK.md"
+    return default_fix
+
+
+def preflight_runner_pull(
+    *,
+    ssh_host: str = "runner",
+    remote_dir: str = "algodesk-next",
+    remote_script: str = "scripts/runner_exec.sh",
+    command_runner: CommandRunner | None = None,
+) -> PreflightSummary:
+    """Run ordered SSH preflight checks before runner pull."""
+    cmd_runner = command_runner or default_command_runner
+    script_path = _remote_script_path(remote_dir, remote_script)
+    checks: list[PreflightCheckResult] = []
+
+    def _run_step(
+        name: str,
+        remote_cmd: str,
+        default_fix: str,
+        ok_detail: Callable[[CommandResult], str],
+    ) -> bool:
+        res = cmd_runner(["ssh", ssh_host, remote_cmd], None)
+        if res.returncode != 0:
+            err = res.stderr.strip() or f"exit {res.returncode}"
+            fix = _classify_ssh_failure(ssh_host, res, default_fix)
+            checks.append(PreflightCheckResult(name=name, ok=False, detail=err, fix=fix))
+            return False
+        checks.append(PreflightCheckResult(name=name, ok=True, detail=ok_detail(res)))
+        return True
+
+    if not _run_step(
+        "ssh reachable",
+        "true",
+        f"check `ssh {ssh_host}` works and the host key is known",
+        lambda _r: ssh_host,
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    if not _run_step(
+        "remote directory",
+        f"test -d {shlex.quote(remote_dir)}",
+        f"ensure '{remote_dir}' exists on '{ssh_host}' or update runner.remote_dir",
+        lambda _r: remote_dir,
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    if not _run_step(
+        "wrapper present",
+        f"test -f {shlex.quote(script_path)}",
+        "on the SERVER run: cd ~/algodesk-next && git pull",
+        lambda _r: script_path,
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    if not _run_step(
+        "wrapper selftest",
+        build_remote_exec_command(remote_dir, remote_script, ["--selftest"]),
+        f"run 'bash {script_path} --selftest' on '{ssh_host}'",
+        lambda r: r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "ok",
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    if not _run_step(
+        "rsync present",
+        "command -v rsync",
+        f"install rsync on '{ssh_host}' (e.g. sudo apt-get install -y rsync)",
+        lambda r: r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "rsync",
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    mf_cmd = build_remote_exec_command(remote_dir, remote_script, ["runner", "manifest", "--json"])
+    mf_res = cmd_runner(["ssh", ssh_host, mf_cmd], None)
+    if mf_res.returncode != 0:
+        err = mf_res.stderr.strip() or f"exit {mf_res.returncode}"
+        fix = _classify_ssh_failure(
+            ssh_host, mf_res, f"run 'bash {script_path} runner manifest --json' on '{ssh_host}'"
+        )
+        checks.append(PreflightCheckResult(name="runner manifest", ok=False, detail=err, fix=fix))
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    try:
+        parsed = json.loads(mf_res.stdout)
+        files = parsed["files"]
+        if not isinstance(files, list):
+            raise ValueError("manifest 'files' is not a list")
+    except Exception as exc:
+        checks.append(
+            PreflightCheckResult(
+                name="runner manifest",
+                ok=False,
+                detail=f"invalid manifest JSON: {exc}",
+                fix="ensure 'runner manifest --json' emits valid JSON without shell noise",
+            )
+        )
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+    checks.append(
+        PreflightCheckResult(name="runner manifest", ok=True, detail=f"{len(files)} file(s)")
+    )
+    return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
+
+
+def format_preflight_table(summary: PreflightSummary) -> str:
+    """Format runner pull --check preflight results as a compact single-screen table."""
+    lines = [
+        f"Runner Pull Preflight ({summary.ssh_host}:{summary.remote_dir})",
+        f"{'Check':<20} {'Status':<6} Detail",
+        "-" * 68,
+    ]
+    for c in summary.checks:
+        status = "OK" if c.ok else "FAIL"
+        lines.append(f"{c.name:<20} {status:<6} {c.detail}")
+        if not c.ok and c.fix:
+            lines.append(f"  FIX: {c.fix}")
+    return "\n".join(lines)
+
+
 def pull_from_runner(
     root: Path,
     *,
     data_dir: Path | None = None,
     ssh_host: str = "runner",
     remote_dir: str = "algodesk-next",
+    remote_script: str = "scripts/runner_exec.sh",
     since: date | None = None,
     what: str | None = None,
     dry_run: bool = False,
@@ -502,11 +676,25 @@ def pull_from_runner(
     base_data = data_dir if data_dir is not None else (root / "data")
     inbox_host_dir = base_data / "runner_inbox" / ssh_host
 
-    since_flag = f" --since {since.isoformat()}" if since is not None else ""
-    remote_cmd = (
-        f"cd {remote_dir} && source scripts/env.sh && "
-        f"ALGODESK_PROFILE=runner uv run algodesk runner manifest --json{since_flag}"
+    preflight = preflight_runner_pull(
+        ssh_host=ssh_host,
+        remote_dir=remote_dir,
+        remote_script=remote_script,
+        command_runner=cmd_runner,
     )
+    if not preflight.all_ok:
+        failed = preflight.first_failure
+        assert failed is not None
+        raise DataError(
+            what=f"Runner pull preflight failed at '{failed.name}': {failed.detail}",
+            where="ops.runner_sync.pull_from_runner",
+            fix=failed.fix,
+        )
+
+    args = ["runner", "manifest", "--json"]
+    if since is not None:
+        args.extend(["--since", since.isoformat()])
+    remote_cmd = build_remote_exec_command(remote_dir, remote_script, args)
     ssh_res = cmd_runner(["ssh", ssh_host, remote_cmd], None)
     if ssh_res.returncode != 0:
         raise DataError(
@@ -515,7 +703,14 @@ def pull_from_runner(
                 f"(exit {ssh_res.returncode}): {ssh_res.stderr.strip()}"
             ),
             where="ops.runner_sync.pull_from_runner",
-            fix="Verify 'ssh runner', remote directory, and uv environment on the server",
+            fix=_classify_ssh_failure(
+                ssh_host,
+                ssh_res,
+                (
+                    f"Verify 'ssh {ssh_host}' and "
+                    f"'bash {_remote_script_path(remote_dir, remote_script)} --selftest'"
+                ),
+            ),
         )
 
     selected = _validate_and_filter_manifest(ssh_res.stdout, inbox_host_dir, what_cats, ssh_host)

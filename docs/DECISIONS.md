@@ -632,6 +632,16 @@ ADR-072 not used (numbering gap).
   5. `runner probe` measures unauthenticated HTTPS `GET /` timings (DNS, connect, TLS, total p50/p95/max), memory/RSS, SNTP clock offset, synthetic tick-to-bar overhead p95, and optional `--session` per-exchange feed delay; `--compare A.json B.json` renders side-by-side ratios with `"these are read timings, not order timings"`.
 - **Consequences:** Server data transfers safely and idempotently to the Mac without touching live state or secrets; replay of pulled server sessions must be verified by the owner.
 
+## ADR-120: Non-interactive runner wrapper, pull preflight, and honest probe overhead (M7-4b)
+- **Status:** Accepted (2026-12-12)
+- **Context:** On the real server, non-interactive `ssh runner '<command>'` exited 127 (`uv: command not found`) because `uv` lives under `~/.local/bin` and is only added to `PATH` in interactive shells. Meanwhile, `runner probe` reported `"Platform overhead p95: 0.0 ms"` because `measure_synthetic_overhead_p95_ms` only ran two float comparisons per tick (`< 0.001 ms`) with zero strategy/OMS/risk execution.
+- **Decision:**
+  1. Add `scripts/runner_exec.sh` (`set -euo pipefail`, resolves project root from script path, sources `scripts/env.sh` quietly, defaults `ALGODESK_PROFILE=runner` only if unset, locates `uv` at `$HOME/.local/bin/uv` or `PATH` or exits 127 with a RUNBOOK fix, supports `--selftest`, and `exec`s `uv run algodesk "$@"`).
+  2. Route `pull_from_runner` and all remote SSH invocations through `bash <remote_dir>/<runner.remote_script> <args>` using POSIX shell quoting (`runner.remote_script` default `scripts/runner_exec.sh`), with zero dependence on `~/.bashrc` or interactive `PATH`.
+  3. Add `runner pull --check` (also run automatically at the start of every `runner pull`, stopping on any failure) to verify SSH reachability, remote directory, wrapper presence, wrapper `--selftest`, `rsync`, and `runner manifest --json` with one exact fix line per failure class.
+  4. Replace the fake `0.0 ms` overhead measurement with `runner probe --overhead` running the real `SessionRunner` pipeline offline in a temporary project on a deterministic `synth_ticks` (`pattern="trend"`) + `sma_cross` fixture; report `null` (JSON), `"not measured"` / `"not measured (use --overhead)"` (CLI), and `"n/a"` (`--compare`) whenever unmeasured or when `bars == 0` or `intents == 0`.
+- **Consequences:** Remote `runner pull` works over non-interactive SSH without shell edits, preflight pinpoints setup errors before transfer, and `runner probe` never reports a misleading `0.0 ms` overhead.
+
 
 
 

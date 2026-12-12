@@ -322,13 +322,14 @@ def test_pull_transfers_to_inbox_verifies_and_idempotent_second_run(tmp_path: Pa
         / "srv_run_20261211_093000_aaa"
         / "metrics.json"
     ).is_file()
-    # Verify no --delete and no StrictHostKeyChecking=no, and explicit remote env
-    ssh_call = calls[0]
-    assert ssh_call[0] == "ssh"
+    # Verify no --delete and no StrictHostKeyChecking=no, and non-interactive runner_exec.sh wrapper
+    manifest_ssh_calls = [c for c in calls if c[0] == "ssh" and "runner manifest" in c[2]]
+    assert manifest_ssh_calls, f"expected manifest ssh call in {calls}"
+    ssh_call = manifest_ssh_calls[0]
     assert "StrictHostKeyChecking=no" not in " ".join(ssh_call)
-    assert "source scripts/env.sh" in ssh_call[2]
-    assert "ALGODESK_PROFILE=runner" in ssh_call[2]
-    rsync_call = calls[1]
+    assert "scripts/runner_exec.sh" in ssh_call[2]
+    assert "source scripts/env.sh" not in ssh_call[2]
+    rsync_call = [c for c in calls if c[0] == "rsync"][0]
     assert "--delete" not in rsync_call
     assert "--partial" in rsync_call
 
@@ -403,7 +404,7 @@ def test_pull_missing_remote_tool_raises_clear_error(tmp_path: Path) -> None:
     mac = tmp_path / "mac"
     fake_cmd, _ = _fake_ssh_rsync(srv, fail_ssh=True)
 
-    with pytest.raises(DataError, match="Remote manifest command failed"):
+    with pytest.raises(DataError, match="Runner pull preflight failed"):
         pull_from_runner(mac, command_runner=fake_cmd)
 
 

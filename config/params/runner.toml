@@ -65,6 +65,15 @@ description = "Proposed: project directory on the remote runner host"
 owner = "ops"
 
 [[param]]
+name = "runner.remote_script"
+type = "str"
+default = "scripts/runner_exec.sh"
+scope = "global"
+tighten = "none"
+description = "Proposed: relative path to the non-interactive wrapper script on the remote runner"
+owner = "ops"
+
+[[param]]
 name = "runner.probe_hosts"
 type = "str"
 default = "api.kite.trade,api.upstox.com"
