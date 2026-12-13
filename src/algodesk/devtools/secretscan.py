@@ -249,13 +249,19 @@ def gather_files_to_scan(root: Path, cfg: SecretScanConfig) -> list[Path]:
     return sorted(files)
 
 
-def _resolve_secrets_store_path(root: Path, runtime: Any | None = None) -> Path:
-    """Resolve the active profile's runner.secrets_path relative to project root."""
+def _resolve_store_path(
+    root: Path,
+    runtime: Any | None = None,
+    *,
+    param_key: str = "runner.secrets_path",
+    default_rel: str = ".algodesk/secrets.toml",
+) -> Path:
+    """Resolve a secrets store path relative to project root."""
     raw_path: str | None = None
     params = getattr(runtime, "params", None) if runtime is not None else None
     if params is not None:
         try:
-            val = params.get("runner.secrets_path")
+            val = params.get(param_key)
             if val is not None and str(val).strip():
                 raw_path = str(val).strip()
         except Exception:
@@ -266,13 +272,20 @@ def _resolve_secrets_store_path(root: Path, runtime: Any | None = None) -> Path:
             try:
                 data = tomllib.loads(runner_toml.read_text(encoding="utf-8"))
                 for entry in data.get("param", []):
-                    if entry.get("name") == "runner.secrets_path" and entry.get("default"):
+                    if entry.get("name") == param_key and entry.get("default"):
                         raw_path = str(entry["default"]).strip()
                         break
             except Exception:
                 pass
-    p = Path(raw_path or ".algodesk/secrets.toml")
+    p = Path(raw_path or default_rel)
     return p if p.is_absolute() else (root / p)
+
+
+def _resolve_secrets_store_path(root: Path, runtime: Any | None = None) -> Path:
+    """Resolve the active profile's runner.secrets_path relative to project root."""
+    return _resolve_store_path(
+        root, runtime, param_key="runner.secrets_path", default_rel=".algodesk/secrets.toml"
+    )
 
 
 def _is_inside_project(root: Path, target: Path) -> bool:
@@ -382,13 +395,27 @@ def run_secretscan(root: Path, *, runtime: Any | None = None) -> SecretScanRepor
     store_path = _resolve_secrets_store_path(root, runtime)
     skip_store, skip_count = _should_skip_secrets_store(root, store_path, runtime)
     store_abs = os.path.abspath(store_path)
+
+    live_store_path = _resolve_store_path(
+        root,
+        runtime,
+        param_key="runner.live_secrets_path",
+        default_rel=".algodesk/secrets_live.toml",
+    )
+    skip_live, skip_live_count = _should_skip_secrets_store(root, live_store_path, runtime)
+    live_store_abs = os.path.abspath(live_store_path)
+
     skipped_store_names: int | None = None
     findings: list[SecretFinding] = []
     scanned_count = 0
 
     for f in files:
-        if skip_store and os.path.abspath(f) == store_abs:
-            skipped_store_names = skip_count
+        f_abs = os.path.abspath(f)
+        if skip_store and f_abs == store_abs:
+            skipped_store_names = (skipped_store_names or 0) + skip_count
+            continue
+        if skip_live and f_abs == live_store_abs:
+            skipped_store_names = (skipped_store_names or 0) + skip_live_count
             continue
         rel = f.relative_to(root).as_posix()
         if rel in allow_map or any(rel.endswith(al) for al in allow_map):

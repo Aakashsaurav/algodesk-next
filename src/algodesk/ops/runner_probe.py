@@ -43,7 +43,6 @@ class OverheadResult:
 
     measured: bool
     platform_p95_ms: float | None
-    bar_close_delay_p95_ms: float | None
     bars: int
     intents: int
 
@@ -180,7 +179,6 @@ def normalize_overhead_result(res: OverheadResult | None) -> OverheadResult:
         return OverheadResult(
             measured=False,
             platform_p95_ms=None,
-            bar_close_delay_p95_ms=None,
             bars=res.bars if res is not None else 0,
             intents=res.intents if res is not None else 0,
         )
@@ -189,23 +187,16 @@ def normalize_overhead_result(res: OverheadResult | None) -> OverheadResult:
         if (res.platform_p95_ms is not None and res.platform_p95_ms > 0.0)
         else None
     )
-    bcd = (
-        res.bar_close_delay_p95_ms
-        if (res.bar_close_delay_p95_ms is not None and res.bar_close_delay_p95_ms >= 0.0)
-        else None
-    )
     if plat is None:
         return OverheadResult(
             measured=False,
             platform_p95_ms=None,
-            bar_close_delay_p95_ms=None,
             bars=res.bars,
             intents=res.intents,
         )
     return OverheadResult(
         measured=True,
         platform_p95_ms=round(float(plat), 3),
-        bar_close_delay_p95_ms=round(float(bcd), 3) if bcd is not None else None,
         bars=res.bars,
         intents=res.intents,
     )
@@ -332,12 +323,11 @@ def run_probe(
         "memory": mem,
         "clock_offset_ms": clock_offset,
         "platform_overhead_p95_ms": overhead.platform_p95_ms,
-        "bar_close_delay_p95_ms": overhead.bar_close_delay_p95_ms,
         "overhead": {
             "requested": overhead_fn is not None,
             "measured": overhead.measured,
             "platform_p95_ms": overhead.platform_p95_ms,
-            "bar_close_delay_p95_ms": overhead.bar_close_delay_p95_ms,
+            "note": "offline replay overhead, not a live latency",
             "bars": overhead.bars,
             "intents": overhead.intents,
         },
@@ -424,11 +414,6 @@ def format_probe_compare(path_a: Path, path_b: Path) -> str:
         "Platform overhead p95 ms",
         a.get("platform_overhead_p95_ms"),
         b.get("platform_overhead_p95_ms"),
-    )
-    _add_row(
-        "Bar-close delay p95 ms",
-        a.get("bar_close_delay_p95_ms"),
-        b.get("bar_close_delay_p95_ms"),
     )
     lines.append("Note: these are read timings, not order timings.")
     return "\n".join(lines)

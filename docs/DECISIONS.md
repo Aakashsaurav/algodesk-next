@@ -651,6 +651,15 @@ ADR-072 not used (numbering gap).
   3. Add systemd templates in `deploy/runner/` (`algodesk-runner.service`, `algodesk-runner.timer` at `03:00:00 UTC` = `08:30 IST`, `algodesk-heartbeat.service`, `algodesk-heartbeat.timer` every 5m `Persistent=true`, `README.md`) and `runner status` for one-screen unit, session, restart, heartbeat, backup, and resource visibility.
 - **Consequences:** The runner starts its own trading day unattended without a second long-lived process, alerts on missing login or crash loops, and reports liveness to Healthchecks safely.
 
+## ADR-122: Live-only secrets store, Telegram Zerodha login ceremony, and probe temp-project isolation (M7-2)
+- **Status:** Accepted (2026-12-12)
+- **Context:** Unattended paper and shadow sessions on the runner host must never be able to read Zerodha order-capable credentials (`zerodha_api_key`, `zerodha_api_secret`, `zerodha_access_token`, `zerodha_access_token_expires`). Daily Zerodha login also needs to work from a phone via Telegram without whitelisting a home IP, and `runner probe --overhead` / `backtest benchmark` temp projects must not fail under server umask `002` + `ALGODESK_PROFILE=runner`.
+- **Decision:**
+  1. Split `secrets/file` into the main store (`runner.secrets_path`, `.algodesk/secrets.toml`) and a separate live-only store (`runner.live_secrets_path`, `.algodesk/secrets_live.toml`) for `secrets.order_capable_names`. Non-live modes (`paper`, `backtest`, `research`) refuse access with `SafetyViolation`, journal `secrets.refused` (name only), and omit them from `names()`; only `Mode.LIVE` or an explicit `allow_live_secrets=True` flag (login ceremony, `secrets ... --store live`) can access them.
+  2. Add `LoginCeremony` (`src/algodesk/ops/login_ceremony.py`) with `IDLE`/`LINK_SENT`/`DONE`/`FAILED` states, cooldown (`runner.login_cooldown_seconds`, Proposed `10`), link TTL (`runner.login_link_ttl_minutes`, Proposed `10`), restart/cancel/status, `login.attempt` journaling, and `ControlService` `/login` routing with `control.command` redaction (`/login zerodha <redacted>`) and replay ignore. Standalone `runner login zerodha` confirms the Telegram `getUpdates` offset before exit.
+  3. Temporary projects in `measure_pipeline_overhead` and `run_benchmark_measurement` `chmod` `.algodesk` to `0700` and clear `ALGODESK_PROFILE` for the in-process run; `runner probe` removes the synthetic `bar_close_delay_p95_ms` cadence artifact and labels `platform_p95_ms` as offline replay overhead.
+- **Consequences:** Paper/shadow processes cannot touch order-capable credentials even when stored on the server; daily Zerodha login works remotely via Telegram with full redaction; `runner probe --overhead` runs cleanly under umask `002`.
+
 
 
 

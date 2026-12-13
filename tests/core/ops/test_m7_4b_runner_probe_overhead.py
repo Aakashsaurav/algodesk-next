@@ -39,7 +39,7 @@ def test_probe_without_overhead_sets_null_and_prints_hint(
     assert "not measured (use --overhead)" in res.output
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["platform_overhead_p95_ms"] is None
-    assert data["bar_close_delay_p95_ms"] is None
+    assert "bar_close_delay_p95_ms" not in data
     assert data["overhead"]["requested"] is False
     assert data["overhead"]["measured"] is False
 
@@ -51,7 +51,7 @@ def test_probe_no_intents_maps_to_null_and_not_measured(
     monkeypatch.setattr("algodesk.ops.runner_probe.measure_sntp_offset_ms", lambda: 1.0)
     monkeypatch.setattr(
         "algodesk.cli.runner.measure_pipeline_overhead",
-        lambda _root: normalize_overhead_result(OverheadResult(True, 2.5, 1.0, bars=20, intents=0)),
+        lambda _root: normalize_overhead_result(OverheadResult(True, 2.5, bars=20, intents=0)),
     )
     out = tmp_project / "probe_zero_intents.json"
     res = runner.invoke(
@@ -72,7 +72,7 @@ def test_probe_no_intents_maps_to_null_and_not_measured(
     assert "not measured" in res.output
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["platform_overhead_p95_ms"] is None
-    assert data["bar_close_delay_p95_ms"] is None
+    assert "bar_close_delay_p95_ms" not in data
     assert data["overhead"]["measured"] is False
     assert data["overhead"]["bars"] == 20
     assert data["overhead"]["intents"] == 0
@@ -84,10 +84,10 @@ def test_probe_no_bars_maps_to_null_and_not_measured(tmp_project: Path) -> None:
         samples=1,
         http_probe_fn=_ok_probe,
         sntp_fn=lambda: 1.0,
-        overhead_fn=lambda: OverheadResult(True, 3.0, 1.0, bars=0, intents=2),
+        overhead_fn=lambda: OverheadResult(True, 3.0, bars=0, intents=2),
     )
     assert payload["platform_overhead_p95_ms"] is None
-    assert payload["bar_close_delay_p95_ms"] is None
+    assert "bar_close_delay_p95_ms" not in payload
     assert payload["overhead"]["measured"] is False
 
 
@@ -99,7 +99,6 @@ def test_probe_with_real_overhead_fixture_positive_p95_bars_and_intents(
     assert ov.bars > 0
     assert ov.intents > 0
     assert ov.platform_p95_ms is not None and ov.platform_p95_ms > 0.0
-    assert ov.bar_close_delay_p95_ms is not None and ov.bar_close_delay_p95_ms >= 0.0
 
 
 def test_probe_compare_prints_na_for_null_side(tmp_path: Path) -> None:
@@ -127,7 +126,7 @@ def test_probe_compare_prints_na_for_null_side(tmp_path: Path) -> None:
     table = format_probe_compare(pa, pb)
     assert "n/a" in table
     assert "4.94" in table
-    assert "12.50" in table
+    assert "Bar-close delay" not in table
 
 
 def test_probe_json_schema_carries_null_never_zero(tmp_project: Path) -> None:
@@ -141,12 +140,12 @@ def test_probe_json_schema_carries_null_never_zero(tmp_project: Path) -> None:
     raw = json.loads(out.read_text(encoding="utf-8"))
     assert raw["schema_version"] == 1
     assert raw["platform_overhead_p95_ms"] is None
-    assert raw["bar_close_delay_p95_ms"] is None
+    assert "bar_close_delay_p95_ms" not in raw
     assert set(raw["overhead"].keys()) == {
         "requested",
         "measured",
         "platform_p95_ms",
-        "bar_close_delay_p95_ms",
+        "note",
         "bars",
         "intents",
     }

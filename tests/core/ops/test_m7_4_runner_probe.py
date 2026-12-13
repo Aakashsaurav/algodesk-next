@@ -62,10 +62,10 @@ def test_collect_memory_stats_has_positive_rss_and_total() -> None:
 
 
 def test_normalize_overhead_result_honest_null() -> None:
-    res = normalize_overhead_result(OverheadResult(True, 1.25, 0.5, bars=10, intents=2))
+    res = normalize_overhead_result(OverheadResult(True, 1.25, bars=10, intents=2))
     assert res.measured is True
     assert res.platform_p95_ms == 1.25
-    zero_intents = normalize_overhead_result(OverheadResult(True, 1.25, 0.5, bars=10, intents=0))
+    zero_intents = normalize_overhead_result(OverheadResult(True, 1.25, bars=10, intents=0))
     assert zero_intents.measured is False
     assert zero_intents.platform_p95_ms is None
 

@@ -289,6 +289,7 @@ def measure_pipeline_overhead(root: Path) -> OverheadResult:
         shutil.copytree(root / "plugins", proj / "plugins")
         for sub in ("data", "logs", "results", ".algodesk"):
             (proj / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(proj / ".algodesk", 0o700)
         conf_json = root / ".algodesk" / "conformance.json"
         if conf_json.is_file():
             shutil.copyfile(conf_json, proj / ".algodesk" / "conformance.json")
@@ -345,30 +346,33 @@ params = { timeframe = "1m", fast = 3, slow = 7, qty = 1, product = "MIS" }
             encoding="utf-8",
         )
 
-        with open_runtime(proj, run="probe_overhead", ensure=True) as rt:
-            sr = SessionRunner(
-                runtime=rt,
-                run_config=rt.effective.run,
-                mode=Mode.PAPER,
-                replay_dates=["2026-10-26"],
-                quiet=True,
-            )
-            asyncio.run(sr.run())
-            metrics_path = rt.paths.results / sr.run_id / "metrics.json"
-            if not metrics_path.is_file():
-                return OverheadResult(False, None, None, 0, 0)
-            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        prev_profile = os.environ.pop("ALGODESK_PROFILE", None)
+        try:
+            with open_runtime(proj, run="probe_overhead", ensure=True) as rt:
+                sr = SessionRunner(
+                    runtime=rt,
+                    run_config=rt.effective.run,
+                    mode=Mode.PAPER,
+                    replay_dates=["2026-10-26"],
+                    quiet=True,
+                )
+                asyncio.run(sr.run())
+                metrics_path = rt.paths.results / sr.run_id / "metrics.json"
+                if not metrics_path.is_file():
+                    return OverheadResult(False, None, 0, 0)
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        finally:
+            if prev_profile is not None:
+                os.environ["ALGODESK_PROFILE"] = prev_profile
 
         bars_map = metrics.get("bars_by_timeframe") or {}
         bars = sum(int(v) for v in bars_map.values()) if isinstance(bars_map, dict) else 0
         intents = int(metrics.get("signals", 0) or 0)
         plat = metrics.get("platform_p95_ms")
-        bcd = metrics.get("bar_close_delay_p95_ms")
         return normalize_overhead_result(
             OverheadResult(
                 measured=bars > 0 and intents > 0 and plat is not None,
                 platform_p95_ms=float(plat) if plat is not None else None,
-                bar_close_delay_p95_ms=float(bcd) if bcd is not None else None,
                 bars=bars,
                 intents=intents,
             )
@@ -392,7 +396,7 @@ def runner_probe_cmd(
     overhead: bool = typer.Option(
         False,
         "--overhead",
-        help="Run offline synthetic pipeline benchmark for platform and bar-close overhead",
+        help="Run offline synthetic pipeline benchmark for platform overhead",
     ),
 ) -> None:
     """Measure runner network, memory, clock offset, optional overhead, and feed delay."""
@@ -433,8 +437,8 @@ def runner_probe_cmd(
         ov_str = f"not measured (bars={ov['bars']}, intents={ov['intents']})"
     else:
         ov_str = (
-            f"{ov['platform_p95_ms']} ms | Bar-close delay p95: "
-            f"{ov['bar_close_delay_p95_ms']} ms (bars={ov['bars']}, intents={ov['intents']})"
+            f"{ov['platform_p95_ms']} ms (offline replay overhead, not a live latency; "
+            f"bars={ov['bars']}, intents={ov['intents']})"
         )
     typer.echo(f"Clock offset: {payload['clock_offset_ms']} ms | Platform overhead p95: {ov_str}")
     for h in payload["hosts"]:
@@ -520,6 +524,88 @@ def runner_status_cmd(
     with _open_rt(ctx, ensure=False) as rt:
         st = collect_runner_status(rt)
     if json_out:
+        import json
+
         typer.echo(json.dumps(st, indent=2))
-        return
-    typer.echo(format_runner_status(st))
+    else:
+        typer.echo(format_runner_status(st))
+
+
+runner_login_app = typer.Typer(help="Remote Telegram login ceremonies on runner hosts.")
+runner_app.add_typer(runner_login_app, name="login")
+
+
+@runner_login_app.command("zerodha")
+@handle_cli_errors
+def runner_login_zerodha_cmd(
+    ctx: typer.Context,
+    timeout_minutes: float = typer.Option(
+        10.0, "--timeout-minutes", help="Minutes to wait for Telegram /login completion"
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Force re-login even if today's token is valid"
+    ),
+    run: str | None = typer.Option(None, "--run", help="Run configuration name"),
+) -> None:
+    """Run Zerodha daily login ceremony via Telegram (standalone poll loop)."""
+    from algodesk.api.errors import ConfigError
+    from algodesk.api.kinds import PluginKind
+    from algodesk.api.services import resolve_secret_ref
+    from algodesk.cli.secrets import _resolve_secrets_provider
+    from algodesk.ops.context import build_context
+    from algodesk.ops.login_ceremony import (
+        LoginCeremony,
+        load_zerodha_auth_flow,
+        run_standalone_zerodha_login,
+    )
+
+    with _open_rt(ctx, ensure=False) as rt:
+        sec_prov = _resolve_secrets_provider(rt, run=run, allow_live_secrets=True)
+        scrubber = getattr(rt, "scrubber", None)
+        p_ctx = build_context(
+            Mode.RESEARCH,
+            run_id="runner_login_zerodha",
+            params=rt.params,
+            secrets=sec_prov,
+            scrubber=scrubber,
+        )
+        auth_flow, parse_fn, mask_fn = load_zerodha_auth_flow(rt, p_ctx)
+        notifier = rt.plugins.create(PluginKind.NOTIFIER, "telegram", config={}, ctx=p_ctx)
+        try:
+            chat_id = resolve_secret_ref("secret:telegram_chat_id", sec_prov)
+        except Exception as exc:
+            raise ConfigError(
+                what="telegram_chat_id secret is not configured",
+                where="runner.login.zerodha",
+                fix="Run: algodesk secrets set telegram_chat_id",
+            ) from exc
+        if not str(chat_id or "").strip():
+            raise ConfigError(
+                what="telegram_chat_id secret is empty",
+                where="runner.login.zerodha",
+                fix="Run: algodesk secrets set telegram_chat_id",
+            )
+        if scrubber is not None and hasattr(scrubber, "register"):
+            scrubber.register(str(chat_id).strip())
+
+        ceremony = LoginCeremony(
+            auth_flow=auth_flow,
+            parse_manual_fn=parse_fn,
+            params=rt.params,
+            notifier=notifier,
+            scrubber=scrubber,
+            mask_client_id_fn=mask_fn,
+        )
+        try:
+            rc = run_standalone_zerodha_login(
+                ceremony,
+                notifier,
+                allowed_chat_id=str(chat_id).strip(),
+                timeout_minutes=timeout_minutes,
+                force=force,
+            )
+        finally:
+            if hasattr(notifier, "close"):
+                notifier.close()
+    if rc != 0:
+        raise typer.Exit(code=rc)

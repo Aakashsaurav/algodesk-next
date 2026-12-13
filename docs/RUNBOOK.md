@@ -285,5 +285,20 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - Healthchecks `/fail` (`stale stats`, `no run yet`, `no stats`): during an active session window (after `300s` open grace), `tick.stats`/`proc.stats` is older than `180s` or missing; check `runner status` and session logs on `SERVER`.
   - Healthchecks `Down` (missed ping): `algodesk-heartbeat.timer` stopped, host is offline, or `network-online` failed.
 
+## Runner: Zerodha daily login from the phone
+- **One-time live store setup (SERVER)**:
+  - `SERVER`: `bash scripts/runner_exec.sh secrets set --store live zerodha_api_key` (typed at the prompt only)
+  - `SERVER`: `bash scripts/runner_exec.sh secrets set --store live zerodha_api_secret` (typed at the prompt only)
+  - `SERVER`: `bash scripts/runner_exec.sh doctor > ~/doc_live.log 2>&1; tail -14 ~/doc_live.log` (expect 0 critical; `runner.live_secrets` reports present, mode 600)
+  - `SERVER`: `bash scripts/runner_exec.sh run demo_shadow --prepare > ~/prep_live.log 2>&1; tail -6 ~/prep_live.log` (paper/shadow still passes with live store populated)
+- **Daily login / drill (SERVER + PHONE)**:
+  - `SERVER`: `bash scripts/runner_exec.sh param set zerodha.token_storage day --reason "M7-2 login drill"` (default is `none`; enable `day` only when storing today's token)
+  - `SERVER`: `bash scripts/runner_exec.sh runner login zerodha --timeout-minutes 10`
+  - `PHONE`: Open the Kite login link sent by the Telegram bot, complete 2FA (the `127.0.0.1` redirect page will not load), copy the full address from the browser bar, and send `/login zerodha <address>` to the bot. If you paste a wrong address or code, send `/login zerodha` to restart cleanly (or `/login cancel` to abort, `/login status` to check expiry). Delete chat messages containing redirect URLs afterwards.
+  - `SERVER`: `bash scripts/runner_exec.sh login status` and `bash scripts/runner_exec.sh zerodha probe > ~/zprobe.log 2>&1; tail -12 ~/zprobe.log`
+- **Switch back / revoke (SERVER)**:
+  - `SERVER`: `bash scripts/runner_exec.sh param set zerodha.token_storage none --reason "drill finished"`
+  - `SERVER`: `bash scripts/runner_exec.sh login zerodha --check-only --revoke`
+
 
 

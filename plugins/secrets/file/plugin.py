@@ -9,19 +9,29 @@ import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from algodesk.api import (
     ConfigError,
+    Mode,
     PluginBase,
     PluginContext,
     PluginManifest,
+    SafetyViolation,
     SecretsProvider,
 )
 
 from .config_schema import FileSecretsConfig
 
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_DEFAULT_ORDER_CAPABLE_NAMES = frozenset(
+    {
+        "zerodha_api_key",
+        "zerodha_api_secret",
+        "zerodha_access_token",
+        "zerodha_access_token_expires",
+    }
+)
 
 
 def _escape_toml_string(value: str) -> str:
@@ -79,28 +89,42 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
             self._cfg = FileSecretsConfig()
             raw_config = self._cfg.model_dump()
 
+        if self._cfg.store not in ("main", "live"):
+            raise ConfigError(
+                what=f"Invalid secrets store '{self._cfg.store}'",
+                where="FileSecretsPlugin.__init__",
+                fix="Use store='main' or store='live'",
+            )
         super().__init__(manifest, raw_config, cast(PluginContext, ctx))
-        self._path = self._resolve_path()
+        self._path = self._resolve_path(
+            self._cfg.path, "runner.secrets_path", ".algodesk/secrets.toml"
+        )
+        self._live_path = self._resolve_live_path()
 
     def __repr__(self) -> str:
         return f"FileSecretsPlugin(path={str(self._path)!r})"
 
     @property
     def path(self) -> Path:
-        """Return the resolved secrets file path."""
+        """Return the resolved main secrets file path."""
         return self._path
 
-    def _resolve_path(self) -> Path:
-        raw_path = self._cfg.path
+    @property
+    def live_path(self) -> Path:
+        """Return the resolved live-only secrets file path."""
+        return self._live_path
+
+    def _resolve_path(self, explicit: str | None, param_key: str, default_rel: str) -> Path:
+        raw_path = explicit
         if not raw_path and self.ctx is not None and getattr(self.ctx, "params", None) is not None:
             try:
-                p_val = self.ctx.params.get("runner.secrets_path")
+                p_val = self.ctx.params.get(param_key)
                 if p_val is not None and str(p_val).strip():
                     raw_path = str(p_val).strip()
             except Exception:
                 pass
         if not raw_path:
-            raw_path = ".algodesk/secrets.toml"
+            raw_path = default_rel
 
         p = Path(raw_path)
         if ".." in p.parts:
@@ -112,6 +136,23 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
         if not p.is_absolute():
             p = Path.cwd() / p
         return p
+
+    def _resolve_live_path(self) -> Path:
+        if self._cfg.live_path:
+            return self._resolve_path(
+                self._cfg.live_path, "runner.live_secrets_path", ".algodesk/secrets_live.toml"
+            )
+        raw_param: str | None = None
+        if self.ctx is not None and getattr(self.ctx, "params", None) is not None:
+            try:
+                p_val = self.ctx.params.get("runner.live_secrets_path")
+                if p_val is not None and str(p_val).strip():
+                    raw_param = str(p_val).strip()
+            except Exception:
+                pass
+        if self._cfg.path and (raw_param is None or raw_param == ".algodesk/secrets_live.toml"):
+            return self._path.with_name("secrets_live.toml")
+        return self._resolve_path(None, "runner.live_secrets_path", ".algodesk/secrets_live.toml")
 
     def _check_parent_security(self, parent: Path) -> None:
         if not parent.exists() and not parent.is_symlink():
@@ -139,14 +180,20 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
             )
         if hasattr(os, "getuid") and st_dir.st_uid != os.getuid():
             raise ConfigError(
-                what=f"Secrets directory '{parent}' is owned by uid {st_dir.st_uid}, expected {os.getuid()}",
+                what=(
+                    f"Secrets directory '{parent}' is owned by uid {st_dir.st_uid}, "
+                    f"expected {os.getuid()}"
+                ),
                 where=str(parent),
                 fix=f"Fix ownership on '{parent}' (chown {os.getuid()} {parent})",
             )
         if (st_dir.st_mode & 0o077) != 0:
             mode_oct = oct(st_dir.st_mode & 0o777)
             raise ConfigError(
-                what=f"Secrets directory '{parent}' has unsafe permissions {mode_oct} (readable/writable by group or others)",
+                what=(
+                    f"Secrets directory '{parent}' has unsafe permissions {mode_oct} "
+                    "(readable/writable by group or others)"
+                ),
                 where=str(parent),
                 fix=f"Run: chmod 700 {parent}",
             )
@@ -179,52 +226,60 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
             )
         if hasattr(os, "getuid") and st_file.st_uid != os.getuid():
             raise ConfigError(
-                what=f"Secrets file '{path}' is owned by uid {st_file.st_uid}, expected {os.getuid()}",
+                what=(
+                    f"Secrets file '{path}' is owned by uid {st_file.st_uid}, "
+                    f"expected {os.getuid()}"
+                ),
                 where=str(path),
                 fix=f"Fix ownership on '{path}' (chown {os.getuid()} {path})",
             )
         if (st_file.st_mode & 0o077) != 0:
             mode_oct = oct(st_file.st_mode & 0o777)
             raise ConfigError(
-                what=f"Secrets file '{path}' has unsafe permissions {mode_oct} (accessible by group or others)",
+                what=(
+                    f"Secrets file '{path}' has unsafe permissions {mode_oct} "
+                    "(accessible by group or others)"
+                ),
                 where=str(path),
                 fix=f"Run: chmod 600 {path}",
             )
         return True
 
-    def _load_store(self) -> dict[str, str]:
-        if not self._check_file_security(self._path):
+    def _load_store(self, path: Path | None = None) -> dict[str, str]:
+        target = path if path is not None else self._path
+        if not self._check_file_security(target):
             return {}
         try:
-            raw_bytes = self._path.read_bytes()
+            raw_bytes = target.read_bytes()
             parsed = tomllib.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
             raise ConfigError(
-                what=f"Corrupt or unreadable secrets file '{self._path}': {type(exc).__name__}",
-                where=str(self._path),
-                fix=f"Fix or recreate valid TOML in '{self._path}' with mode 600",
+                what=f"Corrupt or unreadable secrets file '{target}': {type(exc).__name__}",
+                where=str(target),
+                fix=f"Fix or recreate valid TOML in '{target}' with mode 600",
             ) from exc
 
         if not isinstance(parsed, dict):
             raise ConfigError(
-                what=f"Invalid secrets file structure in '{self._path}'",
-                where=str(self._path),
-                fix=f"Recreate '{self._path}' as a flat key = \"value\" TOML file",
+                what=f"Invalid secrets file structure in '{target}'",
+                where=str(target),
+                fix=f"Recreate '{target}' as a flat key = \"value\" TOML file",
             )
 
         out: dict[str, str] = {}
         for k, v in parsed.items():
             if not isinstance(v, str):
                 raise ConfigError(
-                    what=f"Invalid value type for secret '{k}' in '{self._path}' (expected string)",
-                    where=str(self._path),
-                    fix=f"Ensure all entries in '{self._path}' are string values",
+                    what=f"Invalid value type for secret '{k}' in '{target}' (expected string)",
+                    where=str(target),
+                    fix=f"Ensure all entries in '{target}' are string values",
                 )
             out[str(k)] = v
         return out
 
-    def _write_store(self, data: Mapping[str, str]) -> None:
-        parent = self._path.parent
+    def _write_store(self, data: Mapping[str, str], path: Path | None = None) -> None:
+        target = path if path is not None else self._path
+        parent = target.parent
         self._check_parent_security(parent)
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(parent, 0o700)
@@ -240,7 +295,7 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
             os.close(fd)
             fd = -1
             os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self._path)
+            os.replace(tmp_path, target)
         except Exception:
             if fd >= 0:
                 try:
@@ -260,15 +315,63 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
             except Exception:
                 pass
 
+    def _order_capable_names(self) -> frozenset[str]:
+        if self.ctx is not None and getattr(self.ctx, "params", None) is not None:
+            try:
+                raw = self.ctx.params.get("secrets.order_capable_names")
+                if raw is not None and str(raw).strip():
+                    return frozenset(n.strip() for n in str(raw).split(",") if n.strip())
+            except Exception:
+                pass
+        return _DEFAULT_ORDER_CAPABLE_NAMES
+
+    def _is_live_authorized(self) -> bool:
+        if self._cfg.allow_live_secrets:
+            return True
+        if self.ctx is not None and getattr(self.ctx, "mode", None) == Mode.LIVE:
+            return True
+        return False
+
+    def _refuse_live_secret(self, name: str, op: str) -> NoReturn:
+        mode_obj = getattr(self.ctx, "mode", None) if self.ctx is not None else None
+        mode_str = str(getattr(mode_obj, "value", mode_obj) or "unknown")
+        journal = getattr(self.ctx, "journal", None) if self.ctx is not None else None
+        if journal is not None and hasattr(journal, "append"):
+            try:
+                journal.append("secrets.refused", {"name": name, "op": op, "mode": mode_str})
+            except Exception:
+                pass
+        raise SafetyViolation(
+            what=(
+                f"Order-capable secret '{name}' is restricted to live mode (blocked in {mode_str})"
+            ),
+            where=f"FileSecretsPlugin.{op}",
+            fix=f"Run in live mode or use 'algodesk secrets set --store live {name}'",
+        )
+
+    def _target_for_name(self, name: str, op: str) -> tuple[Path, bool]:
+        """Return (store_path, is_live_store) after enforcing live-only access."""
+        is_order_capable = name in self._order_capable_names()
+        use_live = is_order_capable or self._cfg.store == "live"
+        if use_live and not self._is_live_authorized():
+            self._refuse_live_secret(name, op)
+        return (self._live_path if use_live else self._path), use_live
+
     def get(self, name: str) -> str:
         """Retrieve a secret value by name from the owner-only TOML store."""
         self.require("read")
-        store = self._load_store()
+        target, is_live = self._target_for_name(name, "get")
+        store = self._load_store(target)
         if name not in store:
+            fix_cmd = (
+                f"algodesk secrets set --store live {name}"
+                if is_live
+                else f"algodesk secrets set {name}"
+            )
             raise ConfigError(
-                what=f"Secret '{name}' not found in '{self._path}'",
+                what=f"Secret '{name}' not found in '{target}'",
                 where=f"secret:{name}",
-                fix=f"Store the secret using 'algodesk secrets set {name}'",
+                fix=f"Store the secret using '{fix_cmd}'",
             )
         val = store[name]
         self._register_scrubber(val)
@@ -283,21 +386,31 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
                 where="FileSecretsPlugin.set",
                 fix="Provide a valid secret name",
             )
-        store = self._load_store()
+        target, _ = self._target_for_name(name, "set")
+        store = self._load_store(target)
         store[name] = str(value)
-        self._write_store(store)
+        self._write_store(store, target)
         self._register_scrubber(str(value))
 
     def delete(self, name: str) -> None:
         """Delete a secret by name from the owner-only TOML store."""
         self.require("delete")
-        store = self._load_store()
+        target, _ = self._target_for_name(name, "delete")
+        store = self._load_store(target)
         if name in store:
             del store[name]
-            self._write_store(store)
+            self._write_store(store, target)
 
     def names(self) -> Sequence[str]:
         """Return sorted secret names stored in the file (values never returned)."""
         self.require("read")
-        store = self._load_store()
-        return sorted(store.keys())
+        if self._cfg.store == "live":
+            if not self._is_live_authorized():
+                self._refuse_live_secret("*", "names")
+            return sorted(self._load_store(self._live_path).keys())
+        order_capable = self._order_capable_names()
+        main_keys = {k for k in self._load_store(self._path).keys() if k not in order_capable}
+        if self._is_live_authorized():
+            live_keys = set(self._load_store(self._live_path).keys())
+            return sorted(main_keys | live_keys)
+        return sorted(main_keys)

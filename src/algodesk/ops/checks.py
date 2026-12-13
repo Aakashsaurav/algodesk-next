@@ -1263,7 +1263,19 @@ def _check_paper_credentials(runtime: Runtime) -> CheckResult:
             names = set(secrets.names())
         except Exception:
             names = set()
-    if _has_secret(secrets, names, "zerodha_access_token"):
+    has_main_tok = _has_secret(secrets, names, "zerodha_access_token")
+    if not has_main_tok and secrets is not None and hasattr(secrets, "path"):
+        main_p = getattr(secrets, "path", None)
+        if main_p is not None and Path(main_p).is_file():
+            try:
+                import tomllib
+
+                raw_keys = tomllib.loads(Path(main_p).read_text(encoding="utf-8"))
+                if isinstance(raw_keys, dict) and "zerodha_access_token" in raw_keys:
+                    has_main_tok = True
+            except Exception:
+                pass
+    if has_main_tok:
         if _is_zerodha_token_storage_explicit_day(getattr(runtime, "params", None)):
             return CheckResult(
                 ok=True,

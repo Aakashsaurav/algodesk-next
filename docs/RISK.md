@@ -92,6 +92,7 @@ Configured via `config/params/control.toml` (`control.enabled = true`, `control.
 - **Non-blocking**: Telegram delivery failures and poll timeouts never block order routing or strategy execution.
 - **Alerting & digest**: `warn`-level guards buffer into a periodic digest every `risk.digest_minutes` (`15 min`, `Proposed`); `block_entries` and `kill` transitions send immediately, rate-limited per `(rule, instrument)` by `risk.alert_cooldown_seconds` (`60 s`, `Proposed`).
 - **CLI-only**: Parameter loosening and clearing the kill-switch (`algodesk killswitch off`) are refused over Telegram.
+- **Live-only secrets store**: Order-capable credentials (`secrets.order_capable_names`: `zerodha_api_key`, `zerodha_api_secret`, `zerodha_access_token`, `zerodha_access_token_expires`) live in `.algodesk/secrets_live.toml` (`runner.live_secrets_path`) and are unreadable/unwritable/unlisted in `paper`, `shadow`, `backtest`, and `research` modes (`SafetyViolation` + `secrets.refused` journal event); `/login` payloads are redacted in `control.command` and ignored on replay.
 
 ## Known Limits
 

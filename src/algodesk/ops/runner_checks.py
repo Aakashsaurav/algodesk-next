@@ -79,9 +79,16 @@ def check_runner_profile(runtime: Runtime) -> CheckResult:
     )
 
 
-def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
-    """Verify secrets/file path and parent directory ownership, mode, and non-symlink."""
-    raw_path = str(_read_runner_param(runtime, "runner.secrets_path", ".algodesk/secrets.toml"))
+def _check_secrets_store_permissions(
+    runtime: Runtime,
+    *,
+    param_key: str,
+    default_rel: str,
+    label: str,
+    missing_msg: str,
+) -> CheckResult:
+    """Verify a secrets/file store path and parent directory ownership, mode, and non-symlink."""
+    raw_path = str(_read_runner_param(runtime, param_key, default_rel))
     p = Path(raw_path)
     if not p.is_absolute():
         p = runtime.root / p
@@ -96,14 +103,14 @@ def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
             return CheckResult(
                 ok=False,
                 severity=Severity.CRITICAL,
-                message=f"Cannot inspect secrets directory '{parent}': {exc}",
+                message=f"Cannot inspect {label.lower()} directory '{parent}': {exc}",
                 fix=f"Ensure '{parent}' exists with mode 700",
             )
         if stat.S_ISLNK(st_dir.st_mode):
             return CheckResult(
                 ok=False,
                 severity=Severity.CRITICAL,
-                message=f"Secrets directory '{parent}' must not be a symlink",
+                message=f"{label} directory '{parent}' must not be a symlink",
                 fix=f"Replace symlink '{parent}' with a real directory (chmod 700 {parent})",
             )
         if uid is not None and st_dir.st_uid != uid:
@@ -111,7 +118,7 @@ def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
                 ok=False,
                 severity=Severity.CRITICAL,
                 message=(
-                    f"Secrets directory '{parent}' owned by uid {st_dir.st_uid}, expected {uid}"
+                    f"{label} directory '{parent}' owned by uid {st_dir.st_uid}, expected {uid}"
                 ),
                 fix=f"Run: chown {uid} {parent}",
             )
@@ -120,7 +127,7 @@ def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
             return CheckResult(
                 ok=False,
                 severity=Severity.CRITICAL,
-                message=f"Secrets directory '{parent}' has unsafe mode {bad_dir_mode}",
+                message=f"{label} directory '{parent}' has unsafe mode {bad_dir_mode}",
                 fix=f"Run: chmod 700 {parent}",
             )
 
@@ -129,13 +136,13 @@ def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
     except FileNotFoundError:
         return CheckResult(
             ok=True,
-            message=f"Secrets file '{p}' not created yet (empty store)",
+            message=missing_msg.format(path=p),
         )
     except OSError as exc:
         return CheckResult(
             ok=False,
             severity=Severity.CRITICAL,
-            message=f"Cannot inspect secrets file '{p}': {exc}",
+            message=f"Cannot inspect {label.lower()} file '{p}': {exc}",
             fix=f"Ensure '{p}' is a regular file with mode 600",
         )
 
@@ -143,33 +150,55 @@ def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
         return CheckResult(
             ok=False,
             severity=Severity.CRITICAL,
-            message=f"Secrets file '{p}' must not be a symlink",
+            message=f"{label} file '{p}' must not be a symlink",
             fix=f"Remove symlink '{p}' and store secrets in a regular file",
         )
     if not stat.S_ISREG(st_file.st_mode):
         return CheckResult(
             ok=False,
             severity=Severity.CRITICAL,
-            message=f"Secrets path '{p}' is not a regular file",
+            message=f"{label} path '{p}' is not a regular file",
             fix=f"Remove '{p}' and create a regular file with chmod 600 {p}",
         )
     if uid is not None and st_file.st_uid != uid:
         return CheckResult(
             ok=False,
             severity=Severity.CRITICAL,
-            message=f"Secrets file '{p}' owned by uid {st_file.st_uid}, expected {uid}",
+            message=f"{label} file '{p}' owned by uid {st_file.st_uid}, expected {uid}",
             fix=f"Run: chown {uid} {p}",
         )
     if (st_file.st_mode & 0o077) != 0:
         return CheckResult(
             ok=False,
             severity=Severity.CRITICAL,
-            message=f"Secrets file '{p}' has unsafe mode {oct(st_file.st_mode & 0o777)}",
+            message=f"{label} file '{p}' has unsafe mode {oct(st_file.st_mode & 0o777)}",
             fix=f"Run: chmod 600 {p}",
         )
     return CheckResult(
         ok=True,
-        message=f"Secrets file '{p}' permissions (600) and ownership OK",
+        message=f"{label} file '{p}' present (mode 600, ownership OK)",
+    )
+
+
+def check_runner_secrets_permissions(runtime: Runtime) -> CheckResult:
+    """Verify secrets/file path and parent directory ownership, mode, and non-symlink."""
+    return _check_secrets_store_permissions(
+        runtime,
+        param_key="runner.secrets_path",
+        default_rel=".algodesk/secrets.toml",
+        label="Secrets",
+        missing_msg="Secrets file '{path}' not created yet (empty store)",
+    )
+
+
+def check_runner_live_secrets(runtime: Runtime) -> CheckResult:
+    """Report live-only secrets store presence and permissions (never any value)."""
+    return _check_secrets_store_permissions(
+        runtime,
+        param_key="runner.live_secrets_path",
+        default_rel=".algodesk/secrets_live.toml",
+        label="Live secrets",
+        missing_msg="Live secrets file '{path}' absent (not configured)",
     )
 
 
@@ -337,6 +366,11 @@ def build_runner_checks(runtime: Runtime) -> list[DoctorCheck]:
             id="runner.secrets_permissions",
             severity=C,
             run=lambda: check_runner_secrets_permissions(runtime),
+        ),
+        DoctorCheck(
+            id="runner.live_secrets",
+            severity=C,
+            run=lambda: check_runner_live_secrets(runtime),
         ),
         DoctorCheck(id="runner.swap", severity=W, run=lambda: check_runner_swap(runtime)),
         DoctorCheck(id="runner.disk", severity=W, run=lambda: check_runner_disk(runtime)),

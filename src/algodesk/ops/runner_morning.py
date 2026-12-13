@@ -156,14 +156,19 @@ def resolve_ops_secrets(rt: Runtime, run_cfg: Any | None = None) -> Any:
     if not p_name:
         p_name = "file" if getattr(eff, "profile", None) == "runner" else "keychain"
     s_cfg = dict(getattr(getattr(cfg, "secrets", None), "config", {}) or {})
-    if p_name == "file" and "path" not in s_cfg:
-        raw_p = Path(str(_read_param(rt, "runner.secrets_path", ".algodesk/secrets.toml")))
-        if not raw_p.is_absolute():
-            raw_p = rt.root / raw_p
-        s_cfg["path"] = str(raw_p)
+    run_mode = str(getattr(getattr(cfg, "run", None), "mode", "research") or "research").lower()
+    ctx_mode = Mode.LIVE if run_mode == "live" else Mode.RESEARCH
+    if p_name == "file":
+        if "path" not in s_cfg:
+            raw_p = Path(str(_read_param(rt, "runner.secrets_path", ".algodesk/secrets.toml")))
+            if not raw_p.is_absolute():
+                raw_p = rt.root / raw_p
+            s_cfg["path"] = str(raw_p)
+        if run_mode == "live":
+            s_cfg["allow_live_secrets"] = True
     try:
         ctx = build_context(
-            Mode.RESEARCH,
+            ctx_mode,
             run_id="ops_secrets",
             params=rt.params,
             scrubber=getattr(rt, "scrubber", None),
@@ -387,6 +392,7 @@ def run_morning(
     notify_fn: Callable[[str, str, str], None] | None = None,
     prepare_fn: Callable[[], None] | None = None,
     run_fn: Callable[[str], int] | None = None,
+    zerodha_login_fn: Callable[[float], int] | None = None,
     echo_fn: Callable[[str], None] = print,
 ) -> MorningResult:
     """Run unattended morning startup: calendar check, prepare, readiness wait, crash-loop guard."""
@@ -508,6 +514,8 @@ def run_morning(
     latest_start_utc = _parse_ist_hhmm(latest_start_str, today_ist)
     wait_alert_sent = False
     last_alert_utc: datetime | None = None
+    run_mode = str(getattr(getattr(eff.run, "run", None), "mode", "paper") or "paper").lower()
+    zerodha_login_attempted = False
 
     while True:
         cur_utc = now_fn()
@@ -570,6 +578,59 @@ def run_morning(
                 exit_code=0,
                 message=msg,
             )
+
+        if (
+            run_mode == "live"
+            and not zerodha_login_attempted
+            and "zerodha access token" in ready_reason.lower()
+        ):
+            zerodha_login_attempted = True
+            rem_min = max(0.1, (latest_start_utc - cur_utc).total_seconds() / 60.0)
+            if zerodha_login_fn is not None:
+                zerodha_login_fn(rem_min)
+                continue
+            has_tg = any(
+                getattr(n, "plugin", "") == "telegram"
+                for n in (getattr(eff.run, "notifiers", []) or [])
+            )
+            if has_tg:
+                from algodesk.ops.login_ceremony import (
+                    LoginCeremony,
+                    load_zerodha_auth_flow,
+                    run_standalone_zerodha_login,
+                )
+
+                l_ctx = build_context(
+                    Mode.LIVE,
+                    run_id=f"morning_zlogin_{resolved_run}",
+                    params=rt.params,
+                    secrets=secrets,
+                    scrubber=getattr(rt, "scrubber", None),
+                )
+                auth_flow, parse_fn, mask_fn = load_zerodha_auth_flow(rt, l_ctx)
+                tg_notif = rt.plugins.create(PluginKind.NOTIFIER, "telegram", config={}, ctx=l_ctx)
+                chat_id = _resolve_secret_safe(secrets, "telegram_chat_id") or ""
+                if chat_id:
+                    ceremony = LoginCeremony(
+                        auth_flow=auth_flow,
+                        parse_manual_fn=parse_fn,
+                        params=rt.params,
+                        notifier=tg_notif,
+                        scrubber=getattr(rt, "scrubber", None),
+                        mask_client_id_fn=mask_fn,
+                    )
+                    try:
+                        run_standalone_zerodha_login(
+                            ceremony,
+                            tg_notif,
+                            allowed_chat_id=chat_id,
+                            timeout_minutes=rem_min,
+                            now_fn=now_fn,
+                        )
+                    finally:
+                        if hasattr(tg_notif, "close"):
+                            tg_notif.close()
+                    continue
 
         if cur_utc >= wait_until_utc:
             if not wait_alert_sent:

@@ -4,7 +4,7 @@ Owner: Aakash · Version: 1.7 · Date: 12 December 2026
 
 ## Summary
 
-Milestones M0–M6 are complete; M7-1..M7-4b, M7-3 (`runner` profile, `secrets/file`, `ALGODESK_PROFILE`, `instruments find`, `universe.expiry`, runner sync/probe, non-interactive wrapper, pull preflight, honest probe overhead, unattended `runner morning`, Healthchecks `runner heartbeat`, systemd units, `runner status`) are done. Next: server soak, M7-2.
+Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets/file`, `secrets_live.toml`, Zerodha Telegram login, runner sync/probe, `runner morning`, `runner heartbeat`, systemd units) are done. Next: server soak and M7-2 drill.
 
 ## Milestones
 
@@ -23,10 +23,11 @@ Milestones M0–M6 are complete; M7-1..M7-4b, M7-3 (`runner` profile, `secrets/f
 
 - **Paper/Replay & Equivalence**: 25–26 Nov paper vs replay equal `True`; M5 failure session replays equal `True` (`tests/core/failure/test_replay_and_proofs.py`).
 - **M5 failure-injection suite**: `tests/core/failure/` passes (M5-5 quiet guards, Risk block, Telegram digest, operator `STOPPED`, ADR-108).
-- **M6 Zerodha & shadow suite**: `tests/core/translators/`, `tests/core/venues/`, `tests/core/oms/`, `tests/core/engine/test_m6_3_session_drills.py`, `tests/core/engine/test_m6_4_shadow_probe.py`, `tests/core/data/test_m6_6_zerodha_map_fetch.py` pass with `MockTransport` (zero network calls); 8 Dec read-only probe (`results/probe_20261208_140231.json`) verified 0 parse problems across orders, trades, positions, 22 holdings, margins, and `/instruments` HTTP 200.
+- **M6 Zerodha & shadow suite**: `translators`, `venues`, `oms`, `tests/core/engine/test_m6_3_session_drills.py`, `tests/core/engine/test_m6_4_shadow_probe.py`, `tests/core/data/test_m6_6_zerodha_map_fetch.py` pass with `MockTransport`; 8 Dec read-only probe (`results/probe_20261208_140231.json`) verified 0 parse problems across orders, trades, positions, holdings, margins, and `/instruments`.
 - **Rotation baseline (`rotation_1d_bt`, `swing` 15% halt)**: drawdown halt 2025-03-07 at 16.03%, net 353,623.78, 21 round trips, OOS net -57,762.30.
 - **Backtest & guards**: 100x250 1d 18–20 s; 19 Nov calibration median 1.86 bps; NSE `stale_exchange`/`feed_delay_p95` 4 s, MCX 235 s (`Proposed`).
-- **M7-1..M7-1c**: `secrets/file`, `runner` profile + `ALGODESK_PROFILE`, `runner init`, runner doctor checks, `SIGTERM` parity, Linux gating, tracked fixtures, `instruments.tick_diff`, secrets-store scan skip, `instruments find`, `universe.expiry` (ADR-116..118).
+- **M7-1..M7-1c**: `secrets/file`, `runner` profile, `runner init`, runner doctor checks, `SIGTERM` parity, Linux gating, `instruments.tick_diff`, scan skip, `instruments find`, `universe.expiry` (ADR-116..118).
+- **M7-2**: `secrets_live.toml` live-only store + `--store live`, `LoginCeremony` + `runner login zerodha` + `ControlService` `/login` routing/redaction, probe umask/profile fix (ADR-122).
 
 ## Known Limits
 

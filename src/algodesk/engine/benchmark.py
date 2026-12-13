@@ -5,6 +5,7 @@ from __future__ import annotations
 import cProfile
 import io
 import math
+import os
 import pstats
 import shutil
 import tempfile
@@ -230,42 +231,47 @@ def _run_benchmark_once(
     _write_bench_config(cfg_file, symbols, sessions, timeframe)
     bench_name = f"bench_{len(symbols)}x{len(sessions)}"
 
-    with open_runtime(project_dir, run=bench_name, ensure=True) as rt:
-        runner = SessionRunner(
-            runtime=rt,
-            run_config=rt.effective.run,
-            mode=Mode.BACKTEST,
-            quiet=False,
-        )
-        runner._data_service = ds
-        import asyncio
+    prev_profile = os.environ.pop("ALGODESK_PROFILE", None)
+    try:
+        with open_runtime(project_dir, run=bench_name, ensure=True) as rt:
+            runner = SessionRunner(
+                runtime=rt,
+                run_config=rt.effective.run,
+                mode=Mode.BACKTEST,
+                quiet=False,
+            )
+            runner._data_service = ds
+            import asyncio
 
-        tracemalloc.start()
-        prof = cProfile.Profile() if with_profile else None
-        t0 = time.perf_counter()
-        if prof:
-            prof.enable()
-        try:
-            asyncio.run(runner.run())
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
-        if prof:
-            prof.disable()
-        t1 = time.perf_counter()
-        _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+            tracemalloc.start()
+            prof = cProfile.Profile() if with_profile else None
+            t0 = time.perf_counter()
+            if prof:
+                prof.enable()
+            try:
+                asyncio.run(runner.run())
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                pass
+            if prof:
+                prof.disable()
+            t1 = time.perf_counter()
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
 
-        elapsed = max(0.001, t1 - t0)
-        actual_bars = getattr(runner, "_bars_closed", 0)
-        is_stopped = bool(
-            getattr(runner, "_interrupted", False)
-            or getattr(runner, "_user_interrupted", False)
-            or getattr(runner, "_stop_reason", "") in ("interrupt", "benchmark_timeout")
-        )
-        bars_processed = actual_bars if (is_stopped and actual_bars > 0) else total_bars
-        peak_mb = peak_bytes / (1024 * 1024)
-        manifest.close()
-        return bars_processed, elapsed, peak_mb, prof
+            elapsed = max(0.001, t1 - t0)
+            actual_bars = getattr(runner, "_bars_closed", 0)
+            is_stopped = bool(
+                getattr(runner, "_interrupted", False)
+                or getattr(runner, "_user_interrupted", False)
+                or getattr(runner, "_stop_reason", "") in ("interrupt", "benchmark_timeout")
+            )
+            bars_processed = actual_bars if (is_stopped and actual_bars > 0) else total_bars
+            peak_mb = peak_bytes / (1024 * 1024)
+            manifest.close()
+            return bars_processed, elapsed, peak_mb, prof
+    finally:
+        if prev_profile is not None:
+            os.environ["ALGODESK_PROFILE"] = prev_profile
 
 
 def run_benchmark_measurement(
@@ -287,7 +293,8 @@ def run_benchmark_measurement(
         (project_dir / "data").mkdir(parents=True, exist_ok=True)
         (project_dir / "logs").mkdir(parents=True, exist_ok=True)
         (project_dir / "results").mkdir(parents=True, exist_ok=True)
-        (project_dir / ".algodesk").mkdir(parents=True, exist_ok=True)
+        (project_dir / ".algodesk").mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(project_dir / ".algodesk", 0o700)
         conf_json = root_dir / ".algodesk" / "conformance.json"
         if conf_json.is_file():
             shutil.copyfile(conf_json, project_dir / ".algodesk" / "conformance.json")

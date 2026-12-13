@@ -12,7 +12,28 @@ class FileSecretsConfig(BaseModel):
 
     path: str | None = Field(
         default=None,
-        description="Optional path to TOML secrets file (defaults to runner.secrets_path or .algodesk/secrets.toml)",
+        description=(
+            "Optional path to TOML secrets file (defaults to runner.secrets_path "
+            "or .algodesk/secrets.toml)"
+        ),
+    )
+    live_path: str | None = Field(
+        default=None,
+        description=(
+            "Optional path to live-only TOML secrets file (defaults to "
+            "runner.live_secrets_path or .algodesk/secrets_live.toml)"
+        ),
+    )
+    allow_live_secrets: bool = Field(
+        default=False,
+        description=(
+            "Explicit flag granting access to live-only secrets "
+            "(e.g. login ceremony or CLI --store live)"
+        ),
+    )
+    store: str = Field(
+        default="main",
+        description="Target store for CLI operations: 'main' or 'live'",
     )
 
 

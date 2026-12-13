@@ -167,3 +167,45 @@ scope = "global"
 tighten = "down"
 description = "Proposed: maximum age in seconds of latest tick.stats/proc.stats event for healthy heartbeat"
 owner = "ops"
+
+[[param]]
+name = "runner.live_secrets_path"
+type = "str"
+default = ".algodesk/secrets_live.toml"
+scope = "global"
+tighten = "none"
+description = "Proposed: relative path inside project root for the live-only secrets/file TOML store"
+owner = "ops"
+
+[[param]]
+name = "secrets.order_capable_names"
+type = "str"
+default = "zerodha_api_key,zerodha_api_secret,zerodha_access_token,zerodha_access_token_expires"
+scope = "global"
+tighten = "none"
+description = "Proposed: comma-separated secret names restricted to the live-only secrets store"
+owner = "ops"
+
+[[param]]
+name = "runner.login_cooldown_seconds"
+type = "int"
+default = 10
+min = 0
+max = 300
+unit = "s"
+scope = "global"
+tighten = "up"
+description = "Proposed: minimum spacing in seconds between Telegram /login zerodha attempts"
+owner = "ops"
+
+[[param]]
+name = "runner.login_link_ttl_minutes"
+type = "int"
+default = 10
+min = 1
+max = 60
+unit = "min"
+scope = "global"
+tighten = "down"
+description = "Proposed: lifetime in minutes of a pending Telegram /login zerodha state/link"
+owner = "ops"

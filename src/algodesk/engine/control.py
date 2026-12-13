@@ -45,6 +45,7 @@ class ControlService:
         confirm_seconds: int | None = None,
         max_commands_per_minute: int | None = None,
         scrubber: Scrubber | Any | None = None,
+        handlers: Mapping[str, Callable[[list[str], datetime], str]] | None = None,
     ) -> None:
         self._allowed_chat_id = str(allowed_chat_id)
         self._mode = mode
@@ -67,6 +68,13 @@ class ControlService:
         self._cmd_times: deque[datetime] = deque()
         self._pending_confirm: PendingConfirm | None = None
         self._last_rate_notice: datetime | None = None
+        self._handlers: dict[str, Callable[[list[str], datetime], str]] = {
+            k.lower(): v for k, v in (handlers or {}).items()
+        }
+
+    def register_handler(self, verb: str, handler: Callable[[list[str], datetime], str]) -> None:
+        """Register an external command handler (e.g. '/login')."""
+        self._handlers[verb.lower()] = handler
 
     def _param_int(self, name: str, fallback: int) -> int:
         if self._params is None:
@@ -105,9 +113,13 @@ class ControlService:
 
     def apply_recorded(self, payload: Mapping[str, Any], now: datetime) -> str | None:
         """Apply a previously journaled control.command during deterministic replay."""
+        cmd_name = str(payload.get("command", "")).strip().lower()
         raw_text = payload.get("text")
+        if cmd_name == "/login" or (
+            isinstance(raw_text, str) and raw_text.lstrip().lower().startswith("/login")
+        ):
+            return None
         if not isinstance(raw_text, str) or not raw_text.strip():
-            cmd_name = str(payload.get("command", "")).strip()
             raw_args = payload.get("arguments") or []
             args_str = " ".join(str(a) for a in raw_args)
             raw_text = f"{cmd_name} {args_str}".strip()
@@ -167,17 +179,21 @@ class ControlService:
             res = self._cmd_param(args, cmd.update_id)
             if res == self._help_line():
                 return res
+        elif verb in self._handlers:
+            res = self._handlers[verb](args, now)
         else:
             return self._help_line()
 
+        j_args = ["<redacted>"] if verb == "/login" and args else self._mask_args(args)
+        j_text = "/login zerodha <redacted>" if verb == "/login" else self._scrub(cmd.text)
         self._append_journal(
             "control.command",
             {
                 "seq": self._seq_fn(),
                 "update_id": cmd.update_id,
                 "command": verb,
-                "arguments": self._mask_args(args),
-                "text": self._scrub(cmd.text),
+                "arguments": j_args,
+                "text": j_text,
                 "result": self._scrub(res),
                 "ts": now.isoformat(),
             },
@@ -326,7 +342,7 @@ class ControlService:
     def _help_line() -> str:
         return (
             "Commands: /status /positions /report /pause [s] /resume [s] "
-            "/flatten [inst] /confirm /killswitch on /param show|set"
+            "/flatten [inst] /confirm /killswitch on /param show|set /login"
         )
 
     def _scrub(self, text: str) -> str:
