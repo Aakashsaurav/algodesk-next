@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -28,6 +29,11 @@ from .client import TelegramClient, scrub_telegram_token
 from .config_schema import TelegramNotifierConfig
 
 logger = logging.getLogger("algodesk.plugins.notifiers.telegram")
+
+
+def html_bold(text: str) -> str:
+    """Wrap text in Telegram HTML <b>...</b> after escaping dynamic content."""
+    return f"<b>{html.escape(str(text), quote=False)}</b>"
 
 
 class TelegramNotifierPlugin(PluginBase):
@@ -96,10 +102,32 @@ class TelegramNotifierPlugin(PluginBase):
                 ),
                 timeout_seconds=float(self._param("telegram.timeout_seconds", 10.0)),
                 http_transport=self._transport,
+                on_failure=self._record_alert_failed,
             )
         except Exception as exc:
             logger.debug("Could not initialize TelegramClient: %s", exc)
             self._client = None
+
+    def _scrub_text(self, text: str) -> str:
+        out = str(text)
+        token = self._client._bot_token if self._client is not None else ""
+        out = scrub_telegram_token(out, token)
+        scrubber = getattr(self.ctx, "scrubber", None)
+        if scrubber is not None and hasattr(scrubber, "scrub"):
+            try:
+                out = str(scrubber.scrub(out))
+            except Exception:
+                pass
+        return out
+
+    def _record_alert_failed(self, reason: str) -> None:
+        safe_reason = self._scrub_text(reason)
+        journal = getattr(self.ctx, "journal", None)
+        if journal is not None and hasattr(journal, "append"):
+            try:
+                journal.append("alert.failed", {"reason": safe_reason})
+            except Exception:
+                pass
 
     def send(self, message: Message) -> None:
         """Enqueue message for delivery. Never raises or blocks."""
@@ -113,7 +141,22 @@ class TelegramNotifierPlugin(PluginBase):
             formatted = self._format_message(message)
             self._client.enqueue(formatted)
         except Exception as exc:
-            logger.warning("Telegram send failed safely: %s", exc)
+            logger.warning("Telegram send failed safely: %s", self._scrub_text(str(exc)))
+
+    def send_sync(self, message: Message) -> tuple[bool, str | None]:
+        """Synchronously deliver a message, returning (ok, scrubbed_error). Never raises."""
+        try:
+            if self._client is None and not self._client_init_attempted:
+                self._init_client()
+            if self._client is None:
+                return False, "Telegram client not configured"
+            formatted = self._format_message(message)
+            ok, err = self._client.send_direct_with_reason(formatted)
+            return ok, (self._scrub_text(err) if err else None)
+        except Exception as exc:
+            safe_exc = self._scrub_text(str(exc))
+            logger.warning("Telegram send_sync failed safely: %s", safe_exc)
+            return False, safe_exc
 
     def stop_polling(self) -> None:
         """Signal the inbound command poller to stop cleanly."""
@@ -305,8 +348,13 @@ class TelegramNotifierPlugin(PluginBase):
         elif msg.severity.lower() == "warning":
             icon = "⚠️"
 
-        title = f"{icon} <b>{msg.title}</b>\n" if msg.title else ""
-        return f"{title}{msg.text}"
+        safe_title = self._scrub_text(msg.title) if msg.title else ""
+        safe_text = self._scrub_text(msg.text)
+        if self._cfg.parse_mode.upper() == "HTML":
+            title = f"{icon} {html_bold(safe_title)}\n" if safe_title else ""
+            return f"{title}{html.escape(safe_text, quote=False)}"
+        title = f"{icon} {safe_title}\n" if safe_title else ""
+        return f"{title}{safe_text}"
 
     def doctor_checks(self) -> Sequence[DoctorCheck]:
         return (

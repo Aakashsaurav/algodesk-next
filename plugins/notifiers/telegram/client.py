@@ -8,6 +8,7 @@ import random
 import re
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -41,6 +42,7 @@ class TelegramClient:
         circuit_breaker_reset_seconds: float | None = None,
         timeout_seconds: float | None = None,
         http_transport: httpx.BaseTransport | None = None,
+        on_failure: Callable[[str], None] | None = None,
     ) -> None:
         self._bot_token = bot_token
         self._chat_id = chat_id
@@ -62,6 +64,7 @@ class TelegramClient:
         )
         self._timeout_s = timeout_seconds if timeout_seconds is not None else 10.0
         self._transport = http_transport
+        self._on_failure = on_failure
         q_size = queue_max_size if queue_max_size is not None else 1000
         self._queue: queue.Queue[str] = queue.Queue(maxsize=max(1, q_size))
         self._stop_event = threading.Event()
@@ -129,42 +132,71 @@ class TelegramClient:
             self._stop_event.wait(timeout=self._min_interval_s - elapsed)
         self._last_send_mono = time.monotonic()
 
-    def _send_request(self, text: str) -> tuple[int, bool]:
+    def _notify_failure(self, reason: str) -> None:
+        if self._on_failure is not None:
+            try:
+                self._on_failure(scrub_telegram_token(reason, self._bot_token))
+            except Exception:
+                pass
+
+    def _send_request(self, text: str, *, use_parse_mode: bool = True) -> tuple[int, bool, str]:
         url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"
-        payload = {
+        payload: dict[str, Any] = {
             "chat_id": self._chat_id,
             "text": text,
-            "parse_mode": self._parse_mode,
         }
+        if use_parse_mode and self._parse_mode:
+            payload["parse_mode"] = self._parse_mode
         with httpx.Client(transport=self._transport, timeout=self._timeout_s) as client:
             resp = client.post(url, json=payload)
             if resp.status_code == 200:
-                return 200, True
-            logger.warning(
-                "Telegram API error %d: %s",
-                resp.status_code,
-                scrub_telegram_token(resp.text, self._bot_token),
-            )
-            return resp.status_code, False
+                return 200, True, ""
+            err_body = scrub_telegram_token(resp.text, self._bot_token)
+            logger.warning("Telegram API error %d: %s", resp.status_code, err_body)
+            return resp.status_code, False, f"HTTP {resp.status_code}: {err_body}"
 
     def send_direct(self, text: str) -> bool:
         """Synchronously send message via Bot API endpoint."""
-        _, ok = self._send_request(text)
+        ok, _ = self.send_direct_with_reason(text)
         return ok
 
+    def send_direct_with_reason(self, text: str) -> tuple[bool, str | None]:
+        """Synchronously send message with 400 entity fallback, returning (ok, error_reason)."""
+        return self._send_with_retries_detail(text)
+
     def _send_with_retries(self, text: str) -> bool:
+        ok, _ = self._send_with_retries_detail(text)
+        return ok
+
+    def _send_with_retries_detail(self, text: str) -> tuple[bool, str | None]:
+        last_err: str | None = None
         for attempt in range(self._retry_max_attempts):
             try:
-                status_code, ok = self._send_request(text)
+                status_code, ok, err_detail = self._send_request(text, use_parse_mode=True)
                 if ok:
-                    return True
+                    return True, None
+                last_err = err_detail
+                if (
+                    status_code == 400
+                    and self._parse_mode
+                    and "can't parse entities" in err_detail.lower()
+                ):
+                    fb_status, fb_ok, fb_err = self._send_request(text, use_parse_mode=False)
+                    if fb_ok:
+                        return True, None
+                    last_err = fb_err or err_detail
+                    self._notify_failure(last_err)
+                    return False, last_err
                 if status_code in (400, 401, 403, 404):
-                    return False
+                    self._notify_failure(last_err)
+                    return False, last_err
             except Exception as exc:
+                safe_exc = scrub_telegram_token(str(exc), self._bot_token)
+                last_err = f"{type(exc).__name__}: {safe_exc}"
                 logger.warning(
                     "Telegram send attempt %d failed: %s",
                     attempt + 1,
-                    scrub_telegram_token(str(exc), self._bot_token),
+                    safe_exc,
                 )
 
             if attempt < self._retry_max_attempts - 1:
@@ -172,8 +204,11 @@ class TelegramClient:
                     0.0, self._retry_jitter_s
                 )
                 if self._stop_event.wait(timeout=backoff):
-                    return False
-        return False
+                    self._notify_failure(last_err or "Telegram send stopped")
+                    return False, last_err or "Telegram send stopped"
+        final_err = last_err or "Telegram send failed"
+        self._notify_failure(final_err)
+        return False, final_err
 
     def get_updates(self, offset: int | None = None) -> list[dict[str, Any]]:
         """Fetch bot updates to inspect incoming commands (for telegram setup)."""

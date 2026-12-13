@@ -85,10 +85,10 @@ def _setup_probe_env(
         secrets_data or {"zerodha_api_key": "k_test_key", "zerodha_api_secret": "s_test_secret"}
     )
     monkeypatch.setattr(
-        "algodesk.cli.zerodha._resolve_secrets_provider", lambda rt, run=None: secrets
+        "algodesk.cli.zerodha._resolve_secrets_provider", lambda rt, run=None, **_: secrets
     )
     monkeypatch.setattr(
-        "algodesk.cli.login_feed._resolve_secrets_provider", lambda rt, run=None: secrets
+        "algodesk.cli.login_feed._resolve_secrets_provider", lambda rt, run=None, **_: secrets
     )
 
     threads: list[threading.Thread] = []

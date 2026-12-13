@@ -67,6 +67,8 @@ def _resolve_secrets_provider(
     *,
     store: str = "main",
     allow_live_secrets: bool = False,
+    operator_tool: str | None = None,
+    journal: Any = None,
 ) -> Any:
     if store not in ("main", "live"):
         raise typer.BadParameter("Store must be 'main' or 'live'")
@@ -96,7 +98,11 @@ def _resolve_secrets_provider(
 
     cfg: dict[str, Any] = {}
     if p_name == "file":
-        cfg = {"store": store, "allow_live_secrets": allow_live_secrets or store == "live"}
+        cfg = {
+            "store": store,
+            "allow_live_secrets": allow_live_secrets or store == "live",
+            "operator_tool": operator_tool,
+        }
     elif store == "live":
         from algodesk.api.errors import ConfigError
 
@@ -108,7 +114,12 @@ def _resolve_secrets_provider(
             fix="Use '--provider file' or set ALGODESK_PROFILE=runner",
         )
 
-    p_ctx = build_context(Mode.RESEARCH, run_id="secrets_cli", params=getattr(rt, "params", None))
+    p_ctx = build_context(
+        Mode.RESEARCH,
+        run_id="secrets_cli",
+        params=getattr(rt, "params", None),
+        journal=journal,
+    )
     return rt.plugins.create("secrets", p_name, config=cfg, ctx=p_ctx)
 
 

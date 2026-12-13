@@ -82,6 +82,10 @@ ALLOWED_NON_PARAM_NAMES = {
     "login.attempt": "Journal event type for Zerodha Telegram login attempts",
     "runner.live_secrets": "Doctor check ID for live-only secrets store permissions",
     "secrets.refused": "Journal event type for blocked non-live access to order-capable secrets",
+    "secrets.operator_access": (
+        "Journal event type for allow-listed operator CLI access to live secrets"
+    ),
+    "alert.failed": "Journal event type when Telegram alert delivery fails",
     "secrets_live.toml": "Live-only secrets store filename",
     "bar.timer_close": "Journal event type for timer-driven bar close",
     "proc.stats": "Journal event type for process stats",

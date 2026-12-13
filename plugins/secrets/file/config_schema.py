@@ -31,6 +31,13 @@ class FileSecretsConfig(BaseModel):
             "(e.g. login ceremony or CLI --store live)"
         ),
     )
+    operator_tool: str | None = Field(
+        default=None,
+        description=(
+            "Explicit allow-listed operator CLI command name granting live-store access "
+            "outside live mode"
+        ),
+    )
     store: str = Field(
         default="main",
         description="Target store for CLI operations: 'main' or 'live'",

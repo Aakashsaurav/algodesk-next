@@ -354,7 +354,9 @@ def instruments_zerodha_map_cmd(
         is_json = json_out or bool(getattr(ctx.obj, "json", False))
 
         if fetch:
-            sec_prov = _resolve_secrets_provider(rt, run=run)
+            sec_prov = _resolve_secrets_provider(
+                rt, run=run, operator_tool="instruments zerodha-map --fetch"
+            )
             p_ctx = build_context(
                 Mode.RESEARCH, run_id="zerodha_map_fetch", params=rt.params, secrets=sec_prov
             )

@@ -1571,11 +1571,16 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
         if missing_or_stale:
             first_k, first_n, _ = missing_or_stale[0]
             names_str = ", ".join(f"{k}/{n} ({st})" for k, n, st in missing_or_stale)
+            fix_cmd = (
+                f"bash scripts/runner_exec.sh plugins test --all --run {run_name}"
+                if active_profile == "runner"
+                else f"algodesk plugins test {first_k} {first_n}"
+            )
             return CheckResult(
                 ok=False,
                 severity=Severity.CRITICAL,
                 message=f"Plugin conformance missing or stale for: {names_str}",
-                fix=f"algodesk plugins test {first_k} {first_n}",
+                fix=fix_cmd,
             )
         return CheckResult(
             ok=True,

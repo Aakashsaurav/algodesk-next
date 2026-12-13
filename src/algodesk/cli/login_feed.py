@@ -158,7 +158,7 @@ def login_zerodha(
     """Authenticate with Zerodha Kite Connect v3 via loopback capture or manual URL."""
     try:
         with _open_rt(ctx, ensure=False) as rt:
-            sec_prov = _resolve_secrets_provider(rt, run=run)
+            sec_prov = _resolve_secrets_provider(rt, run=run, operator_tool="login zerodha")
             p_ctx = build_context(
                 Mode.RESEARCH, run_id="login_zerodha", params=rt.params, secrets=sec_prov
             )
@@ -252,7 +252,7 @@ def login_status(
 ) -> None:
     """Show authentication status and token validity for configured brokers."""
     with _open_rt(ctx, ensure=False) as rt:
-        sec_prov = _resolve_secrets_provider(rt, run=run)
+        sec_prov = _resolve_secrets_provider(rt, run=run, operator_tool="login status")
         p_ctx = build_context(
             Mode.RESEARCH, run_id="login_status", params=rt.params, secrets=sec_prov
         )
@@ -298,10 +298,20 @@ def login_status(
             rows.append(["upstox", "oauth", "no", "-", "-", "-"])
 
         # Zerodha Kite v3 token check (never prints token)
+        z_keys_status = "keys: missing"
+        z_tok_status = "not stored"
+        try:
+            k_val = resolve_secret_ref("secret:zerodha_api_key", p_ctx.secrets)
+            s_val = resolve_secret_ref("secret:zerodha_api_secret", p_ctx.secrets)
+            if k_val and str(k_val).strip() and s_val and str(s_val).strip():
+                z_keys_status = "keys: stored in live store"
+        except Exception:
+            pass
         try:
             z_auth, _ = _load_zerodha_auth_flow(rt, p_ctx)
             z_valid, z_sess = z_auth.is_stored_session_valid_locally()
             if z_sess is not None:
+                z_tok_status = "valid" if z_valid else "expired"
                 z_exp = (
                     z_sess.expires_at.astimezone(ZoneInfo("Asia/Kolkata")).strftime(
                         "%Y-%m-%d %H:%M IST"
@@ -315,7 +325,7 @@ def login_status(
                         "zerodha",
                         "kite_v3",
                         "yes",
-                        "valid" if z_valid else "expired",
+                        z_tok_status,
                         z_exp,
                         masked_uid,
                     ]
@@ -326,6 +336,7 @@ def login_status(
             rows.append(["zerodha", "kite_v3", "no", "-", "-", "-"])
 
     typer.echo(format_table(headers, rows))
+    typer.echo(f"Zerodha: {z_keys_status}, token: {z_tok_status}")
 
 
 def _format_event_line(event: Any, depth: bool) -> list[str]:

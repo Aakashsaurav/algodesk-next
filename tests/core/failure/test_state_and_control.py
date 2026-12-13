@@ -424,8 +424,10 @@ def test_param_set_loosening_refused_and_tighten_allowed(
         "Updated risk.conservative.daily_loss_limit_pct: 1.5 -> 1.0" in c_p["result"]
         for c_p in cmds
     )
+    import html
+
     assert any("Refused" in txt for txt in tg.all_texts())
-    assert any("1.5 -> 1.0" in txt for txt in tg.all_texts())
+    assert any("1.5 -> 1.0" in html.unescape(txt) for txt in tg.all_texts())
 
 
 def test_killswitch_cannot_be_cleared_from_telegram(

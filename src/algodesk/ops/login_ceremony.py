@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import signal
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -338,25 +339,44 @@ async def run_standalone_zerodha_login_async(
     timeout_minutes: float | None = None,
     force: bool = False,
     now_fn: Callable[[], datetime] | None = None,
+    echo_fn: Callable[[str], None] | None = None,
 ) -> int:
     """Run a standalone Telegram poll loop for Zerodha login commands only."""
     clock = now_fn or (lambda: datetime.now(UTC))
+    echo = echo_fn or print
     eff_timeout_min = (
         float(timeout_minutes)
         if timeout_minutes is not None
         else float(ceremony._param_int("runner.login_link_ttl_minutes", 10))
     )
     start_msg = ceremony.start(force=force)
-    notifier.send(Message(title="Zerodha Login", text=start_msg, severity="INFO"))
+    login_msg = Message(title="Zerodha Login", text=start_msg, severity="INFO")
+
+    if hasattr(notifier, "send_sync") and callable(notifier.send_sync):
+        ok, err_reason = notifier.send_sync(login_msg)
+        if not ok:
+            scrubbed = ceremony._scrub(err_reason or "unknown Telegram delivery error")
+            echo(f"ERROR: Failed to send Zerodha login message via Telegram: {scrubbed}")
+            echo(
+                "FIX: Verify telegram_bot_token, telegram_chat_id, and connectivity "
+                "(run: algodesk telegram test)"
+            )
+            return 1
+    else:
+        notifier.send(login_msg)
 
     if ceremony.state == LoginCeremonyState.DONE:
         return 0
     if ceremony.state == LoginCeremonyState.FAILED:
         return 1
 
+    echo(f"Login link sent; waiting up to {eff_timeout_min:g}m for Telegram /login zerodha...")
+
     deadline = clock() + timedelta(minutes=eff_timeout_min)
     last_update_id: int | None = None
     exit_code = 1
+    cancelled_sig: int | None = None
+    stop_event = asyncio.Event()
 
     async def _poll() -> None:
         nonlocal last_update_id, exit_code
@@ -368,7 +388,10 @@ async def run_standalone_zerodha_login_async(
             if not parts or parts[0].lower() != "/login":
                 continue
             reply = ceremony.handle_command(parts[1:], cmd.ts)
-            notifier.send(Message(text=reply, severity="INFO"))
+            if hasattr(notifier, "send_sync") and callable(notifier.send_sync):
+                notifier.send_sync(Message(text=reply, severity="INFO"))
+            else:
+                notifier.send(Message(text=reply, severity="INFO"))
             if ceremony.state == LoginCeremonyState.DONE:
                 exit_code = 0
                 if hasattr(notifier, "stop_polling"):
@@ -379,16 +402,68 @@ async def run_standalone_zerodha_login_async(
                     notifier.stop_polling()
                 break
 
+    loop = asyncio.get_running_loop()
+    installed_signals: list[int] = []
+
+    def _on_signal(sig_num: int) -> None:
+        nonlocal cancelled_sig
+        if cancelled_sig is None:
+            cancelled_sig = sig_num
+        if hasattr(notifier, "stop_polling"):
+            try:
+                notifier.stop_polling()
+            except Exception:
+                pass
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _on_signal, int(sig))
+            installed_signals.append(int(sig))
+        except (NotImplementedError, ValueError, RuntimeError):
+            pass
+
     remaining_s = max(0.05, eff_timeout_min * 60.0)
+    poll_task = asyncio.create_task(_poll())
+    stop_task = asyncio.create_task(stop_event.wait())
     try:
-        await asyncio.wait_for(_poll(), timeout=remaining_s)
-    except TimeoutError:
-        exit_code = 1
+        done, pending = await asyncio.wait(
+            {poll_task, stop_task},
+            timeout=remaining_s,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if stop_task in done and cancelled_sig is not None:
+            exit_code = 130 if cancelled_sig == int(signal.SIGINT) else 0
+        elif not done:
+            # Timeout expired
+            exit_code = 1
+            if hasattr(notifier, "stop_polling"):
+                notifier.stop_polling()
+        else:
+            # poll_task finished normally; propagate any unexpected error
+            if poll_task in done and not poll_task.cancelled():
+                poll_task.result()
+        for t in pending:
+            t.cancel()
+    except asyncio.CancelledError:
+        if cancelled_sig is None:
+            cancelled_sig = int(signal.SIGINT)
+        exit_code = 130 if cancelled_sig == int(signal.SIGINT) else 0
         if hasattr(notifier, "stop_polling"):
             notifier.stop_polling()
+        for t in (poll_task, stop_task):
+            if not t.done():
+                t.cancel()
     finally:
+        for sig_num in installed_signals:
+            try:
+                loop.remove_signal_handler(signal.Signals(sig_num))
+            except Exception:
+                pass
         if last_update_id is not None:
             _confirm_telegram_offset(notifier, last_update_id + 1)
+        if cancelled_sig is not None:
+            echo("login cancelled")
 
     return exit_code
 
@@ -401,15 +476,21 @@ def run_standalone_zerodha_login(
     timeout_minutes: float | None = None,
     force: bool = False,
     now_fn: Callable[[], datetime] | None = None,
+    echo_fn: Callable[[str], None] | None = None,
 ) -> int:
     """Synchronous wrapper around run_standalone_zerodha_login_async."""
-    return asyncio.run(
-        run_standalone_zerodha_login_async(
-            ceremony,
-            notifier,
-            allowed_chat_id=allowed_chat_id,
-            timeout_minutes=timeout_minutes,
-            force=force,
-            now_fn=now_fn,
+    try:
+        return asyncio.run(
+            run_standalone_zerodha_login_async(
+                ceremony,
+                notifier,
+                allowed_chat_id=allowed_chat_id,
+                timeout_minutes=timeout_minutes,
+                force=force,
+                now_fn=now_fn,
+                echo_fn=echo_fn,
+            )
         )
-    )
+    except KeyboardInterrupt:
+        (echo_fn or print)("login cancelled")
+        return 130

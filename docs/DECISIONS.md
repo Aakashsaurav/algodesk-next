@@ -660,6 +660,16 @@ ADR-072 not used (numbering gap).
   3. Temporary projects in `measure_pipeline_overhead` and `run_benchmark_measurement` `chmod` `.algodesk` to `0700` and clear `ALGODESK_PROFILE` for the in-process run; `runner probe` removes the synthetic `bar_close_delay_p95_ms` cadence artifact and labels `platform_p95_ms` as offline replay overhead.
 - **Consequences:** Paper/shadow processes cannot touch order-capable credentials even when stored on the server; daily Zerodha login works remotely via Telegram with full redaction; `runner probe --overhead` runs cleanly under umask `002`.
 
+## ADR-123: Telegram HTML escaping, login fail-fast, operator_tool allow-list, and runner conformance clarity (M7-2b)
+- **Status:** Accepted (2026-12-13)
+- **Context:** The first real server Zerodha login drill exposed four operational gaps: (1) Telegram rejected `/login` messages containing `<redirect_url_or_request_token>` with HTTP 400 `"can't parse entities"` because `TelegramNotifierPlugin` did not HTML-escape dynamic text; (2) `runner login zerodha` entered its polling loop even after Telegram delivery failed and did not handle `SIGINT`/`SIGTERM` cleanly; (3) CLI operator tools (`login zerodha`, `login status`, `zerodha probe`, `instruments zerodha-map --fetch`) were blocked from reading `secrets_live.toml` outside live mode; (4) stale plugin conformance after `git pull` lacked a runner-specific fix hint.
+- **Decision:**
+  1. `TelegramNotifierPlugin` HTML-escapes all dynamic title and body text (`html.escape(..., quote=False)`) and scrubs secrets/tokens before formatting; intentional `<b>` markup comes only from `html_bold()`. On HTTP 400 `"can't parse entities"`, `TelegramClient` resends once without `parse_mode`; if both fail (or on permanent 4xx/exhausted retries), it journals `alert.failed` with the scrubbed reason only (no token, no message body).
+  2. `run_standalone_zerodha_login_async` delivers the login message synchronously (`send_sync`), prints a scrubbed `ERROR:` + `FIX:` and exits `1` immediately on failure without waiting, prints `"waiting"` only after HTTP delivery succeeds, and handles `SIGINT`/`SIGTERM` within 2s by confirming the Telegram `getUpdates` offset, printing `"login cancelled"`, and exiting `130` (`SIGINT`) or `0` (`SIGTERM`).
+  3. `FileSecretsConfig` adds `operator_tool: str | None`, passed exclusively by the explicit allow-listed CLI functions (`runner login zerodha`, `login zerodha`, `login status`, `zerodha probe`, `instruments zerodha-map --fetch`) — never by env vars, run configs, or trading/research commands — and journals `secrets.operator_access` (command and secret name only). `login status` displays Zerodha `keys: stored in live store` / `keys: missing` and token validity.
+  4. On `profile == "runner"`, `plugins.conformance` doctor/prepare errors suggest `bash scripts/runner_exec.sh plugins test --all --run <run>`, and `runner status` reports `conformance: current` or `conformance: stale (N plugins)`.
+- **Consequences:** All platform Telegram alerts and login messages survive arbitrary `<`, `>`, `&` characters; failed sends fail fast; operator tools work safely with audit journaling while trading/research processes remain locked out of `secrets_live.toml`.
+
 
 
 

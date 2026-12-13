@@ -326,11 +326,27 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
         return _DEFAULT_ORDER_CAPABLE_NAMES
 
     def _is_live_authorized(self) -> bool:
-        if self._cfg.allow_live_secrets:
+        if self._cfg.allow_live_secrets or bool(self._cfg.operator_tool):
             return True
         if self.ctx is not None and getattr(self.ctx, "mode", None) == Mode.LIVE:
             return True
         return False
+
+    def _journal_operator_access(self, name: str, op: str) -> None:
+        if not self._cfg.operator_tool:
+            return
+        mode_obj = getattr(self.ctx, "mode", None) if self.ctx is not None else None
+        if mode_obj == Mode.LIVE:
+            return
+        journal = getattr(self.ctx, "journal", None) if self.ctx is not None else None
+        if journal is not None and hasattr(journal, "append"):
+            try:
+                journal.append(
+                    "secrets.operator_access",
+                    {"command": self._cfg.operator_tool, "name": name, "op": op},
+                )
+            except Exception:
+                pass
 
     def _refuse_live_secret(self, name: str, op: str) -> NoReturn:
         mode_obj = getattr(self.ctx, "mode", None) if self.ctx is not None else None
@@ -355,6 +371,8 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
         use_live = is_order_capable or self._cfg.store == "live"
         if use_live and not self._is_live_authorized():
             self._refuse_live_secret(name, op)
+        if use_live:
+            self._journal_operator_access(name, op)
         return (self._live_path if use_live else self._path), use_live
 
     def get(self, name: str) -> str:
@@ -407,10 +425,12 @@ class FileSecretsPlugin(PluginBase, SecretsProvider):
         if self._cfg.store == "live":
             if not self._is_live_authorized():
                 self._refuse_live_secret("*", "names")
+            self._journal_operator_access("*", "names")
             return sorted(self._load_store(self._live_path).keys())
         order_capable = self._order_capable_names()
         main_keys = {k for k in self._load_store(self._path).keys() if k not in order_capable}
         if self._is_live_authorized():
+            self._journal_operator_access("*", "names")
             live_keys = set(self._load_store(self._live_path).keys())
             return sorted(main_keys | live_keys)
         return sorted(main_keys)

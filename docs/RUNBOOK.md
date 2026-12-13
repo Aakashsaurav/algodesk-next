@@ -286,19 +286,30 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - Healthchecks `Down` (missed ping): `algodesk-heartbeat.timer` stopped, host is offline, or `network-online` failed.
 
 ## Runner: Zerodha daily login from the phone
+- **After every `git pull` on SERVER**:
+  - `SERVER`: `git pull && uv sync`
+  - `SERVER`: `bash scripts/runner_exec.sh plugins test --all --run demo_shadow > ~/pt.log 2>&1; tail -12 ~/pt.log` (after every git pull run `plugins test --all` so plugin conformance records stay current)
 - **One-time live store setup (SERVER)**:
   - `SERVER`: `bash scripts/runner_exec.sh secrets set --store live zerodha_api_key` (typed at the prompt only)
   - `SERVER`: `bash scripts/runner_exec.sh secrets set --store live zerodha_api_secret` (typed at the prompt only)
   - `SERVER`: `bash scripts/runner_exec.sh doctor > ~/doc_live.log 2>&1; tail -14 ~/doc_live.log` (expect 0 critical; `runner.live_secrets` reports present, mode 600)
   - `SERVER`: `bash scripts/runner_exec.sh run demo_shadow --prepare > ~/prep_live.log 2>&1; tail -6 ~/prep_live.log` (paper/shadow still passes with live store populated)
-- **Daily login / drill (SERVER + PHONE)**:
-  - `SERVER`: `bash scripts/runner_exec.sh param set zerodha.token_storage day --reason "M7-2 login drill"` (default is `none`; enable `day` only when storing today's token)
+- **Daily login / drill (MAC + SERVER + PHONE)**:
+  - `MAC`: `uv run algodesk telegram test` (verify normal alerts arrive on the phone)
+  - `SERVER`: `bash scripts/runner_exec.sh login status` (must show `Zerodha: keys: stored in live store`)
+  - `SERVER`: `bash scripts/runner_exec.sh param set zerodha.token_storage day --reason "M7-2b login drill"` (default is `none`; enable `day` only when storing today's token)
   - `SERVER`: `bash scripts/runner_exec.sh runner login zerodha --timeout-minutes 10`
   - `PHONE`: Open the Kite login link sent by the Telegram bot, complete 2FA (the `127.0.0.1` redirect page will not load), copy the full address from the browser bar, and send `/login zerodha <address>` to the bot. If you paste a wrong address or code, send `/login zerodha` to restart cleanly (or `/login cancel` to abort, `/login status` to check expiry). Delete chat messages containing redirect URLs afterwards.
-  - `SERVER`: `bash scripts/runner_exec.sh login status` and `bash scripts/runner_exec.sh zerodha probe > ~/zprobe.log 2>&1; tail -12 ~/zprobe.log`
+  - `SERVER`: `bash scripts/runner_exec.sh login status` and `bash scripts/runner_exec.sh zerodha probe > ~/zprobe.log 2>&1; tail -12 ~/zprobe.log` (read-only GETs)
 - **Switch back / revoke (SERVER)**:
   - `SERVER`: `bash scripts/runner_exec.sh param set zerodha.token_storage none --reason "drill finished"`
   - `SERVER`: `bash scripts/runner_exec.sh login zerodha --check-only --revoke`
+- **What each error means**:
+  - `Plugin conformance missing or stale for: ...`: plugin code changed after `git pull`; run `bash scripts/runner_exec.sh plugins test --all --run <run>`.
+  - `Failed to send Zerodha login message via Telegram` (exits 1 immediately): check `telegram_bot_token` / `telegram_chat_id` and run `algodesk telegram test`.
+  - `login cancelled` (exit 130 on Ctrl-C, 0 on SIGTERM): Telegram update offset was confirmed so the next poller will not replay old `/login` messages.
+  - `Order-capable secret '...' is restricted to live mode`: a non-allow-listed command (e.g. `run`, `replay`, `backtest`) tried to read `secrets_live.toml`; this is blocked by design.
+  - `zerodha.token_storage is 'none'`: run `bash scripts/runner_exec.sh param set zerodha.token_storage day --reason "..."` before storing a daily token.
 
 
 

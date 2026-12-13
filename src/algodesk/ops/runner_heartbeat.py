@@ -442,6 +442,17 @@ def collect_runner_status(
     except Exception:
         pass
 
+    stale_plugins = 0
+    try:
+        for p_info in rt.plugins.list():
+            if (
+                rt.plugins.conformance_status(p_info.manifest.kind, p_info.manifest.name)
+                != "current"
+            ):
+                stale_plugins += 1
+    except Exception:
+        pass
+
     return {
         "units": unit_states,
         "last_session": last_session,
@@ -451,6 +462,7 @@ def collect_runner_status(
         "memory_available_mb": mem_avail_mb,
         "swap_used_mb": swap_used_mb,
         "disk_free_gb": disk_free_gb,
+        "conformance": {"current": stale_plugins == 0, "stale_count": stale_plugins},
     }
 
 
@@ -490,4 +502,8 @@ def format_runner_status(status: dict[str, Any]) -> str:
     sw_s = f"{sw_u} MB" if sw_u is not None else "unavailable"
     d_s = f"{d_free:.1f} GB" if d_free is not None else "unavailable"
     lines.append(f"Resources: memory_available={mem_s} | swap_used={sw_s} | disk_free={d_s}")
+    conf = status.get("conformance", {})
+    stale_n = int(conf.get("stale_count", 0))
+    conf_msg = "conformance: current" if stale_n == 0 else f"conformance: stale ({stale_n} plugins)"
+    lines.append(conf_msg)
     return "\n".join(lines)

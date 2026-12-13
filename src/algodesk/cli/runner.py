@@ -560,7 +560,7 @@ def runner_login_zerodha_cmd(
     )
 
     with _open_rt(ctx, ensure=False) as rt:
-        sec_prov = _resolve_secrets_provider(rt, run=run, allow_live_secrets=True)
+        sec_prov = _resolve_secrets_provider(rt, run=run, operator_tool="runner login zerodha")
         scrubber = getattr(rt, "scrubber", None)
         p_ctx = build_context(
             Mode.RESEARCH,
@@ -603,6 +603,7 @@ def runner_login_zerodha_cmd(
                 allowed_chat_id=str(chat_id).strip(),
                 timeout_minutes=timeout_minutes,
                 force=force,
+                echo_fn=typer.echo,
             )
         finally:
             if hasattr(notifier, "close"):

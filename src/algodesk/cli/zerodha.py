@@ -78,7 +78,7 @@ def zerodha_probe_cmd(
     try:
         is_json = json_out or bool(getattr(ctx.obj, "json", False))
         with _open_rt(ctx, ensure=False) as rt:
-            sec_prov = _resolve_secrets_provider(rt, run=run)
+            sec_prov = _resolve_secrets_provider(rt, run=run, operator_tool="zerodha probe")
             p_ctx = build_context(
                 Mode.RESEARCH, run_id="zerodha_probe", params=rt.params, secrets=sec_prov
             )
