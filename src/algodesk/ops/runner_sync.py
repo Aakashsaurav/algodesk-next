@@ -455,6 +455,11 @@ def _verify_inbox_entries(
     return bad, verified
 
 
+def _ssh_cmd(ssh_host: str, remote_cmd: str) -> list[str]:
+    """Build non-interactive SSH command with BatchMode=yes."""
+    return ["ssh", "-o", "BatchMode=yes", ssh_host, remote_cmd]
+
+
 def _run_rsync_files(
     runner: CommandRunner,
     ssh_host: str,
@@ -469,6 +474,8 @@ def _run_rsync_files(
         "rsync",
         "-avz",
         "--partial",
+        "-e",
+        "ssh -o BatchMode=yes",
         "--files-from=-",
         f"{ssh_host}:{remote_dir.rstrip('/')}/",
         f"{inbox_host_dir.as_posix().rstrip('/')}/",
@@ -536,9 +543,19 @@ def build_remote_exec_command(
 
 
 def _classify_ssh_failure(ssh_host: str, res: CommandResult, default_fix: str) -> str:
-    if res.returncode == 255:
-        return f"check `ssh {ssh_host}` works and the host key is known"
     stderr_l = res.stderr.lower()
+    if res.returncode == 255:
+        if (
+            "permission denied" in stderr_l
+            or "publickey" in stderr_l
+            or "passphrase" in stderr_l
+            or "batchmode" in stderr_l
+        ):
+            return (
+                "MAC: ssh-add --apple-use-keychain ~/.ssh/algodesk_runner "
+                "(enter the passphrase once)"
+            )
+        return f"check `ssh {ssh_host}` works and the host key is known"
     if res.returncode == 127 or "uv: command not found" in stderr_l or "uv not found" in stderr_l:
         return "uv not found on this machine; install uv as in docs/RUNBOOK.md"
     return default_fix
@@ -562,7 +579,7 @@ def preflight_runner_pull(
         default_fix: str,
         ok_detail: Callable[[CommandResult], str],
     ) -> bool:
-        res = cmd_runner(["ssh", ssh_host, remote_cmd], None)
+        res = cmd_runner(_ssh_cmd(ssh_host, remote_cmd), None)
         if res.returncode != 0:
             err = res.stderr.strip() or f"exit {res.returncode}"
             fix = _classify_ssh_failure(ssh_host, res, default_fix)
@@ -570,6 +587,14 @@ def preflight_runner_pull(
             return False
         checks.append(PreflightCheckResult(name=name, ok=True, detail=ok_detail(res)))
         return True
+
+    if not _run_step(
+        "ssh key usable",
+        "true",
+        "MAC: ssh-add --apple-use-keychain ~/.ssh/algodesk_runner (enter the passphrase once)",
+        lambda _r: "agent key ok",
+    ):
+        return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
 
     if not _run_step(
         "ssh reachable",
@@ -612,7 +637,7 @@ def preflight_runner_pull(
         return PreflightSummary(ssh_host, remote_dir, remote_script, tuple(checks))
 
     mf_cmd = build_remote_exec_command(remote_dir, remote_script, ["runner", "manifest", "--json"])
-    mf_res = cmd_runner(["ssh", ssh_host, mf_cmd], None)
+    mf_res = cmd_runner(_ssh_cmd(ssh_host, mf_cmd), None)
     if mf_res.returncode != 0:
         err = mf_res.stderr.strip() or f"exit {mf_res.returncode}"
         fix = _classify_ssh_failure(
@@ -695,7 +720,7 @@ def pull_from_runner(
     if since is not None:
         args.extend(["--since", since.isoformat()])
     remote_cmd = build_remote_exec_command(remote_dir, remote_script, args)
-    ssh_res = cmd_runner(["ssh", ssh_host, remote_cmd], None)
+    ssh_res = cmd_runner(_ssh_cmd(ssh_host, remote_cmd), None)
     if ssh_res.returncode != 0:
         raise DataError(
             what=(

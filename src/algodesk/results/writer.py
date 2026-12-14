@@ -141,8 +141,20 @@ class ResultsWriter:
             self._write_orders_csv(orders, trades)
             self._write_rebalances_csv(rebalances or ())
 
-        # 2. Enrich metrics for backtest
+        # 2. Enrich metrics and normalize session tick window fields
         enriched_metrics = dict(metrics)
+        summary_dict = dict(summary_info)
+        manifest_dict = dict(manifest_info)
+        session_text_out = session_text
+        if mode not in ("backtest", "replay"):
+            enriched_metrics, summary_dict, manifest_dict, session_text_out = (
+                self._normalize_session_report_fields(
+                    enriched_metrics,
+                    summary_dict,
+                    manifest_dict,
+                    session_text_out,
+                )
+            )
         mcx_trades = [
             t
             for t in trades
@@ -160,7 +172,7 @@ class ResultsWriter:
                 trades=trades,
                 round_trips=round_trips,
                 equity_points=equity_points,
-                summary_info=summary_info,
+                summary_info=summary_dict,
                 registry_snapshot=registry_snapshot,
             )
             if mcx_unmodelled:
@@ -170,7 +182,6 @@ class ResultsWriter:
         readiness_data = self._read_readiness_json()
 
         # 4. Manifest and Result Hash
-        manifest_dict = dict(manifest_info)
         self._last_manifest = manifest_dict
         if is_backtest:
             self._update_backtest_manifest(
@@ -183,14 +194,14 @@ class ResultsWriter:
             )
 
         # 5. Write artifacts
-        self._write_summary(summary_info, enriched_metrics, readiness_data, registry_snapshot)
+        self._write_summary(summary_dict, enriched_metrics, readiness_data, registry_snapshot)
         self._write_metrics(enriched_metrics)
         self._write_trades_csv(trades)
         self._write_equity_csv(equity_points)
         self._write_text_file("config.effective.txt", effective_config_text)
         self._write_json_file("registry.snapshot.json", registry_snapshot)
         self._write_json_file("manifest.json", manifest_dict)
-        self._write_session_md(session_text, summary_info, enriched_metrics)
+        self._write_session_md(session_text_out, summary_dict, enriched_metrics)
 
         try:
             from algodesk.results.index import index_finalized_run
@@ -200,6 +211,205 @@ class ResultsWriter:
             logger.warning("Failed to update results index for %s: %s", self.run_id, exc)
 
         return self.run_dir
+
+    def _resolve_run_start_utc(
+        self,
+        metrics: Mapping[str, Any],
+        summary_info: Mapping[str, Any],
+    ) -> datetime | None:
+        """Resolve run start UTC from metrics, journal.db, or run_id."""
+        import re
+
+        for raw in (metrics.get("run_start_utc"), summary_info.get("run_start_utc")):
+            if raw:
+                dt = self._parse_ts(raw)
+                if dt is not None:
+                    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+        root = self.results_dir.parent
+        for db_name in ("journal.db", "journal_replay.db"):
+            db_path = root / "data" / "state" / db_name
+            if db_path.is_file():
+                try:
+                    from algodesk.journal.store import JournalReader
+
+                    with JournalReader(db_path) as reader:
+                        for r in reader.runs():
+                            if str(r.get("run_id")) == self.run_id and r.get("started_utc"):
+                                dt = self._parse_ts(r["started_utc"])
+                                if dt is not None:
+                                    return (
+                                        dt.replace(tzinfo=UTC)
+                                        if dt.tzinfo is None
+                                        else dt.astimezone(UTC)
+                                    )
+                except Exception:
+                    pass
+
+        m_match = re.search(r"(\d{8}_\d{6})", self.run_id)
+        if m_match:
+            try:
+                return datetime.strptime(m_match.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
+            except ValueError:
+                pass
+
+        for raw in (metrics.get("first_tick_recv_utc"), metrics.get("first_tick_utc")):
+            if raw:
+                dt = self._parse_ts(raw)
+                if dt is not None:
+                    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return None
+
+    def _market_window_for_instrument(
+        self,
+        instrument: str,
+        run_date_ist: Any,
+        ist_tz: Any,
+    ) -> tuple[datetime, datetime]:
+        """Return (open_utc, close_utc) on run_date_ist for an instrument's exchange."""
+        exch = instrument.split(":", 1)[0].upper() if ":" in instrument else "NSE"
+        y, m, d = run_date_ist.year, run_date_ist.month, run_date_ist.day
+        if exch == "MCX":
+            o_dt = datetime(y, m, d, 9, 0, tzinfo=ist_tz)
+            c_dt = datetime(y, m, d, 23, 30, tzinfo=ist_tz)
+        else:
+            o_dt = datetime(y, m, d, 9, 15, tzinfo=ist_tz)
+            c_dt = datetime(y, m, d, 15, 30, tzinfo=ist_tz)
+        return o_dt.astimezone(UTC), c_dt.astimezone(UTC)
+
+    def _collect_filtered_session_ticks(
+        self,
+        manifest_dict: Mapping[str, Any],
+        run_start_utc: datetime,
+    ) -> list[datetime]:
+        """Read recorded dataset ticks >= run_start_utc and inside market session windows."""
+        from zoneinfo import ZoneInfo
+
+        datasets = manifest_dict.get("datasets") or []
+        if not isinstance(datasets, list) or not datasets:
+            return []
+
+        ist_tz = ZoneInfo("Asia/Kolkata")
+        run_date_ist = run_start_utc.astimezone(ist_tz).date()
+        root = self.results_dir.parent
+
+        try:
+            import pyarrow.parquet as pq
+        except Exception:
+            return []
+
+        valid_exch_ts: list[datetime] = []
+        for ds in datasets:
+            ds_path = Path(str(ds))
+            if not ds_path.is_absolute():
+                ds_path = root / ds_path
+            if not ds_path.is_file():
+                continue
+            try:
+                schema_names = set(pq.read_schema(ds_path).names)
+                cols = [
+                    c
+                    for c in ("exch_ts", "recv_ts", "instrument", "session_id")
+                    if c in schema_names
+                ]
+                if "exch_ts" not in cols:
+                    continue
+                tbl = pq.read_table(ds_path, columns=cols)
+                data = tbl.to_pydict()
+                exch_list = data.get("exch_ts", [])
+                recv_list = data.get("recv_ts")
+                inst_list = data.get("instrument")
+                sess_list = data.get("session_id")
+                for idx, raw_exch in enumerate(exch_list):
+                    if sess_list is not None and sess_list[idx] not in (None, self.run_id):
+                        continue
+                    exch_dt = self._parse_ts(raw_exch)
+                    if exch_dt is None:
+                        continue
+                    exch_utc = (
+                        exch_dt.replace(tzinfo=UTC)
+                        if exch_dt.tzinfo is None
+                        else exch_dt.astimezone(UTC)
+                    )
+                    recv_dt = self._parse_ts(recv_list[idx]) if recv_list is not None else exch_utc
+                    recv_utc = (
+                        recv_dt.replace(tzinfo=UTC)
+                        if (recv_dt is not None and recv_dt.tzinfo is None)
+                        else (recv_dt.astimezone(UTC) if recv_dt is not None else exch_utc)
+                    )
+                    if recv_utc < run_start_utc:
+                        continue
+                    inst = str(inst_list[idx]) if inst_list is not None else "NSE"
+                    win_start, win_end = self._market_window_for_instrument(
+                        inst, run_date_ist, ist_tz
+                    )
+                    if win_start <= exch_utc <= win_end:
+                        valid_exch_ts.append(exch_utc)
+            except Exception:
+                continue
+        return valid_exch_ts
+
+    def _normalize_session_report_fields(
+        self,
+        metrics: dict[str, Any],
+        summary_info: dict[str, Any],
+        manifest_dict: dict[str, Any],
+        session_text: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str | None]:
+        """Recompute first/last tick, coverage, and run type from in-session ticks >= run_start."""
+        from zoneinfo import ZoneInfo
+
+        run_start_utc = self._resolve_run_start_utc(metrics, summary_info)
+        if run_start_utc is None:
+            return metrics, summary_info, manifest_dict, session_text
+
+        if "run_start_utc" not in metrics or metrics["run_start_utc"] is None:
+            metrics["run_start_utc"] = run_start_utc.isoformat()
+
+        valid_ticks = self._collect_filtered_session_ticks(manifest_dict, run_start_utc)
+        if not valid_ticks:
+            return metrics, summary_info, manifest_dict, session_text
+
+        ist_tz = ZoneInfo("Asia/Kolkata")
+        first_ts = min(valid_ticks)
+        last_ts = max(valid_ticks)
+        first_ist_str = format_ist(first_ts)
+        last_ist_str = format_ist(last_ts)
+
+        metrics["first_tick_utc"] = first_ts.isoformat()
+        metrics["last_tick_utc"] = last_ts.isoformat()
+        metrics["first_tick_ist"] = first_ist_str
+        metrics["last_tick_ist"] = last_ist_str
+        manifest_dict["first_tick_utc"] = first_ts.isoformat()
+        manifest_dict["last_tick_utc"] = last_ts.isoformat()
+
+        run_start_ist = run_start_utc.astimezone(ist_tz)
+        f_ist = first_ts.astimezone(ist_tz)
+        l_ist = last_ts.astimezone(ist_tz)
+        session_open = f_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+        session_close = f_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+
+        is_partial = run_start_ist > session_open
+        cov_end = min(session_close, l_ist)
+        cov_start = max(session_open, f_ist)
+        covered_sec = max(0.0, (cov_end - cov_start).total_seconds())
+        coverage_pct = min(100.0, max(0.0, (covered_sec / 22500.0) * 100.0))
+
+        metrics["session_coverage_pct"] = round(coverage_pct, 2)
+        metrics["is_partial"] = is_partial
+        summary_info["is_partial"] = is_partial
+
+        if not is_partial:
+            for d in (metrics, summary_info, manifest_dict):
+                v = d.get("verdict")
+                if isinstance(v, str) and v.endswith(" (partial)"):
+                    d["verdict"] = v[: -len(" (partial)")]
+            if session_text:
+                session_text = session_text.replace(" (partial)", "").replace(
+                    "Run Type: partial (started after session open)\n", ""
+                )
+
+        return metrics, summary_info, manifest_dict, session_text
 
     def _read_readiness_json(self) -> dict[str, Any] | None:
         """Read readiness.json from run directory if present."""

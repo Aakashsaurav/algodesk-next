@@ -221,3 +221,15 @@ scope = "global"
 tighten = "none"
 description = "Proposed: interval in seconds between stdout keepalive status lines during runner login wait"
 owner = "ops"
+
+[[param]]
+name = "runner.backup_max_age_hours"
+type = "int"
+default = 36
+min = 1
+max = 720
+unit = "h"
+scope = "global"
+tighten = "down"
+description = "Proposed: maximum age in hours of latest backup before runner status warns"
+owner = "ops"

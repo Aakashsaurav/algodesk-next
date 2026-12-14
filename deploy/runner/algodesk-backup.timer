@@ -1,0 +1,10 @@
+[Unit]
+Description=AlgoDesk Next nightly database backup timer (16:30 IST)
+
+[Timer]
+OnCalendar=*-*-* 11:00:00 UTC
+Persistent=true
+Unit=algodesk-backup.service
+
+[Install]
+WantedBy=timers.target

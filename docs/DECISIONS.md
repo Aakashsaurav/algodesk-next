@@ -679,6 +679,16 @@ ADR-072 not used (numbering gap).
   3. Handle `SIGHUP` alongside `SIGTERM` in `run_standalone_zerodha_login_async`: stop within 2s, confirm the Telegram `getUpdates` offset, print `"login cancelled (terminal closed)"` if stdout is a TTY, and exit `0` (`SIGINT` still exits `130`).
 - **Consequences:** Telegram and manual CLI login links carry the real `api_key` while all secrets, tokens, logs, journal rows, and unrelated alerts remain masked; SSH-driven login waits stay alive and exit cleanly if the terminal closes.
 
+## ADR-125: Runner heartbeat post-close handling, status hygiene, report tick filtering, SSH BatchMode, and backup timer (M7-5)
+- **Status:** Accepted (2026-12-14)
+- **Context:** The first unattended runner day (14 Dec) exposed six operational issues: (1) `runner heartbeat` pinged `/fail` after the 15:34 IST close because `demo_shadow` includes an MCX symbol whose market window stays open until night; (2) `runner status` checked conformance across all 19 repo plugins instead of the 9 plugins in `demo_shadow`; (3) `metrics.json` and `results_index` used a stale Friday night MCX snapshot tick for `first_tick_*`, `session_coverage_pct`, `is_partial`, and `DATE`; (4) `results compare` did not explain expected order/risk differences caused by Mac sleep (`suspended_events > 0`); (5) `runner pull` prompted for the SSH key passphrase four times without `BatchMode`; (6) systemd unit drift had no warning and database backups were manual.
+- **Decision:**
+  1. `run_heartbeat` inspects the newest run's `run.end` event / final status for today (`idle (session ended)` on normal close, `ended: FAIL` on abnormal close — both OK pings since Telegram already alerts) and bounds the active window by the run's `stop_time` plus `runner.heartbeat_open_grace_seconds`.
+  2. `collect_runner_status` shares `check_run_plugins_conformance` with `ops/checks.py`, reports `Running session` from the read-only journal, warns when `/etc/systemd/system` units differ from `deploy/runner`, and warns when `Last backup` exceeds `runner.backup_max_age_hours` (Proposed `36`).
+  3. `ResultsWriter` normalizes `first_tick_*`, `last_tick_*`, `session_coverage_pct`, and `is_partial` from recorded ticks received at or after `run_start_utc` inside market session windows without altering `result_hash` or removing `metrics.json` keys; `ResultsIndex` uses `run_start_*` / `run_id` date for `start_date`. `compare_runs` appends an explanatory note when `suspended_events > 0` and the first difference is an order or risk decision near a suspension window.
+  4. `runner_sync` passes `BatchMode=yes` on all `ssh` and `rsync` calls and adds `"ssh key usable"` as the first `runner pull --check` row. `deploy/runner/algodesk-backup.{service,timer}` runs `runner backup-db` daily at `11:00:00 UTC` (`16:30 IST`), and `docs/RUNNER.md` documents daily operations and recovery.
+- **Consequences:** Heartbeat, status, reports, compare diagnostics, SSH preflight, and nightly backups reflect actual unattended runner state without touching `engine/**` internals.
+
 
 
 

@@ -1359,6 +1359,26 @@ def build_core_checks(runtime: Runtime) -> list[DoctorCheck]:
     return checks
 
 
+def check_run_plugins_conformance(
+    runtime: Runtime,
+    run_name: str,
+) -> tuple[int, list[tuple[str, str, str]]]:
+    """Return (total_required, missing_or_stale) for a run config's plugins."""
+    from algodesk.config.snapshot import build_effective
+    from algodesk.registry import get_run_config_plugins
+
+    eff = build_effective(runtime.root, run_name=run_name, profile=runtime.effective.profile)
+    if eff.run is None:
+        return 0, []
+    req_plugins = get_run_config_plugins(eff.run)
+    missing_or_stale: list[tuple[str, str, str]] = []
+    for k, name in req_plugins:
+        status = runtime.plugins.conformance_status(k, name)
+        if status != "current":
+            missing_or_stale.append((str(k.value if hasattr(k, "value") else k), name, status))
+    return len(req_plugins), missing_or_stale
+
+
 def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
     """Build diagnostic doctor checks for a specific run configuration."""
     from algodesk.api.kinds import Mode
@@ -1559,15 +1579,7 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
     )
 
     def _check_plugins_conformance() -> CheckResult:
-        from algodesk.registry import get_run_config_plugins
-
-        assert eff.run is not None
-        req_plugins = get_run_config_plugins(eff.run)
-        missing_or_stale: list[tuple[str, str, str]] = []
-        for k, name in req_plugins:
-            status = runtime.plugins.conformance_status(k, name)
-            if status != "current":
-                missing_or_stale.append((str(k.value if hasattr(k, "value") else k), name, status))
+        total_req, missing_or_stale = check_run_plugins_conformance(runtime, run_name)
         if missing_or_stale:
             first_k, first_n, _ = missing_or_stale[0]
             names_str = ", ".join(f"{k}/{n} ({st})" for k, n, st in missing_or_stale)
@@ -1584,7 +1596,7 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
             )
         return CheckResult(
             ok=True,
-            message=f"All {len(req_plugins)} run plugins have current conformance records",
+            message=f"All {total_req} run plugins have current conformance records",
         )
 
     checks.append(

@@ -1,0 +1,9 @@
+[Unit]
+Description=AlgoDesk Next nightly database backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/algodesk-next
+ExecStart=/home/ubuntu/algodesk-next/scripts/runner_exec.sh runner backup-db

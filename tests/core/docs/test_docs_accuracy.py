@@ -347,7 +347,7 @@ def test_documented_check_sh_steps_match_scripts_check_sh() -> None:
 
 
 def test_docs_index_lists_exactly_all_docs_files() -> None:
-    """Step 9: docs/INDEX.md lists exactly the files in docs/ (8 files incl. RISK.md)."""
+    """Step 9: docs/INDEX.md lists exactly the files in docs/ (9 files incl. RUNNER.md)."""
     root = find_project_root()
     docs_dir = root / "docs"
     actual_files = {f.name for f in docs_dir.glob("*.md")}
@@ -360,10 +360,11 @@ def test_docs_index_lists_exactly_all_docs_files() -> None:
         "PRD.md",
         "RISK.md",
         "RUNBOOK.md",
+        "RUNNER.md",
         "STATUS.md",
     }
     assert actual_files == expected_exact, (
-        f"docs/ must contain exactly 8 files. Found: {sorted(actual_files)}"
+        f"docs/ must contain exactly 9 files. Found: {sorted(actual_files)}"
     )
 
     index_text = (docs_dir / "INDEX.md").read_text(encoding="utf-8")

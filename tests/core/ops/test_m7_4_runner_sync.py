@@ -110,8 +110,8 @@ def _fake_ssh_rsync(
             if tamper_manifest is not None:
                 return CommandResult(0, json.dumps({"files": tamper_manifest}), "")
             since_val = None
-            if "--since" in cmd[2]:
-                since_str = cmd[2].split("--since", 1)[1].strip().split()[0]
+            if "--since" in cmd[-1]:
+                since_str = cmd[-1].split("--since", 1)[1].strip().split()[0]
                 since_val = date.fromisoformat(since_str)
             mf = build_runner_manifest(server_root, since=since_val)
             return CommandResult(0, json.dumps(mf), "")
@@ -323,12 +323,12 @@ def test_pull_transfers_to_inbox_verifies_and_idempotent_second_run(tmp_path: Pa
         / "metrics.json"
     ).is_file()
     # Verify no --delete and no StrictHostKeyChecking=no, and non-interactive runner_exec.sh wrapper
-    manifest_ssh_calls = [c for c in calls if c[0] == "ssh" and "runner manifest" in c[2]]
+    manifest_ssh_calls = [c for c in calls if c[0] == "ssh" and "runner manifest" in c[-1]]
     assert manifest_ssh_calls, f"expected manifest ssh call in {calls}"
     ssh_call = manifest_ssh_calls[0]
     assert "StrictHostKeyChecking=no" not in " ".join(ssh_call)
-    assert "scripts/runner_exec.sh" in ssh_call[2]
-    assert "source scripts/env.sh" not in ssh_call[2]
+    assert "scripts/runner_exec.sh" in ssh_call[-1]
+    assert "source scripts/env.sh" not in ssh_call[-1]
     rsync_call = [c for c in calls if c[0] == "rsync"][0]
     assert "--delete" not in rsync_call
     assert "--partial" in rsync_call

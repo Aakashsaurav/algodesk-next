@@ -140,9 +140,50 @@ class ResultsIndex:
         strategy = self._extract_strategy(run_dir, m_data, man_data)
         study = m_data.get("study") or man_data.get("study")
 
-        start_date = str(
-            m_data.get("first_tick_ist") or m_data.get("first_tick_utc") or m_data.get("date") or ""
-        )[:10]
+        run_start_raw = (
+            m_data.get("date")
+            if run_type == "screen"
+            else (m_data.get("run_start_ist") or m_data.get("run_start_utc"))
+        )
+        start_date = ""
+        if run_start_raw:
+            try:
+                from datetime import UTC, datetime
+
+                from algodesk.logs.formatting import format_ist
+
+                raw_s = str(run_start_raw)
+                if "T" in raw_s or "+" in raw_s or raw_s.endswith("Z"):
+                    dt_parsed = datetime.fromisoformat(raw_s.replace("Z", "+00:00"))
+                    if dt_parsed.tzinfo is None:
+                        dt_parsed = dt_parsed.replace(tzinfo=UTC)
+                    start_date = format_ist(dt_parsed)[:10]
+                else:
+                    start_date = raw_s[:10]
+            except Exception:
+                start_date = str(run_start_raw)[:10]
+        if not start_date:
+            import re
+
+            m_match = re.search(r"(\d{8})_\d{6}", r_id)
+            if m_match:
+                try:
+                    from datetime import UTC, datetime
+
+                    from algodesk.logs.formatting import format_ist
+
+                    dt_id = datetime.strptime(m_match.group(0), "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
+                    start_date = format_ist(dt_id)[:10]
+                except Exception:
+                    pass
+        if not start_date:
+            fallback_dt = (
+                m_data.get("first_tick_ist")
+                or m_data.get("first_tick_utc")
+                or m_data.get("date")
+                or ""
+            )
+            start_date = str(fallback_dt)[:10]
         end_date = str(
             m_data.get("last_tick_ist") or m_data.get("last_tick_utc") or m_data.get("date") or ""
         )[:10]

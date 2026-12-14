@@ -100,10 +100,37 @@ def _scrub_url(text: str, ping_url: str | None) -> str:
     return cleaned
 
 
+def _parse_ist_stop_utc(today_ist: date, stop_time_str: str | None) -> datetime | None:
+    """Parse HH:MM or HH:MM:SS IST stop_time into UTC datetime on today_ist."""
+    if not stop_time_str:
+        return None
+    parts = str(stop_time_str).strip().split(":")
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
+        dt_ist = datetime(
+            today_ist.year,
+            today_ist.month,
+            today_ist.day,
+            hour,
+            minute,
+            second,
+            tzinfo=IST,
+        )
+        return dt_ist.astimezone(UTC)
+    except (ValueError, TypeError):
+        return None
+
+
 def _is_inside_active_window(
     sessions: list[dict[str, str]],
     now_utc: datetime,
     grace_seconds: int,
+    *,
+    run_stop_utc: datetime | None = None,
 ) -> bool:
     """Return True if now_utc is inside any session window after open grace."""
     grace = timedelta(seconds=max(0, grace_seconds))
@@ -113,31 +140,70 @@ def _is_inside_active_window(
             end = datetime.fromisoformat(s["end_utc"])
         except Exception:
             continue
-        if start + grace <= now_utc <= end:
+        effective_end = min(end, run_stop_utc) + grace if run_stop_utc is not None else end
+        if start + grace <= now_utc <= effective_end:
             return True
     return False
 
 
-def _latest_stats_event_age(
+def _inspect_newest_run(
     journal_db: Path,
     now_utc: datetime,
+    today_ist: date,
+    results_dir: Path,
     *,
     busy_timeout_ms: int,
-) -> tuple[str, str | None, float | None]:
-    """Inspect newest run's latest tick.stats/proc.stats via read-only connection.
+) -> tuple[str, str | None, float | None, str | None]:
+    """Inspect newest run's end state and latest tick.stats/proc.stats via read-only connection.
 
-    Returns (state, run_id, age_seconds) where state is one of:
-    'ok', 'no_run', 'no_stats', 'unreadable'.
+    Returns (state, run_id, age_seconds, final_verdict) where state is one of:
+    'ok', 'ended', 'no_run', 'no_stats', 'unreadable'.
     """
     if not journal_db.exists():
-        return "no_run", None, None
+        return "no_run", None, None, None
     try:
         with JournalReader(journal_db, busy_timeout_ms=busy_timeout_ms) as reader:
             all_runs = reader.runs()
             if not all_runs:
-                return "no_run", None, None
+                return "no_run", None, None, None
             newest_run = all_runs[-1]
             run_id = str(newest_run["run_id"])
+
+            started_today = False
+            try:
+                started_dt = datetime.fromisoformat(str(newest_run.get("started_utc", "")))
+                if started_dt.tzinfo is None:
+                    started_dt = started_dt.replace(tzinfo=UTC)
+                started_today = started_dt.astimezone(IST).date() == today_ist
+            except Exception:
+                started_today = False
+
+            end_evs = reader.events(run_id=run_id, kind="run.end")
+            if started_today and end_evs:
+                raw_payload = end_evs[-1].get("payload") or end_evs[-1].get("payload_json") or {}
+                if isinstance(raw_payload, str):
+                    try:
+                        raw_payload = json.loads(raw_payload)
+                    except Exception:
+                        raw_payload = {}
+                payload = raw_payload if isinstance(raw_payload, dict) else {}
+                default_verdict = "FAIL" if payload.get("is_fail") else "PASS"
+                verdict = str(payload.get("verdict") or default_verdict)
+                return "ended", run_id, None, verdict
+
+            run_status = str(newest_run.get("status") or "").lower()
+            if started_today and run_status and run_status != "running":
+                verdict = "FAIL" if run_status == "failed" else "PASS"
+                m_path = results_dir / run_id / "metrics.json"
+                if m_path.is_file():
+                    try:
+                        m_data = json.loads(m_path.read_text(encoding="utf-8"))
+                        if m_data.get("verdict"):
+                            verdict = str(m_data["verdict"])
+                    except Exception:
+                        pass
+                return "ended", run_id, None, verdict
+
             tick_evs = reader.events(run_id=run_id, kind="tick.stats")
             proc_evs = reader.events(run_id=run_id, kind="proc.stats")
             latest_ts: datetime | None = None
@@ -151,12 +217,12 @@ def _latest_stats_event_age(
                 except Exception:
                     continue
             if latest_ts is None:
-                return "no_stats", run_id, None
+                return "no_stats", run_id, None, None
             age = max(0.0, (now_utc - latest_ts).total_seconds())
-            return "ok", run_id, age
+            return "ok", run_id, age, None
     except (JournalError, sqlite3.Error, OSError) as exc:
         logger.warning("Heartbeat journal read failed (treating as journal busy): %s", exc)
-        return "unreadable", None, None
+        return "unreadable", None, None, None
 
 
 def _default_http_post(url: str, body: str, timeout_s: float) -> int:
@@ -190,7 +256,18 @@ def run_heartbeat(
     elif eff.run is not None:
         sessions_today = collect_sessions_for_date(rt, eff.run, today_ist)
 
-    in_window = _is_inside_active_window(sessions_today, now_utc, grace_s)
+    run_meta = getattr(eff.run, "run", None) if eff.run is not None else None
+    run_stop_utc = (
+        _parse_ist_stop_utc(today_ist, getattr(run_meta, "stop_time", None))
+        if calendar_fn is None and run_meta is not None
+        else None
+    )
+    in_window = _is_inside_active_window(
+        sessions_today,
+        now_utc,
+        grace_s,
+        run_stop_utc=run_stop_utc,
+    )
 
     secrets = resolve_ops_secrets(rt, eff.run)
     ping_url: str | None = None
@@ -205,35 +282,46 @@ def run_heartbeat(
     journal_db = getattr(getattr(rt, "state", None), "journal_db", None) or (
         rt.paths.data / "state" / "journal.db"
     )
+    busy_ms = int(_read_param(rt, "journal.busy_timeout_ms", 2000))
+    j_state, latest_run_id, age_s, final_verdict = _inspect_newest_run(
+        Path(journal_db),
+        now_utc,
+        today_ist,
+        rt.paths.results,
+        busy_timeout_ms=busy_ms,
+    )
 
     is_fail = False
     status = "ok"
-    if not in_window:
+    if j_state == "ended":
+        verdict_upper = str(final_verdict or "").upper()
+        if verdict_upper.startswith("FAIL"):
+            status = "ok"
+            body = "ended: FAIL"
+        else:
+            status = "idle"
+            body = "idle (session ended)"
+    elif not in_window:
         status = "idle"
         body = "idle"
+    elif j_state == "unreadable":
+        status = "journal_busy"
+        body = "journal busy"
+    elif j_state == "no_run":
+        status = "fail"
+        is_fail = True
+        body = "no run yet"
+    elif j_state == "no_stats" or age_s is None:
+        status = "fail"
+        is_fail = True
+        body = f"no stats for {latest_run_id}"
+    elif age_s > max_age_s:
+        status = "fail"
+        is_fail = True
+        body = f"stale stats for {latest_run_id} (age={int(age_s)}s > {max_age_s}s)"
     else:
-        busy_ms = int(_read_param(rt, "journal.busy_timeout_ms", 2000))
-        j_state, latest_run_id, age_s = _latest_stats_event_age(
-            Path(journal_db), now_utc, busy_timeout_ms=busy_ms
-        )
-        if j_state == "unreadable":
-            status = "journal_busy"
-            body = "journal busy"
-        elif j_state == "no_run":
-            status = "fail"
-            is_fail = True
-            body = "no run yet"
-        elif j_state == "no_stats" or age_s is None:
-            status = "fail"
-            is_fail = True
-            body = f"no stats for {latest_run_id}"
-        elif age_s > max_age_s:
-            status = "fail"
-            is_fail = True
-            body = f"stale stats for {latest_run_id} (age={int(age_s)}s > {max_age_s}s)"
-        else:
-            status = "ok"
-            body = f"ok {latest_run_id} age={int(age_s)}s"
+        status = "ok"
+        body = f"ok {latest_run_id} age={int(age_s)}s"
 
     body = _scrub_url(body, ping_url)
     hb_path = heartbeat_state_path(rt.paths.data)
@@ -317,6 +405,8 @@ RUNNER_UNITS: tuple[str, ...] = (
     "algodesk-runner.timer",
     "algodesk-heartbeat.service",
     "algodesk-heartbeat.timer",
+    "algodesk-backup.service",
+    "algodesk-backup.timer",
 )
 
 
@@ -343,6 +433,59 @@ def _parse_meminfo_avail_swap(text: str) -> tuple[int | None, int | None]:
     return mem_avail_mb, swap_used_mb
 
 
+def _active_session_info(
+    journal_db: Path,
+    *,
+    busy_timeout_ms: int,
+) -> dict[str, str] | None:
+    """Return active running session info from read-only journal, or None."""
+    if not journal_db.is_file():
+        return None
+    try:
+        from algodesk.logs.formatting import format_ist
+
+        with JournalReader(journal_db, busy_timeout_ms=busy_timeout_ms) as reader:
+            unclosed = reader.unclosed_runs()
+            if not unclosed:
+                return None
+            for run in reversed(unclosed):
+                run_id = str(run.get("run_id") or "")
+                if not run_id:
+                    continue
+                if reader.events(run_id=run_id, kind="run.end"):
+                    continue
+                started_utc = str(run.get("started_utc") or "")
+                return {
+                    "run_id": run_id,
+                    "started_utc": started_utc,
+                    "started_ist": format_ist(started_utc) if started_utc else "unknown",
+                }
+    except Exception:
+        return None
+    return None
+
+
+def _find_unit_diffs(
+    root: Path,
+    units: tuple[str, ...],
+    systemd_dir: Path,
+) -> list[str]:
+    """Return unit names whose installed /etc/systemd/system file differs from deploy/runner."""
+    diffs: list[str] = []
+    repo_dir = root / "deploy" / "runner"
+    for u in units:
+        repo_file = repo_dir / u
+        sys_file = systemd_dir / u
+        if not repo_file.is_file() or not sys_file.is_file():
+            continue
+        try:
+            if repo_file.read_text(encoding="utf-8") != sys_file.read_text(encoding="utf-8"):
+                diffs.append(u)
+        except OSError:
+            continue
+    return diffs
+
+
 def collect_runner_status(
     rt: Runtime,
     *,
@@ -351,6 +494,7 @@ def collect_runner_status(
     meminfo_text: str | None = None,
     disk_usage_fn: Callable[[Path], Any] | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+    systemd_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Collect one-screen runner operational status without shells or network."""
     import shutil
@@ -418,11 +562,26 @@ def collect_runner_status(
     hb_state = read_heartbeat_state(heartbeat_state_path(rt.paths.data))
 
     last_backup = "none"
+    last_backup_age_hours: float | None = None
+    backup_max_age_hours = float(_read_param(rt, "runner.backup_max_age_hours", 36))
     backup_root = rt.paths.data / "backup"
     if backup_root.is_dir():
-        dirs = sorted(d.name for d in backup_root.iterdir() if d.is_dir())
+        dirs = sorted(d for d in backup_root.iterdir() if d.is_dir())
         if dirs:
-            last_backup = dirs[-1]
+            latest_dir = dirs[-1]
+            last_backup = latest_dir.name
+            try:
+                mtimes = [p.stat().st_mtime for p in latest_dir.iterdir() if p.is_file()]
+                latest_mtime = max(mtimes) if mtimes else latest_dir.stat().st_mtime
+                mtime_utc = datetime.fromtimestamp(latest_mtime, tz=UTC)
+                last_backup_age_hours = round(
+                    max(0.0, (now_fn() - mtime_utc).total_seconds() / 3600.0), 1
+                )
+            except OSError:
+                pass
+    backup_stale = last_backup == "none" or (
+        last_backup_age_hours is not None and last_backup_age_hours > backup_max_age_hours
+    )
 
     mem_avail_mb: int | None = None
     swap_used_mb: int | None = None
@@ -444,21 +603,38 @@ def collect_runner_status(
 
     stale_plugins = 0
     try:
-        for p_info in rt.plugins.list():
-            if (
-                rt.plugins.conformance_status(p_info.manifest.kind, p_info.manifest.name)
-                != "current"
-            ):
-                stale_plugins += 1
+        from algodesk.ops.checks import check_run_plugins_conformance
+
+        default_run = str(_read_param(rt, "runner.default_run", "demo_shadow"))
+        _, missing_or_stale = check_run_plugins_conformance(rt, default_run)
+        stale_plugins = len(missing_or_stale)
     except Exception:
         pass
 
+    journal_db = getattr(getattr(rt, "state", None), "journal_db", None) or (
+        rt.paths.data / "state" / "journal.db"
+    )
+    busy_ms = int(_read_param(rt, "journal.busy_timeout_ms", 2000))
+    running_session = _active_session_info(Path(journal_db), busy_timeout_ms=busy_ms)
+
+    target_systemd_dir = systemd_dir if systemd_dir is not None else Path("/etc/systemd/system")
+    unit_diffs = (
+        _find_unit_diffs(rt.root, RUNNER_UNITS, target_systemd_dir)
+        if (plat == "linux" or systemd_dir is not None)
+        else []
+    )
+
     return {
         "units": unit_states,
+        "unit_diffs": unit_diffs,
+        "running_session": running_session,
         "last_session": last_session,
         "restarts": restarts_info,
         "last_heartbeat": hb_state,
         "last_backup_date": last_backup,
+        "last_backup_age_hours": last_backup_age_hours,
+        "backup_max_age_hours": backup_max_age_hours,
+        "backup_stale": backup_stale,
         "memory_available_mb": mem_avail_mb,
         "swap_used_mb": swap_used_mb,
         "disk_free_gb": disk_free_gb,
@@ -472,6 +648,18 @@ def format_runner_status(status: dict[str, Any]) -> str:
     lines.append("Units:")
     for u, st in status.get("units", {}).items():
         lines.append(f"  {u}: {st}")
+    for u in status.get("unit_diffs", []):
+        lines.append(
+            f"  unit differs from repo: {u} - run sudo cp deploy/runner/{u} "
+            "/etc/systemd/system/ and sudo systemctl daemon-reload"
+        )
+
+    rs_active = status.get("running_session")
+    if isinstance(rs_active, dict) and rs_active.get("run_id"):
+        lines.append(
+            f"Running session: {rs_active['run_id']} "
+            f"(started {rs_active.get('started_ist') or rs_active.get('started_utc', 'unknown')})"
+        )
 
     ls = status.get("last_session", {})
     lines.append(
@@ -494,7 +682,20 @@ def format_runner_status(status: dict[str, Any]) -> str:
     else:
         lines.append("Last heartbeat: none")
 
-    lines.append(f"Last backup: {status.get('last_backup_date', 'none')}")
+    lb_date = status.get("last_backup_date", "none")
+    lb_age = status.get("last_backup_age_hours")
+    lb_max = status.get("backup_max_age_hours")
+    lb_stale = bool(status.get("backup_stale", False))
+    if lb_date == "none":
+        lines.append("Last backup: none [WARN: no backup found]")
+    else:
+        age_part = f" ({lb_age:.1f}h ago)" if lb_age is not None else ""
+        warn_part = (
+            f" [WARN: older than {int(float(lb_max))}h]"
+            if (lb_stale and lb_max is not None)
+            else (" [WARN: backup stale]" if lb_stale else "")
+        )
+        lines.append(f"Last backup: {lb_date}{age_part}{warn_part}")
     mem_a = status.get("memory_available_mb")
     sw_u = status.get("swap_used_mb")
     d_free = status.get("disk_free_gb")

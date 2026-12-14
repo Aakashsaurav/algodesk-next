@@ -489,7 +489,7 @@ def test_runner_status_off_linux_and_with_linux_fakes(tmp_project: Path) -> None
             now_fn=lambda: now_utc,
         )
         assert all(v == "active" for v in st_linux["units"].values())
-        assert len(seen_cmds) == 4
+        assert len(seen_cmds) == 6
         assert st_linux["memory_available_mb"] == 216
         assert st_linux["swap_used_mb"] == (2097152 - 1900000) // 1024
         assert st_linux["disk_free_gb"] == 12.0

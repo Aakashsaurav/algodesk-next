@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -335,6 +336,86 @@ def _is_cotemporal_permutation(
     return True
 
 
+def _parse_iso_dt(val: Any) -> datetime | None:
+    if not val:
+        return None
+    try:
+        from datetime import UTC, datetime
+
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except Exception:
+        return None
+
+
+def _suspension_diff_note(
+    m_a: Mapping[str, Any],
+    m_b: Mapping[str, Any],
+    seqs_a: Mapping[str, list[dict[str, Any]]],
+    seqs_b: Mapping[str, list[dict[str, Any]]],
+    seq_diffs: Mapping[str, list[str]],
+) -> str | None:
+    """Return an explanatory note when a diff is an order/risk decision near a suspension."""
+    from datetime import timedelta
+
+    susp_m: Mapping[str, Any] | None = None
+    for candidate in (m_a, m_b):
+        if int(candidate.get("suspended_events", 0) or 0) > 0:
+            susp_m = candidate
+            break
+    if susp_m is None:
+        return None
+
+    first_seq: str | None = None
+    for s_name in ("signals", "orders", "fills", "risk_decisions"):
+        if seq_diffs.get(s_name):
+            first_seq = s_name
+            break
+    if first_seq not in ("orders", "risk_decisions"):
+        return None
+
+    list_a = seqs_a.get(first_seq, [])
+    list_b = seqs_b.get(first_seq, [])
+    common_len = min(len(list_a), len(list_b))
+    diff_ts_raw: Any = None
+    for idx in range(common_len):
+        if not _item_semantic_equal(list_a[idx], list_b[idx]):
+            diff_ts_raw = (
+                list_a[idx].get("_ts")
+                or list_a[idx].get("ts")
+                or list_b[idx].get("_ts")
+                or list_b[idx].get("ts")
+            )
+            break
+    if diff_ts_raw is None and len(list_a) != len(list_b):
+        if common_len < len(list_a):
+            diff_ts_raw = list_a[common_len].get("_ts") or list_a[common_len].get("ts")
+        elif common_len < len(list_b):
+            diff_ts_raw = list_b[common_len].get("_ts") or list_b[common_len].get("ts")
+
+    risk_events = susp_m.get("risk_events") or []
+    susp_windows: list[tuple[Any, Any]] = []
+    for ev in risk_events:
+        if isinstance(ev, Mapping) and str(ev.get("rule", "")).lower() == "suspension":
+            st = _parse_iso_dt(ev.get("start_time"))
+            en = _parse_iso_dt(ev.get("end_time") or ev.get("start_time"))
+            if st is not None and en is not None:
+                susp_windows.append((st, en))
+
+    diff_dt = _parse_iso_dt(diff_ts_raw)
+    if susp_windows and diff_dt is not None:
+        grace = timedelta(seconds=120)
+        if not any(st <= diff_dt <= en + grace for st, en in susp_windows):
+            return None
+
+    susp_ev = int(susp_m.get("suspended_events", 0) or 0)
+    susp_sec = susp_m.get("suspended_seconds", 0)
+    return (
+        f"note: the paper run was suspended ({susp_ev} events, {susp_sec} seconds); "
+        "the suspension block is not replayed, so a difference here is expected"
+    )
+
+
 def _attach_version_diffs(dir_a: Path, dir_b: Path, base_msg: str) -> str:
     v_diffs = _format_version_differences(dir_a, dir_b)
     if not v_diffs:
@@ -399,6 +480,9 @@ def compare_runs(
 
         counts_str = ", ".join(f"{k} (A={v[0]}, B={v[1]})" for k, v in counts.items())
         diff_lines = [first_diff, f"counts: {counts_str}"]
+        susp_note = _suspension_diff_note(m_a, m_b, seqs_a, seqs_b, seq_diffs)
+        if susp_note is not None:
+            diff_lines.append(susp_note)
         if diff_metric is None and all(v[0] == v[1] for v in counts.values()):
             if _is_cotemporal_permutation(seqs_a, seqs_b, seq_names):
                 diff_lines.append(

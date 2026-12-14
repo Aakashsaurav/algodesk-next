@@ -177,7 +177,7 @@ def _make_preflight_runner(
         calls.append(list(cmd))
         if cmd[0] == "rsync":
             return CommandResult(0, "", "")
-        remote = cmd[2]
+        remote = cmd[-1]
         if fail_at == "ssh" and remote == "true":
             return CommandResult(exit_code, "", stderr)
         if fail_at == "dir" and remote.startswith("test -d"):
@@ -210,7 +210,8 @@ def test_preflight_all_ok_returns_six_checks_and_file_count() -> None:
     fake_cmd, _ = _make_preflight_runner(file_count=4)
     summary = preflight_runner_pull(command_runner=fake_cmd)  # type: ignore[arg-type]
     assert summary.all_ok is True
-    assert len(summary.checks) == 6
+    assert len(summary.checks) == 7
+    assert summary.checks[0].name == "ssh key usable"
     assert summary.checks[-1].name == "runner manifest"
     assert summary.checks[-1].detail == "4 file(s)"
     table = format_preflight_table(summary)
@@ -221,7 +222,7 @@ def test_preflight_all_ok_returns_six_checks_and_file_count() -> None:
 @pytest.mark.parametrize(
     ("fail_at", "exit_code", "stderr", "expected_fix"),
     [
-        ("ssh", 255, "Permission denied", "check `ssh runner` works and the host key is known"),
+        ("ssh", 255, "Connection timed out", "check `ssh runner` works and the host key is known"),
         (
             "selftest",
             127,
