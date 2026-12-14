@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 MASK = "***"
@@ -37,7 +38,15 @@ _BASE64_HEX_32_PATTERN = re.compile(
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
-def _replace_kv(m: re.Match[str]) -> str:
+def _replace_kv(m: re.Match[str], allowed: frozenset[str] = frozenset()) -> str:
+    if allowed:
+        val = (
+            m.group(2)
+            if m.group(2) is not None
+            else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+        )
+        if val in allowed:
+            return m.group(0)
     prefix = m.group(1)
     if m.group(2) is not None:
         return f'{prefix}"{MASK}"'
@@ -46,8 +55,10 @@ def _replace_kv(m: re.Match[str]) -> str:
     return f"{prefix}{MASK}"
 
 
-def _replace_base64_or_hex(m: re.Match[str]) -> str:
+def _replace_base64_or_hex(m: re.Match[str], allowed: frozenset[str] = frozenset()) -> str:
     s = m.group(0)
+    if allowed and any(s == a or s.endswith(f"={a}") for a in allowed):
+        return s
     if len(s) in (40, 64) and all(c in _HEX_CHARS for c in s):
         return s
     return MASK
@@ -58,6 +69,7 @@ class Scrubber:
 
     def __init__(self, extra_patterns: Sequence[str | re.Pattern[str]] | None = None) -> None:
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._registered: set[str] = set()
         self._registered_regex: re.Pattern[str] | None = None
         self._extra_patterns: list[re.Pattern[str]] = []
@@ -67,6 +79,20 @@ class Scrubber:
                     self._extra_patterns.append(re.compile(pat))
                 else:
                     self._extra_patterns.append(pat)
+
+    @contextmanager
+    def allow_unmasked(self, *values: str) -> Iterator[None]:
+        """Temporarily exempt specific non-empty values from masking on this thread."""
+        extras = [v for v in values if isinstance(v, str) and v]
+        if not extras:
+            yield
+            return
+        prev: frozenset[str] = getattr(self._local, "allowed", frozenset())
+        self._local.allowed = prev | frozenset(extras)
+        try:
+            yield
+        finally:
+            self._local.allowed = prev
 
     def register(self, value: str) -> None:
         """Register a secret value to scrub. Ignored if shorter than 6 characters."""
@@ -88,18 +114,28 @@ class Scrubber:
         if not isinstance(text, str):
             text = str(text)
 
+        allowed: frozenset[str] = getattr(self._local, "allowed", frozenset())
+
         with self._lock:
             reg_regex = self._registered_regex
 
         if reg_regex is not None:
-            text = reg_regex.sub(MASK, text)
+            if allowed:
+                text = reg_regex.sub(lambda m: m.group(0) if m.group(0) in allowed else MASK, text)
+            else:
+                text = reg_regex.sub(MASK, text)
 
         text = _BEARER_PATTERN.sub(rf"\g<1>{MASK}", text)
-        text = _KEY_VALUE_PATTERN.sub(_replace_kv, text)
-        text = _BASE64_HEX_32_PATTERN.sub(_replace_base64_or_hex, text)
-
-        for pat in self._extra_patterns:
-            text = pat.sub(MASK, text)
+        if allowed:
+            text = _KEY_VALUE_PATTERN.sub(lambda m: _replace_kv(m, allowed), text)
+            text = _BASE64_HEX_32_PATTERN.sub(lambda m: _replace_base64_or_hex(m, allowed), text)
+            for pat in self._extra_patterns:
+                text = pat.sub(lambda m: m.group(0) if m.group(0) in allowed else MASK, text)
+        else:
+            text = _KEY_VALUE_PATTERN.sub(_replace_kv, text)
+            text = _BASE64_HEX_32_PATTERN.sub(_replace_base64_or_hex, text)
+            for pat in self._extra_patterns:
+                text = pat.sub(MASK, text)
 
         return text
 

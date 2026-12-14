@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import signal
 import sys
+import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -36,6 +37,17 @@ def _mask_client_id_default(client_id: str | None) -> str:
     if len(raw) <= 2:
         return raw[0] + "*"
     return raw[:2] + ("*" * (len(raw) - 2))
+
+
+def _extract_api_key(url: str) -> str | None:
+    """Extract the api_key query parameter from a Kite login URL, if present."""
+    try:
+        vals = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("api_key")
+        if vals and vals[0]:
+            return str(vals[0])
+    except Exception:
+        pass
+    return None
 
 
 def load_zerodha_auth_flow(rt: Any, p_ctx: Any) -> tuple[Any, Any, Any]:
@@ -112,6 +124,7 @@ class LoginCeremony:
         self._pending_state: str | None = None
         self._expires_at: datetime | None = None
         self._last_start_at: datetime | None = None
+        self._last_api_key: str | None = None
 
     @property
     def state(self) -> LoginCeremonyState:
@@ -127,6 +140,11 @@ class LoginCeremony:
     def expires_at(self) -> datetime | None:
         """Expiry timestamp of the current login link, if any."""
         return self._expires_at
+
+    @property
+    def last_api_key(self) -> str | None:
+        """API key embedded in the most recently generated login URL, if any."""
+        return self._last_api_key
 
     def _param_int(self, key: str, default: int) -> int:
         if self._params is None:
@@ -210,6 +228,7 @@ class LoginCeremony:
 
         self._clear_pending()
         req = self._auth.begin()
+        self._last_api_key = _extract_api_key(req.url)
         ttl_min = self._param_int("runner.login_link_ttl_minutes", 10)
         self._pending_state = req.state
         self._expires_at = now + timedelta(minutes=ttl_min)
@@ -318,6 +337,15 @@ class LoginCeremony:
         return "Usage: /login zerodha [force|<url_or_token>] | /login status | /login cancel"
 
 
+def _format_remaining(seconds: float) -> str:
+    """Format remaining wait seconds as e.g. '7m20s' or '30s'."""
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}m{secs:02d}s"
+    return f"{secs}s"
+
+
 def _confirm_telegram_offset(notifier: Any, next_offset: int) -> None:
     """Confirm processed Telegram update_id so a subsequent poller does not re-read it."""
     if hasattr(notifier, "confirm_offset") and callable(notifier.confirm_offset):
@@ -340,6 +368,8 @@ async def run_standalone_zerodha_login_async(
     force: bool = False,
     now_fn: Callable[[], datetime] | None = None,
     echo_fn: Callable[[str], None] | None = None,
+    status_interval_seconds: float | None = None,
+    isatty_fn: Callable[[], bool] | None = None,
 ) -> int:
     """Run a standalone Telegram poll loop for Zerodha login commands only."""
     clock = now_fn or (lambda: datetime.now(UTC))
@@ -350,7 +380,19 @@ async def run_standalone_zerodha_login_async(
         else float(ceremony._param_int("runner.login_link_ttl_minutes", 10))
     )
     start_msg = ceremony.start(force=force)
-    login_msg = Message(title="Zerodha Login", text=start_msg, severity="INFO")
+    allow_vals = (
+        (ceremony.last_api_key,)
+        if ceremony.state == LoginCeremonyState.LINK_SENT
+        and ceremony.last_api_key
+        and ceremony.last_api_key in start_msg
+        else ()
+    )
+    login_msg = Message(
+        title="Zerodha Login",
+        text=start_msg,
+        severity="INFO",
+        allow_unmasked=allow_vals,
+    )
 
     if hasattr(notifier, "send_sync") and callable(notifier.send_sync):
         ok, err_reason = notifier.send_sync(login_msg)
@@ -388,10 +430,18 @@ async def run_standalone_zerodha_login_async(
             if not parts or parts[0].lower() != "/login":
                 continue
             reply = ceremony.handle_command(parts[1:], cmd.ts)
+            reply_allow = (
+                (ceremony.last_api_key,)
+                if ceremony.state == LoginCeremonyState.LINK_SENT
+                and ceremony.last_api_key
+                and ceremony.last_api_key in reply
+                else ()
+            )
+            reply_msg = Message(text=reply, severity="INFO", allow_unmasked=reply_allow)
             if hasattr(notifier, "send_sync") and callable(notifier.send_sync):
-                notifier.send_sync(Message(text=reply, severity="INFO"))
+                notifier.send_sync(reply_msg)
             else:
-                notifier.send(Message(text=reply, severity="INFO"))
+                notifier.send(reply_msg)
             if ceremony.state == LoginCeremonyState.DONE:
                 exit_code = 0
                 if hasattr(notifier, "stop_polling"):
@@ -416,22 +466,53 @@ async def run_standalone_zerodha_login_async(
                 pass
         stop_event.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    sigs: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        sigs.append(signal.SIGHUP)
+    for sig in sigs:
         try:
             loop.add_signal_handler(sig, _on_signal, int(sig))
             installed_signals.append(int(sig))
         except (NotImplementedError, ValueError, RuntimeError):
             pass
 
-    remaining_s = max(0.05, eff_timeout_min * 60.0)
+    status_interval_s = (
+        float(status_interval_seconds)
+        if status_interval_seconds is not None
+        else float(ceremony._param_int("runner.login_status_seconds", 30))
+    )
+    status_interval_s = max(0.01, status_interval_s)
+    next_status_at = clock() + timedelta(seconds=status_interval_s)
+
     poll_task = asyncio.create_task(_poll())
     stop_task = asyncio.create_task(stop_event.wait())
     try:
-        done, pending = await asyncio.wait(
-            {poll_task, stop_task},
-            timeout=remaining_s,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        done: set[asyncio.Task[Any]] = set()
+        pending: set[asyncio.Task[Any]] = {poll_task, stop_task}
+        while True:
+            now = clock()
+            rem_total = (deadline - now).total_seconds()
+            if rem_total <= 0:
+                done = set()
+                pending = {t for t in (poll_task, stop_task) if not t.done()}
+                break
+            if now >= next_status_at:
+                echo(f"login: waiting, {_format_remaining(rem_total)} left")
+                next_status_at = now + timedelta(seconds=status_interval_s)
+            step_timeout = max(0.01, min(rem_total, (next_status_at - now).total_seconds()))
+            done, pending = await asyncio.wait(
+                {poll_task, stop_task},
+                timeout=step_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done:
+                break
+            now_after = clock()
+            rem_after = (deadline - now_after).total_seconds()
+            if rem_after > 0 and now_after >= next_status_at:
+                echo(f"login: waiting, {_format_remaining(rem_after)} left")
+                next_status_at = now_after + timedelta(seconds=status_interval_s)
+
         if stop_task in done and cancelled_sig is not None:
             exit_code = 130 if cancelled_sig == int(signal.SIGINT) else 0
         elif not done:
@@ -463,7 +544,18 @@ async def run_standalone_zerodha_login_async(
         if last_update_id is not None:
             _confirm_telegram_offset(notifier, last_update_id + 1)
         if cancelled_sig is not None:
-            echo("login cancelled")
+            if hasattr(signal, "SIGHUP") and cancelled_sig == int(signal.SIGHUP):
+                is_tty = isatty_fn() if isatty_fn is not None else sys.stdout.isatty()
+                if is_tty:
+                    try:
+                        echo("login cancelled (terminal closed)")
+                    except OSError:
+                        pass
+            else:
+                try:
+                    echo("login cancelled")
+                except OSError:
+                    pass
 
     return exit_code
 
@@ -477,6 +569,8 @@ def run_standalone_zerodha_login(
     force: bool = False,
     now_fn: Callable[[], datetime] | None = None,
     echo_fn: Callable[[str], None] | None = None,
+    status_interval_seconds: float | None = None,
+    isatty_fn: Callable[[], bool] | None = None,
 ) -> int:
     """Synchronous wrapper around run_standalone_zerodha_login_async."""
     try:
@@ -489,6 +583,8 @@ def run_standalone_zerodha_login(
                 force=force,
                 now_fn=now_fn,
                 echo_fn=echo_fn,
+                status_interval_seconds=status_interval_seconds,
+                isatty_fn=isatty_fn,
             )
         )
     except KeyboardInterrupt:

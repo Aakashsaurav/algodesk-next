@@ -174,6 +174,7 @@ class Message:
     title: str = ""
     channel: str = ""
     ts: datetime | None = None
+    allow_unmasked: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

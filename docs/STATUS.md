@@ -1,10 +1,10 @@
 # Status
 
-Owner: Aakash · Version: 1.7 · Date: 13 December 2026
+Owner: Aakash · Version: 1.7 · Date: 14 December 2026
 
 ## Summary
 
-Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets_live.toml`, Zerodha Telegram login, runner sync/probe, `runner morning`, `runner heartbeat`, systemd units) are done. Next: server soak and M7-2b drill.
+Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets_live.toml`, Zerodha Telegram login, runner sync/probe, `runner morning`, `runner heartbeat`, systemd units) are done. Next: server soak and M7-2c login drill.
 
 ## Milestones
 
@@ -26,8 +26,8 @@ Milestones M0–M6 are complete; M7-1..M7-4b (`runner` profile, `secrets_live.to
 - **M6 Zerodha & shadow suite**: `translators`, `venues`, `oms`, `tests/core/engine/test_m6_3_session_drills.py`, `tests/core/engine/test_m6_4_shadow_probe.py`, `tests/core/data/test_m6_6_zerodha_map_fetch.py` pass (`MockTransport`); 8 Dec probe verified 0 parse problems.
 - **Rotation baseline (`rotation_1d_bt`, `swing` 15% halt)**: drawdown halt 2025-03-07 at 16.03%, net 353,623.78, 21 round trips, OOS net -57,762.30.
 - **Backtest & guards**: 100x250 1d 18–20 s; 19 Nov calibration median 1.86 bps; NSE `stale_exchange`/`feed_delay_p95` 4 s, MCX 235 s (`Proposed`).
-- **M7-1..M7-2**: `secrets/file`, `runner` profile/init/doctor, `SIGTERM` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony` + `/login` redaction (ADR-116..122).
-- **M7-2b**: Telegram HTML escaping + 400 fallback (`alert.failed`), `runner login zerodha` fail-fast + signal offset confirm, `operator_tool` allow-list (`secrets.operator_access`), `login status` live keys, runner conformance hint + `runner status` line (ADR-123).
+- **M7-1..M7-2b**: `secrets/file`, `runner` profile/init/doctor, `SIGTERM` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony` + `/login` redaction, Telegram HTML escaping, `operator_tool` allow-list, runner conformance hint (ADR-116..123).
+- **M7-2c**: Scoped `Scrubber.allow_unmasked` + `Message.allow_unmasked` for Zerodha login links (logs/journal/alerts masked), stdout keepalive (`runner.login_status_seconds`), `SIGHUP` exit + offset confirm (ADR-124).
 
 ## Known Limits
 

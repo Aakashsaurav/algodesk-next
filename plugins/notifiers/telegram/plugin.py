@@ -108,14 +108,18 @@ class TelegramNotifierPlugin(PluginBase):
             logger.debug("Could not initialize TelegramClient: %s", exc)
             self._client = None
 
-    def _scrub_text(self, text: str) -> str:
+    def _scrub_text(self, text: str, *, allow: Sequence[str] = ()) -> str:
         out = str(text)
         token = self._client._bot_token if self._client is not None else ""
         out = scrub_telegram_token(out, token)
         scrubber = getattr(self.ctx, "scrubber", None)
         if scrubber is not None and hasattr(scrubber, "scrub"):
             try:
-                out = str(scrubber.scrub(out))
+                if allow and hasattr(scrubber, "allow_unmasked"):
+                    with scrubber.allow_unmasked(*allow):
+                        out = str(scrubber.scrub(out))
+                else:
+                    out = str(scrubber.scrub(out))
             except Exception:
                 pass
         return out
@@ -348,8 +352,9 @@ class TelegramNotifierPlugin(PluginBase):
         elif msg.severity.lower() == "warning":
             icon = "⚠️"
 
+        allow = tuple(getattr(msg, "allow_unmasked", ()) or ())
         safe_title = self._scrub_text(msg.title) if msg.title else ""
-        safe_text = self._scrub_text(msg.text)
+        safe_text = self._scrub_text(msg.text, allow=allow)
         if self._cfg.parse_mode.upper() == "HTML":
             title = f"{icon} {html_bold(safe_title)}\n" if safe_title else ""
             return f"{title}{html.escape(safe_text, quote=False)}"

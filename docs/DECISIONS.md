@@ -670,6 +670,15 @@ ADR-072 not used (numbering gap).
   4. On `profile == "runner"`, `plugins.conformance` doctor/prepare errors suggest `bash scripts/runner_exec.sh plugins test --all --run <run>`, and `runner status` reports `conformance: current` or `conformance: stale (N plugins)`.
 - **Consequences:** All platform Telegram alerts and login messages survive arbitrary `<`, `>`, `&` characters; failed sends fail fast; operator tools work safely with audit journaling while trading/research processes remain locked out of `secrets_live.toml`.
 
+## ADR-124: Scoped `api_key` exemption in login links, stdout keepalive, and SIGHUP handling (M7-2c)
+- **Status:** Accepted (2026-12-14)
+- **Context:** Real-server testing after M7-2b showed that `Scrubber` masked `zerodha_api_key` inside the Telegram login link (`api_key=***`), causing Kite to reject the URL (`Invalid api_key`). In addition, `runner login zerodha` produced no stdout output during the 10-minute wait, causing idle SSH connections to drop (`Connection reset by peer` / `Broken pipe`).
+- **Decision:**
+  1. Add a thread-local `Scrubber.allow_unmasked(*values)` context manager (`src/algodesk/api/scrub.py`) and an optional `allow_unmasked: tuple[str, ...] = ()` field on `Message` (`src/algodesk/api/protocols.py`). `LoginCeremony` / `run_standalone_zerodha_login_async` sets `allow_unmasked=(api_key,)` only on outbound login-link messages, and `TelegramNotifierPlugin._format_message` enables it only while scrubbing that message's body — never for titles, `alert.failed`, error returns, logs, or journal rows. Operator CLI tools (`login zerodha`, `zerodha probe`) continue printing the login URL to stdout unscrubbed while logs mask `api_key`.
+  2. Add registry parameter `runner.login_status_seconds` (Proposed `30`, bounds `5..120`, `config/params/runner.toml`); while waiting, `run_standalone_zerodha_login_async` prints `login: waiting, <M>m<SS>s left` on stdout at that interval.
+  3. Handle `SIGHUP` alongside `SIGTERM` in `run_standalone_zerodha_login_async`: stop within 2s, confirm the Telegram `getUpdates` offset, print `"login cancelled (terminal closed)"` if stdout is a TTY, and exit `0` (`SIGINT` still exits `130`).
+- **Consequences:** Telegram and manual CLI login links carry the real `api_key` while all secrets, tokens, logs, journal rows, and unrelated alerts remain masked; SSH-driven login waits stay alive and exit cleanly if the terminal closes.
+
 
 
 
