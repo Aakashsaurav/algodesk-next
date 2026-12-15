@@ -321,5 +321,11 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - `Order-capable secret '...' is restricted to live mode`: a non-allow-listed command (e.g. `run`, `replay`, `backtest`) tried to read `secrets_live.toml`; this is blocked by design.
   - `zerodha.token_storage is 'none'`: run `bash scripts/runner_exec.sh param set zerodha.token_storage day --reason "..."` before storing a daily token.
 
+## Market sessions and calendars per run file
+- Every instrument in `[universe]` is mapped from its structured `InstrumentId` segment (`EQ`, `IDX`, `FUT`, `OPT`, `COM`, `CDS`) to its exchange calendar segment (`eq`, `fno`, `cds`, `com`) and `config/params/markets.toml` keys (`market.<exchange>.<segment>.*`) via `src/algodesk/engine/market_mapping.py` (ADR-127).
+- Each run file in `config/runs/*.toml` must declare a `[[calendars]]` block for every exchange present in its `[universe]` (for example `demo_mcx_observe.toml` declares `[[calendars]] plugin = "exchange" exchange = "mcx"` for `MCX:FUT:GOLD:2027-02-05` and `MCX:FUT:GOLDM:2027-01-05`, covering both `09:00–17:00` morning and `17:00–23:30` evening IST sessions).
+- In `paper`, `shadow`, `observe`, and `live` modes, `universe.sessions` fails closed before start (`run`, `run --prepare`, `runner morning`) if any universe instrument has no session mapping, missing `[[calendars]]`, or missing `market.<exchange>.<segment>.*` keys.
+- If a no-session tick ever arrives during a run, `feed.no_session` is journaled once per instrument, `no_session_instruments` is recorded in `metrics.json`, and `session report` prints a `No session:` line.
+
 
 

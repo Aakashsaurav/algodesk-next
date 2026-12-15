@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from algodesk.api.errors import SafetyViolation
 from algodesk.api.market import InstrumentId, _validate_utc_ts, parse_id
 from algodesk.api.protocols import Calendar, Clock, TradingSession
+from algodesk.engine.market_mapping import resolve_market_segment
 from algodesk.engine.scheduler import Scheduler
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -59,9 +60,19 @@ class SessionManager:
         self._market_states: dict[str, MarketState] = {}
 
     def market_key(self, instrument: InstrumentId | str) -> str:
-        """Derive standard uppercase market key e.g. 'NSE:EQ'."""
+        """Derive standard uppercase market key e.g. 'NSE:EQ', 'NSE:FNO', 'MCX:COM'."""
         parts = parse_id(instrument)
-        return f"{parts.exchange}:{parts.segment}".upper()
+        seg = resolve_market_segment(parts.exchange, parts.segment)
+        if seg is None:
+            return f"{parts.exchange}:{parts.segment}".upper()
+        return f"{parts.exchange}:{seg}".upper()
+
+    def has_market_session(self, instrument: InstrumentId | str) -> bool:
+        """Return True if *instrument* has both a mapped market segment and a calendar."""
+        parts = parse_id(instrument)
+        if self._calendars.get(parts.exchange.upper()) is None:
+            return False
+        return resolve_market_segment(parts.exchange, parts.segment) is not None
 
     def get_calendar(self, exchange: str) -> Calendar | None:
         """Return registered calendar for exchange or None."""
@@ -118,13 +129,16 @@ class SessionManager:
         cal = self._calendars.get(parts.exchange.upper())
         if cal is None:
             return None
+        seg = resolve_market_segment(parts.exchange, parts.segment)
+        if seg is None:
+            return None
 
         ist_dt = ts.astimezone(IST)
         trading_date = ist_dt.date()
-        if not cal.is_trading_day(trading_date, segment=parts.segment.lower()):
+        if not cal.is_trading_day(trading_date, segment=seg):
             return None
 
-        sessions = cal.sessions(trading_date, segment=parts.segment.lower())
+        sessions = cal.sessions(trading_date, segment=seg)
         for s in sessions:
             if s.start <= ts < s.end:
                 return s

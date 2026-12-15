@@ -1639,6 +1639,7 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
     checks.extend(_build_linux_keychain_and_tick_diff_checks(runtime))
     if mode_str in ("paper", "shadow", "observe", "live"):
         checks.append(_build_universe_expiry_check(runtime, eff.run))
+        checks.append(_build_universe_sessions_check(runtime, eff.run))
     return checks
 
 
@@ -1748,6 +1749,110 @@ def _build_universe_expiry_check(runtime: Runtime, run_cfg: Any) -> DoctorCheck:
         id="universe.expiry",
         severity=Severity.CRITICAL,
         run=_check_expiry,
+    )
+
+
+def _build_universe_sessions_check(runtime: Runtime, run_cfg: Any) -> DoctorCheck:
+    """Build critical check ensuring every universe instrument resolves to a configured session."""
+
+    def _has_market_registry_keys(exch_l: str, seg_l: str) -> bool:
+        prefix = f"market.{exch_l}.{seg_l}."
+        params_obj = getattr(runtime, "params", None)
+        if params_obj is not None:
+            for suffix in ("weekdays", "regular.open", "morning.open"):
+                try:
+                    if params_obj.get(f"{prefix}{suffix}") is not None:
+                        return True
+                except Exception:
+                    pass
+        markets_toml = runtime.root / "config" / "params" / "markets.toml"
+        if markets_toml.is_file():
+            try:
+                with open(markets_toml, "rb") as f:
+                    mdata = tomllib.load(f)
+                for param in mdata.get("param", []):
+                    if str(param.get("name", "")).startswith(prefix):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def _check_sessions() -> CheckResult:
+        from collections.abc import Mapping
+        from importlib import import_module
+
+        from algodesk.api.market import parse_id
+        from algodesk.data.aliases import resolve_alias
+
+        resolve_market_segment = import_module(
+            "algodesk.engine.market_mapping"
+        ).resolve_market_segment
+
+        symbols = _collect_universe_symbol_strings(runtime, run_cfg)
+        cal_exchanges: set[str] = set()
+        for cal_ref in getattr(run_cfg, "calendars", None) or []:
+            ex = getattr(cal_ref, "exchange", None)
+            if not ex and isinstance(getattr(cal_ref, "config", None), Mapping):
+                ex = cal_ref.config.get("exchange")
+            if ex:
+                cal_exchanges.add(str(ex).strip().lower())
+
+        for raw_sym in symbols:
+            try:
+                cid = str(resolve_alias(raw_sym))
+                parts = parse_id(cid)
+            except Exception:
+                continue
+
+            exch_l = parts.exchange.lower()
+            seg = resolve_market_segment(parts.exchange, parts.segment)
+            if seg is None:
+                return CheckResult(
+                    ok=False,
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"No market session mapping for {cid} "
+                        f"(exchange={parts.exchange}, segment={parts.segment})"
+                    ),
+                    fix=(
+                        f"Remove unsupported instrument or add "
+                        f"market.{exch_l}.{parts.segment.lower()} to config/params/markets.toml"
+                    ),
+                )
+            if exch_l not in cal_exchanges:
+                return CheckResult(
+                    ok=False,
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"No market calendar configured for {cid} "
+                        f"(exchange={parts.exchange}, segment={parts.segment})"
+                    ),
+                    fix=f'add [[calendars]] exchange = "{exch_l}"',
+                )
+            if not _has_market_registry_keys(exch_l, seg):
+                return CheckResult(
+                    ok=False,
+                    severity=Severity.CRITICAL,
+                    message=(
+                        f"Missing market session registry key for {cid} "
+                        f"(exchange={parts.exchange}, segment={parts.segment}, "
+                        f"key=market.{exch_l}.{seg}.*)"
+                    ),
+                    fix=f"Add market.{exch_l}.{seg}.* keys to config/params/markets.toml",
+                )
+
+        return CheckResult(
+            ok=True,
+            message=(
+                "All universe instruments resolve to configured market sessions "
+                f"({len(symbols)} instrument(s) checked)"
+            ),
+        )
+
+    return DoctorCheck(
+        id="universe.sessions",
+        severity=Severity.CRITICAL,
+        run=_check_sessions,
     )
 
 

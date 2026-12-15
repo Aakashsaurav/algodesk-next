@@ -373,6 +373,7 @@ class SessionRunner:
 
         self._fills: list[Fill] = []
         self._tick_stats: dict[str, int] = {}
+        self._no_session_instruments: set[str] = set()
         self._feed_gaps = 0
         self._killswitch_events = 0
         self._rejects_by_rule: dict[str, int] = {}
@@ -2520,6 +2521,30 @@ class SessionRunner:
                         ev.ltp,
                         format_ist(ev.exch_ts),
                     )
+                session_mgr_tick: SessionManager | None = c.get("session_mgr")
+                if (
+                    session_mgr_tick is not None
+                    and not session_mgr_tick.has_market_session(ev.instrument)
+                    and str(ev.instrument) not in self._no_session_instruments
+                ):
+                    inst_str = str(ev.instrument)
+                    self._no_session_instruments.add(inst_str)
+                    parts = parse_id(ev.instrument)
+                    logger.warning(
+                        "No market session configured for %s (exchange=%s, segment=%s); "
+                        "ticks will not build bars",
+                        inst_str,
+                        parts.exchange,
+                        parts.segment,
+                    )
+                    journal.append(
+                        "feed.no_session",
+                        {
+                            "instrument": inst_str,
+                            "exchange": parts.exchange,
+                            "segment": parts.segment,
+                        },
+                    )
                 c["bar_builder"].on_tick(ev)
                 self._tick_stats[str(ev.instrument)] = (
                     self._tick_stats.get(str(ev.instrument), 0) + 1
@@ -4377,6 +4402,7 @@ class SessionRunner:
             "stop_reason": stop_reason,
             "session_coverage_pct": round(coverage_pct, 2),
             "bars_by_timeframe": self._bars_by_tf,
+            "no_session_instruments": sorted(self._no_session_instruments),
             "signals": self._signals_count,
             "orders": self._orders_count,
             "fills": len(fills),

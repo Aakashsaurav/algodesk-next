@@ -43,6 +43,10 @@ def _make_run_project(
         repo_root / "config" / "params" / "core.toml",
         proj / "config" / "params" / "core.toml",
     )
+    shutil.copy(
+        repo_root / "config" / "params" / "markets.toml",
+        proj / "config" / "params" / "markets.toml",
+    )
     if warn_days is not None:
         (proj / "config" / "params" / "instruments.toml").write_text(
             "[[param]]\n"
@@ -79,6 +83,9 @@ def _make_run_project(
         "[[calendars]]\n"
         'plugin = "exchange"\n'
         'exchange = "nse"\n\n'
+        "[[calendars]]\n"
+        'plugin = "exchange"\n'
+        'exchange = "mcx"\n\n'
         "[[strategies]]\n"
         'plugin = "sma_cross"\n'
         'risk_profile = "conservative"\n\n'

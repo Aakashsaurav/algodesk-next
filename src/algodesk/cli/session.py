@@ -297,6 +297,10 @@ def session_report_cmd(
         else:
             typer.echo("Bars per Timeframe:   None")
 
+        no_session_insts = metrics.get("no_session_instruments") or []
+        if no_session_insts:
+            typer.echo(f"No session:           {', '.join(str(x) for x in no_session_insts)}")
+
         if open_pos:
             typer.echo("\nOpen at stop:")
             pos_table = [

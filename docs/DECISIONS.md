@@ -699,6 +699,15 @@ ADR-072 not used (numbering gap).
   4. `data compare --date` refuses when multiple `session_id`s exist in the day's tick partition unless `--session RUN` (single-session filter) or `--all-sessions` (with double-count warning) is passed.
 - **Consequences:** Replay equality and `result_hash` are preserved while compare diagnostics, health guards, feed-delay reports, Telegram `/login`, and `data compare` behave accurately across unattended multi-machine sessions.
 
+## ADR-127: Market session segment mapping for derivatives and fail-closed universe session checks (M7-7)
+- **Status:** Accepted (2026-12-15)
+- **Context:** After the structured `InstrumentId` migration (`MCX:FUT:GOLD:2027-02-05`, `NSE:FUT:RELIANCE:...`, `NSE:OPT:...`), `SessionManager.session_for` and `SessionManager.market_key` still passed `parts.segment.lower()` (`"fut"`, `"opt"`) directly to the exchange calendar plugin and `markets.toml` lookup (`market.<exchange>.<segment>.*`). Because `markets.toml` and `ExchangeCalendarPlugin` use `"com"` for MCX commodities and `"fno"` for NSE/BSE derivatives, MCX futures fell back to `09:00–15:30` IST and dropped all evening ticks silently in `BarBuilder`, producing 0 bars and 0 strategy signals with no error.
+- **Decision:**
+  1. Add a single-source segment mapping module (`src/algodesk/engine/market_mapping.py`) mapping every `(exchange, segment)` pair produced by `parse_id` / `Instrument` to its calendar and registry segment (`"eq"`, `"fno"`, `"cds"`, `"com"`) or `None` (explicit "no market" decision). `SessionManager.session_for`, `SessionManager.market_key`, and `SessionManager.has_market_session` use this mapping so MCX morning/evening sessions (`09:00–17:00`, `17:00–23:30`) and NSE/BSE F&O (`09:15–15:30`) honour the parameter registry while equities and indexes remain unchanged.
+  2. Add critical pre-start doctor check `universe.sessions` (`src/algodesk/ops/checks.py`), active in `paper`, `shadow`, `observe`, and `live` modes (skipped in `research` and `backtest`), refusing `run`, `run --prepare`, and `runner morning` with a three-line `SafetyViolation` when any universe instrument lacks a market mapping, a matching `[[calendars]]` entry, or `market.<exchange>.<segment>.*` registry keys.
+  3. If ticks ever arrive during a run for an instrument with no configured market session, `SessionRunner` logs a warning and journals `feed.no_session` once per instrument, records `no_session_instruments` in `metrics.json` (additive), and `session report` prints a `No session:` line.
+- **Consequences:** Derivative instruments (MCX FUT/OPT, NSE/BSE FUT/OPT) build bars and trigger strategy signals across their full exchange sessions without altering recorded NSE equity replays or `result_hash`, and misconfigured run calendars fail closed before start.
+
 
 
 
