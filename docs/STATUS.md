@@ -17,7 +17,7 @@ Milestones M0–M7 build is complete (M7-1..M7-5: `runner` profile, `secrets_liv
 | M4 | Backtester and reports | Done |
 | M5 | Risk and control | Done |
 | M6 | Zerodha plugin and shadow | Done (M6-1..M6-6b, ADR-107..115) |
-| M7 | Remote, extended paper, live | Build complete, drills pending (M7-1..M7-5, ADR-116..125) |
+| M7 | Remote, extended paper, live | Build complete, drills pending (M7-1..M7-6, ADR-116..126) |
 
 ## M4, M5 & M6 Evidence
 
@@ -28,6 +28,7 @@ Milestones M0–M7 build is complete (M7-1..M7-5: `runner` profile, `secrets_liv
 - **Backtest & guards**: 100x250 1d 18–20 s; 19 Nov calibration median 1.86 bps; NSE `stale_exchange`/`feed_delay_p95` 4 s, MCX 235 s (`Proposed`).
 - **M7-1..M7-2c**: `secrets/file`, `runner` profile/init/doctor, `SIGTERM`/`SIGHUP` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony` + `/login` redaction + `allow_unmasked` link, Telegram HTML escaping, `operator_tool` allow-list, runner conformance hint (ADR-116..124).
 - **M7-5**: Post-close heartbeat, `runner status` conformance/active-session/unit-diffs/backup-age, report tick filtering, compare suspension note, SSH `BatchMode`, `algodesk-backup.{service,timer}`, `docs/RUNNER.md` (ADR-125).
+- **M7-6**: Compare suspension window, session-scoped guards & feed-delay stats, non-live `/login`, `data compare --session` (ADR-126).
 
 ## Known Limits
 

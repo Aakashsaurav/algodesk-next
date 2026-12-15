@@ -154,6 +154,8 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
     if isinstance(by_ex, dict) and by_ex:
         for ex in sorted(by_ex):
             typer.echo(f"Feed Delay {ex} (p95): {float(by_ex[ex]):.2f} ms")
+    elif int(metrics.get("feed_delay_excluded_ticks", 0) or 0) > 0:
+        typer.echo("Feed Delay (p95):     n/a")
     else:
         typer.echo(f"Feed Delay (p95):     {feed_delay:.2f} ms")
     typer.echo(f"Platform (p95):       {plat_lat:.2f} ms")

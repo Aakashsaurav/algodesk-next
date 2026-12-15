@@ -689,6 +689,16 @@ ADR-072 not used (numbering gap).
   4. `runner_sync` passes `BatchMode=yes` on all `ssh` and `rsync` calls and adds `"ssh key usable"` as the first `runner pull --check` row. `deploy/runner/algodesk-backup.{service,timer}` runs `runner backup-db` daily at `11:00:00 UTC` (`16:30 IST`), and `docs/RUNNER.md` documents daily operations and recovery.
 - **Consequences:** Heartbeat, status, reports, compare diagnostics, SSH preflight, and nightly backups reflect actual unattended runner state without touching `engine/**` internals.
 
+## ADR-126: Compare suspension window, session-scoped health guards & feed-delay stats, non-live `/login` reply, and `data compare` session isolation (M7-6)
+- **Status:** Accepted (2026-12-14)
+- **Context:** Real Mac and server paper sessions on 11–14 Dec revealed four gaps: (1) `results compare` missed the suspension note when the first differing order occurred during sleep before `guard.state` detection; (2) `stale_receive`, `stale_exchange`, `feed_delay_p95`, and `feed_delay_p95_by_exchange` evaluated outside market hours and counted previous-day snapshot/after-hours ticks; (3) `/login` in Telegram during paper sessions returned the generic command list; (4) `data compare --date` double-counted bars when `runner merge` combined multiple `session_id`s into one day partition.
+- **Decision:**
+  1. `results/compare.py` builds each suspension window as `[event_ts - sleep_seconds, max(matching_block_end, event_ts)]` and checks `orders`, `risk_decisions`, and `fills` within `results.suspension_note_seconds` (`120 s`, `Proposed`).
+  2. `stale_receive`, `stale_exchange`, and `feed_delay_p95` evaluate an instrument only while its exchange session is `RUNNING` and after `risk.monitor.session_grace_seconds` (`60 s`, `Proposed`, bounds `0..600`), clearing (`ended_by="session_closed"`) at session close. `SessionRunner` counts feed-delay ticks only when both `exch_ts` and `recv_ts` fall inside a tradable session, records `feed_delay_excluded_ticks` in `metrics.json` (excluded from `result_hash`), and prints `"n/a"` when no eligible ticks exist.
+  3. `ControlService._dispatch` replies `"login: not applicable in <mode> mode (live only)"` for `/login` outside `Mode.LIVE`, leaving live mode and unknown-command help unchanged.
+  4. `data compare --date` refuses when multiple `session_id`s exist in the day's tick partition unless `--session RUN` (single-session filter) or `--all-sessions` (with double-count warning) is passed.
+- **Consequences:** Replay equality and `result_hash` are preserved while compare diagnostics, health guards, feed-delay reports, Telegram `/login`, and `data compare` behave accurately across unattended multi-machine sessions.
+
 
 
 

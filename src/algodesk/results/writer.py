@@ -777,6 +777,8 @@ class ResultsWriter:
             fd_clause = "\n" + "\n".join(
                 f"Feed Delay {ex} (p95): {float(by_ex[ex]):.2f} ms" for ex in sorted(by_ex)
             )
+        elif int(metrics.get("feed_delay_excluded_ticks", 0) or 0) > 0:
+            fd_clause = "\nFeed Delay (p95): n/a"
 
         lead_str = (" ".join(lead_parts) + " ") if lead_parts else ""
         body = f"{lead_str}{main_clause}{disclaimer}{fd_clause}"

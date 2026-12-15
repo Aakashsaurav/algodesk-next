@@ -70,6 +70,10 @@ Configured in `config/params/risk_monitors.toml`, `config/params/runtime.toml`, 
 | `stale_receive` | `instrument` | `block_entries` | `auto` | Transient NSE `5.0 s` / MCX `90.0 s` (stats only); sustained `30.0 s` / `120.0 s` (`Proposed`), `clear = 15 s` | Proposed |
 | `stale_exchange` | `instrument` | `warn` | `auto` | Per-tick `recv - exch`: NSE `4.0 s`, MCX `235.0 s`, default `4.0 s`, `min_ticks = 3` (`Proposed`), `clear = 30 s` | Proposed |
 | `feed_delay_p95` | `global` | `warn` | `auto` | Rolling `300 s`, NSE `4.0 s`, MCX `235.0 s`, `clear = 60 s` | Proposed |
+
+**Session window & feed-delay statistics (ADR-126)**:
+- `stale_receive`, `stale_exchange`, and `feed_delay_p95` evaluate an instrument only while its exchange session is `RUNNING` and after `risk.monitor.session_grace_seconds` (`60 s`, `Proposed`, bounds `0..600`) from the session open; any active block/warn clears automatically (`ended_by="session_closed"`) at session close. MCX two-session days and special sessions follow the calendar. Suspension, strategy errors, loss monitors, oversell, and intent-time stale-quote checks are unchanged.
+- Report and digest feed-delay statistics count only ticks whose `exch_ts` and `recv_ts` are both inside the instrument's tradable session; excluded snapshot/after-hours ticks are counted in `metrics.json` (`feed_delay_excluded_ticks`) and `"n/a"` is printed when no eligible ticks exist.
 | `suspension` | `global` | `block_entries` | `auto` | Wall/mono jump `> 30.0 s`, `clear = 30 s` after ticks resume | Proposed |
 | `strategy_errors` | `strategy` | `block_entries` | `manual` | `strategy.max_consecutive_errors = 3` | Proposed |
 | `clock_skew` | `global` | `block_entries` | `next_session` | `abs(offset_ms) > ops.max_clock_offset_ms` (`500 ms`) | Proposed |

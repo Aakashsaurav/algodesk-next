@@ -348,20 +348,94 @@ def _parse_iso_dt(val: Any) -> datetime | None:
         return None
 
 
+def _resolve_suspension_note_seconds(root: Path, params: Any = None) -> float:
+    """Resolve results.suspension_note_seconds from params or project config."""
+    if params is not None and hasattr(params, "get"):
+        try:
+            val = params.get("results.suspension_note_seconds")
+            if val is not None:
+                return float(getattr(val, "value", val))
+        except Exception:
+            pass
+    params_dir = root / "config" / "params"
+    if params_dir.is_dir():
+        try:
+            from algodesk.params import load_defaults
+
+            for spec in load_defaults(params_dir):
+                if spec.name == "results.suspension_note_seconds":
+                    return float(spec.default)
+        except Exception:
+            pass
+    return 120.0
+
+
+def _build_suspension_windows(
+    susp_m: Mapping[str, Any],
+    susp_events: Sequence[Mapping[str, Any]],
+) -> list[tuple[datetime, datetime]]:
+    """Build [event_ts - sleep_s, max(block_end, event_ts)] windows from journal and metrics."""
+    from datetime import timedelta
+
+    block_windows: list[tuple[datetime, datetime]] = []
+    for ev in susp_m.get("risk_events") or []:
+        if isinstance(ev, Mapping) and str(ev.get("rule", "")).lower() == "suspension":
+            st = _parse_iso_dt(ev.get("start_time"))
+            en = _parse_iso_dt(ev.get("end_time") or ev.get("start_time"))
+            if st is not None and en is not None:
+                vals = ev.get("values")
+                sleep_s = (
+                    float(vals.get("suspended_seconds") or 0.0)
+                    if isinstance(vals, Mapping)
+                    else 0.0
+                )
+                adj_st = st - timedelta(seconds=max(0.0, sleep_s))
+                block_windows.append((adj_st, max(en, st)))
+
+    windows: list[tuple[datetime, datetime]] = list(block_windows)
+    for ev in susp_events:
+        if ev.get("kind") != "system.suspended":
+            continue
+        payload = ev.get("payload_json", {})
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {}
+        if not isinstance(payload, Mapping):
+            payload = {}
+        ev_dt = _parse_iso_dt(ev.get("ts_utc") or payload.get("wall_end"))
+        if ev_dt is None:
+            continue
+        sleep_s = float(payload.get("seconds") or 0.0)
+        win_start = ev_dt - timedelta(seconds=max(0.0, sleep_s))
+        win_end = ev_dt
+        for b_st, b_en in block_windows:
+            if b_st <= ev_dt <= b_en or abs((b_st - win_start).total_seconds()) <= 5.0:
+                win_end = max(win_end, b_en)
+        windows.append((win_start, win_end))
+    return windows
+
+
 def _suspension_diff_note(
     m_a: Mapping[str, Any],
     m_b: Mapping[str, Any],
     seqs_a: Mapping[str, list[dict[str, Any]]],
     seqs_b: Mapping[str, list[dict[str, Any]]],
     seq_diffs: Mapping[str, list[str]],
+    events_a: Sequence[Mapping[str, Any]] = (),
+    events_b: Sequence[Mapping[str, Any]] = (),
+    grace_seconds: float = 120.0,
 ) -> str | None:
-    """Return an explanatory note when a diff is an order/risk decision near a suspension."""
+    """Return an explanatory note when a diff is an order/risk decision/fill near a suspension."""
     from datetime import timedelta
 
     susp_m: Mapping[str, Any] | None = None
-    for candidate in (m_a, m_b):
+    susp_events: Sequence[Mapping[str, Any]] = ()
+    for candidate, evs in ((m_a, events_a), (m_b, events_b)):
         if int(candidate.get("suspended_events", 0) or 0) > 0:
             susp_m = candidate
+            susp_events = evs
             break
     if susp_m is None:
         return None
@@ -371,7 +445,7 @@ def _suspension_diff_note(
         if seq_diffs.get(s_name):
             first_seq = s_name
             break
-    if first_seq not in ("orders", "risk_decisions"):
+    if first_seq not in ("orders", "risk_decisions", "fills"):
         return None
 
     list_a = seqs_a.get(first_seq, [])
@@ -393,18 +467,10 @@ def _suspension_diff_note(
         elif common_len < len(list_b):
             diff_ts_raw = list_b[common_len].get("_ts") or list_b[common_len].get("ts")
 
-    risk_events = susp_m.get("risk_events") or []
-    susp_windows: list[tuple[Any, Any]] = []
-    for ev in risk_events:
-        if isinstance(ev, Mapping) and str(ev.get("rule", "")).lower() == "suspension":
-            st = _parse_iso_dt(ev.get("start_time"))
-            en = _parse_iso_dt(ev.get("end_time") or ev.get("start_time"))
-            if st is not None and en is not None:
-                susp_windows.append((st, en))
-
+    susp_windows = _build_suspension_windows(susp_m, susp_events)
     diff_dt = _parse_iso_dt(diff_ts_raw)
     if susp_windows and diff_dt is not None:
-        grace = timedelta(seconds=120)
+        grace = timedelta(seconds=max(0.0, grace_seconds))
         if not any(st <= diff_dt <= en + grace for st, en in susp_windows):
             return None
 
@@ -427,6 +493,8 @@ def compare_runs(
     root: Path | str,
     run_a: str,
     run_b: str,
+    *,
+    params: Any = None,
 ) -> tuple[bool, str | None]:
     """Compare two execution runs by metrics and ordered journal sequences."""
     r_path = Path(root).resolve()
@@ -480,7 +548,16 @@ def compare_runs(
 
         counts_str = ", ".join(f"{k} (A={v[0]}, B={v[1]})" for k, v in counts.items())
         diff_lines = [first_diff, f"counts: {counts_str}"]
-        susp_note = _suspension_diff_note(m_a, m_b, seqs_a, seqs_b, seq_diffs)
+        susp_note = _suspension_diff_note(
+            m_a,
+            m_b,
+            seqs_a,
+            seqs_b,
+            seq_diffs,
+            events_a=events_a,
+            events_b=events_b,
+            grace_seconds=_resolve_suspension_note_seconds(r_path, params),
+        )
         if susp_note is not None:
             diff_lines.append(susp_note)
         if diff_metric is None and all(v[0] == v[1] for v in counts.values()):

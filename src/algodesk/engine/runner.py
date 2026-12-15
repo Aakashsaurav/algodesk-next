@@ -386,6 +386,7 @@ class SessionRunner:
         self._screen_result_hashes: list[str] = []
         self._last_completed_session: date | None = None
         self._feed_delays_by_inst: dict[str, list[float]] = {}
+        self._feed_delay_excluded_ticks: int = 0
         self._platform_latencies: list[float] = []
         self._timer_latencies: list[float] = []
         self._signal_ages: list[float] = []
@@ -973,6 +974,8 @@ class SessionRunner:
         )
 
         session_mgr, scheduler = self._init_scheduling(clock, p_ctx)
+        if self._health_guards is not None:
+            self._health_guards.set_session_manager(session_mgr)
         bar_builder = self._init_bar_builder(
             session_mgr, bus, scheduler, ind_mgr, buf, strat_rt, journal=journal
         )
@@ -2241,6 +2244,8 @@ class SessionRunner:
                 if m and "session_mgr" in c:
                     session_mgr: SessionManager = c["session_mgr"]
                     session_mgr.transition(m, MarketState.CLOSING, "close timer")
+                    if self._health_guards is not None:
+                        self._health_guards.on_session_close(m, now_dt=clock.now())
                     journal.append(
                         "market.closing",
                         {"market": m, "seq": seq, "ts": clock.now().isoformat()},
@@ -2442,13 +2447,7 @@ class SessionRunner:
                 if self._pending_bar_tasks:
                     await self._drain_pending_bar_tasks(c)
                 if ev.exch_ts and ev.recv_ts:
-                    fd = (
-                        0.0
-                        if ev.recv_ts is ev.exch_ts
-                        else max(0.0, (ev.recv_ts - ev.exch_ts).total_seconds() * 1000.0)
-                    )
-                    self._feed_delays.append(fd)
-                    self._feed_delays_by_inst.setdefault(str(ev.instrument), []).append(fd)
+                    self._record_feed_delay(ev, c.get("session_mgr"))
                 if (
                     self._health_guards is not None
                     and not is_bt_mode
@@ -2503,9 +2502,7 @@ class SessionRunner:
                 self._latest_tick_mono[ev.instrument] = time.monotonic()
                 self._latest_tick_recv_time[ev.instrument] = clock.now()
                 if getattr(ev, "exch_ts", None) and getattr(ev, "recv_ts", None):
-                    fd = max(0.0, (ev.recv_ts - ev.exch_ts).total_seconds() * 1000.0)
-                    self._feed_delays.append(fd)
-                    self._feed_delays_by_inst.setdefault(str(ev.instrument), []).append(fd)
+                    self._record_feed_delay(ev, c.get("session_mgr"))
                 if (
                     self._health_guards is not None
                     and not is_bt_mode
@@ -3870,6 +3867,23 @@ class SessionRunner:
 
         return _live_stream_wrapper()
 
+    def _record_feed_delay(self, ev: Any, session_mgr: Any) -> None:
+        """Record feed delay only when exch_ts and recv_ts are in session."""
+        from algodesk.risk.session_window import is_tick_in_session
+
+        if not is_tick_in_session(
+            str(ev.instrument), ev.exch_ts, ev.recv_ts, session_manager=session_mgr
+        ):
+            self._feed_delay_excluded_ticks += 1
+            return
+        fd = (
+            0.0
+            if ev.recv_ts is ev.exch_ts
+            else max(0.0, (ev.recv_ts - ev.exch_ts).total_seconds() * 1000.0)
+        )
+        self._feed_delays.append(fd)
+        self._feed_delays_by_inst.setdefault(str(ev.instrument), []).append(fd)
+
     def _finalize_session(
         self,
         c: dict[str, Any],
@@ -4371,6 +4385,7 @@ class SessionRunner:
             "feed_delay_p95": round(p95_fd, 2),
             "feed_delay_p95_by_instrument": feed_delay_p95_by_instrument,
             "feed_delay_p95_by_exchange": feed_delay_p95_by_exchange,
+            "feed_delay_excluded_ticks": self._feed_delay_excluded_ticks,
             "liquid_instruments": liquid_instruments,
             "platform_p50_ms": round(p50_plat, 2),
             "platform_p95_ms": round(p95_plat, 2),
@@ -4499,6 +4514,7 @@ class SessionRunner:
                     "feed_delay_p95",
                     "feed_delay_p95_by_instrument",
                     "feed_delay_p95_by_exchange",
+                    "feed_delay_excluded_ticks",
                     "platform_p50_ms",
                     "platform_p95_ms",
                     "platform_p95",

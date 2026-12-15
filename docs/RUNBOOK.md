@@ -109,7 +109,7 @@ head -n 10 results/<run_id>/rebalances.csv
    - `algodesk data verify [--only bars] [--adopt] [--fix] [--json]`
    - `algodesk data coverage reset-empty --source upstox --timeframe 1m [--dry-run] [--verbose]`
    - `algodesk data coverage repair --source upstox --timeframe 1m [--dry-run]` | `algodesk data coverage prune [--dry-run]`
-   - `algodesk data compare --date 2026-11-09 --symbols RELIANCE,TCS --source yfinance`
+   - `algodesk data compare --date 2026-11-09 --symbols RELIANCE,TCS --source yfinance` (if multiple `session_id`s were merged into the day's tick partition, pass `--session RUN`, or `--all-sessions` to combine with double-count warning).
    - `algodesk data smoke --symbols RELIANCE,TCS` (owner-run, network)
 3. **Actions, Closures & Maintenance**:
    - `algodesk data actions refresh @demo5` (or `RELIANCE --source upstox`; Upstox requires OAuth token)
@@ -314,6 +314,8 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - `Failed to send Zerodha login message via Telegram` (exits 1 immediately): check `telegram_bot_token` / `telegram_chat_id` and run `algodesk telegram test`.
   - `Zerodha rejected the login (...) Start again with /login zerodha`: wrong or already-used `request_token` (tokens are single-use); send `/login zerodha` for a fresh link.
   - `No active login attempt. Send /login zerodha to start.`: sent a redirect URL/token after the attempt already ended or before starting one.
+  - `login: not applicable in paper mode (live only)`: `/login` was sent to a non-live session's Telegram control bot; `/login` is only active in live mode or via `runner login zerodha`.
+  - **Session-scoped health guards (ADR-126)**: `stale_receive`, `stale_exchange`, and `feed_delay_p95` evaluate only while the instrument's exchange session is `RUNNING` and after `risk.monitor.session_grace_seconds` (`60 s`), clearing automatically at session close.
   - `No request_token found in that text. Start again with /login zerodha`: pasted text had no `request_token`; start again with `/login zerodha`.
   - `login cancelled` (exit `130` on `Ctrl-C`, `0` on `SIGTERM`) / `login cancelled (terminal closed)` (exit `0` on `SIGHUP`): Telegram update offset was confirmed so the next poller will not replay old `/login` messages.
   - `Order-capable secret '...' is restricted to live mode`: a non-allow-listed command (e.g. `run`, `replay`, `backtest`) tried to read `secrets_live.toml`; this is blocked by design.

@@ -614,3 +614,28 @@ scope = "global"
 tighten = "down"
 description = "Consecutive reconciliation read failures before blocking entries (Proposed)"
 owner = "core"
+
+# --- results compare suspension note (M7-6, ADR-126) ---
+[[param]]
+name = "results.suspension_note_seconds"
+type = "int"
+default = 120
+min = 0
+max = 3600
+unit = "s"
+scope = "global"
+tighten = "none"
+description = "Grace window in seconds after a suspension block for results compare note (Proposed)"
+owner = "results"
+
+[[param]]
+name = "risk.monitor.session_grace_seconds"
+type = "int"
+default = 60
+min = 0
+max = 600
+unit = "s"
+scope = "global"
+tighten = "down"
+description = "Grace window in seconds after session open before health guards evaluate (Proposed)"
+owner = "core"

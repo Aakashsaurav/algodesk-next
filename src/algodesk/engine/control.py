@@ -179,6 +179,9 @@ class ControlService:
             res = self._cmd_param(args, cmd.update_id)
             if res == self._help_line():
                 return res
+        elif verb == "/login" and self._mode != Mode.LIVE:
+            mode_name = str(getattr(self._mode, "value", self._mode)).lower()
+            res = f"login: not applicable in {mode_name} mode (live only)"
         elif verb in self._handlers:
             res = self._handlers[verb](args, now)
         else:

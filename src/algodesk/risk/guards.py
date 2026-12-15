@@ -12,6 +12,7 @@ from algodesk.api.errors import ConfigError
 from algodesk.api.protocols import Clock, SystemClock
 from algodesk.api.services import JournalWriter, ParamReader
 from algodesk.api.trading import OrderSpec, OrderType, PlaceOrder, Product, Side
+from algodesk.risk.session_window import is_guard_window_open
 from algodesk.risk.state import ResetRule, RiskState, Scope, TripAction, TripPolicy
 
 
@@ -64,6 +65,7 @@ class HealthGuards:
         journal: JournalWriter | Any | None = None,
         notify: Any | None = None,
         calendar: Any | None = None,
+        session_manager: Any | None = None,
     ) -> None:
         self.params = params
         self.risk_state = risk_state
@@ -71,10 +73,12 @@ class HealthGuards:
         self.journal = journal
         self.notify = notify
         self.calendar = calendar
+        self.session_manager = session_manager
 
         self._last_recv_ts: dict[str, datetime] = {}
         self._last_exch_ts: dict[str, datetime] = {}
         self._delay_windows: dict[str, deque[tuple[datetime, float]]] = {}
+        self._exchange_sample_inst: dict[str, str] = {}
         self._active: dict[tuple[str, str], GuardEvent] = {}
         self._history: list[GuardEvent] = []
         self._last_alert_ts: dict[tuple[str, str, str], datetime] = {}
@@ -85,6 +89,55 @@ class HealthGuards:
         self._transient_rx_counts: dict[str, int] = {}
         self._warn_digest_counts: dict[tuple[str, str], int] = {}
         self._last_digest_ts: datetime | None = None
+
+    def set_session_manager(self, session_manager: Any) -> None:
+        """Attach a SessionManager after initialization."""
+        self.session_manager = session_manager
+
+    def _in_guard_window(self, instrument: str, now_dt: datetime) -> bool:
+        """Return True when session-scoped guards may evaluate instrument at now_dt."""
+        grace_s = float(self._get_param("risk.monitor.session_grace_seconds", 60))
+        return is_guard_window_open(
+            instrument,
+            now_dt,
+            session_manager=self.session_manager,
+            calendar=self.calendar,
+            grace_seconds=grace_s,
+        )
+
+    def _clear_instrument_session_state(
+        self, inst_str: str, now_dt: datetime, *, ended_by: str = "session_closed"
+    ) -> None:
+        """Clear session-scoped guards and tracking state for an instrument."""
+        for rule in ("stale_receive", "stale_exchange"):
+            if (rule, inst_str) in self._active:
+                self._end_guard(rule=rule, target=inst_str, ended_by=ended_by, now_dt=now_dt)
+        self._last_recv_ts.pop(inst_str, None)
+        self._last_exch_ts.pop(inst_str, None)
+        self._stale_exchange_streak.pop(inst_str, None)
+        self._in_transient_rx.discard(inst_str)
+
+    def on_session_close(
+        self, market_or_exchange: str | None = None, now_dt: datetime | None = None
+    ) -> None:
+        """Clear session-scoped guards and rolling buffers when a market session closes."""
+        now = (now_dt or self.clock.now()).astimezone(UTC)
+        exch_filter = market_or_exchange.split(":", 1)[0].lower() if market_or_exchange else None
+        for inst_str in list(self._last_recv_ts.keys()):
+            if exch_filter is None or _exchange_of(inst_str) == exch_filter:
+                self._clear_instrument_session_state(inst_str, now)
+        for rule, target in list(self._active.keys()):
+            if rule in ("stale_receive", "stale_exchange") and (
+                exch_filter is None or _exchange_of(target) == exch_filter
+            ):
+                self._end_guard(rule=rule, target=target, ended_by="session_closed", now_dt=now)
+            elif rule == "feed_delay_p95" and (exch_filter is None or target == exch_filter):
+                self._end_guard(rule=rule, target=target, ended_by="session_closed", now_dt=now)
+                self._delay_windows.pop(target, None)
+        if exch_filter is None:
+            self._delay_windows.clear()
+        else:
+            self._delay_windows.pop(exch_filter, None)
 
     def _get_param(self, key: str, default: Any = None) -> Any:
         if hasattr(self.params, "get"):
@@ -327,6 +380,33 @@ class HealthGuards:
         now = (now_dt or self.clock.now()).astimezone(UTC)
         inst_str = str(instrument)
         exch = _exchange_of(inst_str)
+
+        # Suspension recovery: clear once ticks resume for clear_seconds
+        if self._suspend_active:
+            if self._ticks_resumed_at is None:
+                self._ticks_resumed_at = now
+            else:
+                _, susp_policy = self._policy(
+                    "suspension", Scope.GLOBAL, TripAction.BLOCK_ENTRIES, ResetRule.AUTO, 30
+                )
+                clear_s = susp_policy.clear_seconds or 30.0
+                if (now - self._ticks_resumed_at).total_seconds() >= clear_s:
+                    self._suspend_active = False
+                    self._ticks_resumed_at = None
+                    self._end_guard(
+                        rule="suspension", target="", ended_by="ticks_resumed", now_dt=now
+                    )
+
+        if not self._in_guard_window(inst_str, now):
+            self._clear_instrument_session_state(inst_str, now)
+            if ("feed_delay_p95", exch) in self._active:
+                self._end_guard(
+                    rule="feed_delay_p95", target=exch, ended_by="session_closed", now_dt=now
+                )
+                self._delay_windows.pop(exch, None)
+            return
+
+        self._exchange_sample_inst[exch] = inst_str
         self._last_recv_ts[inst_str] = recv_ts.astimezone(UTC)
         self._last_exch_ts[inst_str] = exch_ts.astimezone(UTC)
         self._in_transient_rx.discard(inst_str)
@@ -377,22 +457,6 @@ class HealthGuards:
                         rule="stale_exchange", target=inst_str, ended_by="recovered", now_dt=now
                     )
 
-        # Suspension recovery: clear once ticks resume for clear_seconds
-        if self._suspend_active:
-            if self._ticks_resumed_at is None:
-                self._ticks_resumed_at = now
-            else:
-                _, susp_policy = self._policy(
-                    "suspension", Scope.GLOBAL, TripAction.BLOCK_ENTRIES, ResetRule.AUTO, 30
-                )
-                clear_s = susp_policy.clear_seconds or 30.0
-                if (now - self._ticks_resumed_at).total_seconds() >= clear_s:
-                    self._suspend_active = False
-                    self._ticks_resumed_at = None
-                    self._end_guard(
-                        rule="suspension", target="", ended_by="ticks_resumed", now_dt=now
-                    )
-
         # Rolling feed_delay_p95 per exchange
         enabled_fd, fd_policy = self._policy(
             "feed_delay_p95", Scope.GLOBAL, TripAction.WARN, ResetRule.AUTO, 60
@@ -425,12 +489,27 @@ class HealthGuards:
     def check_staleness(self, now_dt: datetime | None = None) -> None:
         """Evaluate stale_receive across tracked instruments (two-tier: transient vs sustained)."""
         now = (now_dt or self.clock.now()).astimezone(UTC)
+        for inst_str in list(self._last_recv_ts.keys()):
+            if not self._in_guard_window(inst_str, now):
+                self._clear_instrument_session_state(inst_str, now)
+        for rule, target in list(self._active.keys()):
+            if rule in ("stale_receive", "stale_exchange"):
+                if not self._in_guard_window(target, now):
+                    self._end_guard(rule=rule, target=target, ended_by="session_closed", now_dt=now)
+            elif rule == "feed_delay_p95":
+                sample_inst = self._exchange_sample_inst.get(target)
+                if sample_inst and not self._in_guard_window(sample_inst, now):
+                    self._end_guard(rule=rule, target=target, ended_by="session_closed", now_dt=now)
+                    self._delay_windows.pop(target, None)
+
         en_rx, rx_policy = self._policy(
             "stale_receive", Scope.INSTRUMENT, TripAction.BLOCK_ENTRIES, ResetRule.AUTO, 15
         )
 
         if en_rx:
             for inst_str, recv_ts in self._last_recv_ts.items():
+                if not self._in_guard_window(inst_str, now):
+                    continue
                 exch = _exchange_of(inst_str)
                 transient_lim = self._exchange_limit(
                     "stale_receive", exch, 5.0 if exch != "mcx" else 90.0

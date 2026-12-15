@@ -56,6 +56,7 @@ class CompareReport:
     tolerance_pct: float
     results: list[SymbolCompareResult] = field(default_factory=list)
     explanation_lines: list[str] = field(default_factory=list)
+    warning: str | None = None
 
 
 def _get_data_dir(runtime: Any) -> Path:
@@ -152,10 +153,42 @@ def _find_tick_files_for_symbol_date(
     return files
 
 
+def _discover_tick_sessions(
+    runtime: Any,
+    symbols: Sequence[str],
+    target_date: date,
+) -> dict[str, datetime]:
+    """Return {session_id: earliest_exch_ts} across tick files for symbols on target_date."""
+    import pyarrow.parquet as pq
+
+    sessions: dict[str, datetime] = {}
+    for sym in symbols:
+        inst_id = _resolve_canonical_id(runtime, sym)
+        for f in _find_tick_files_for_symbol_date(runtime, inst_id, target_date):
+            try:
+                tbl = pq.read_table(f)
+                for row in tbl.to_pylist():
+                    sid = str(row.get("session_id") or "").strip()
+                    if not sid:
+                        continue
+                    ev = row_to_market_event(inst_id, row)
+                    if (
+                        isinstance(ev, Tick)
+                        and ev.exch_ts.astimezone(_EXCH_TZ).date() == target_date
+                    ):
+                        prev = sessions.get(sid)
+                        if prev is None or ev.exch_ts < prev:
+                            sessions[sid] = ev.exch_ts
+            except Exception:
+                continue
+    return sessions
+
+
 def _load_ticks_for_symbol_date(
     runtime: Any,
     symbol: str,
     target_date: date,
+    session_id: str | None = None,
 ) -> tuple[InstrumentId, list[Tick]]:
     """Load recorded ticks from Parquet files for symbol and IST date."""
     inst_id = _resolve_canonical_id(runtime, symbol)
@@ -170,6 +203,9 @@ def _load_ticks_for_symbol_date(
         try:
             tbl = pq.read_table(f)
             for row in tbl.to_pylist():
+                row_sid = str(row.get("session_id") or "").strip()
+                if session_id is not None and row_sid != session_id:
+                    continue
                 ev = row_to_market_event(inst_id, row)
                 if isinstance(ev, Tick) and ev.exch_ts.astimezone(_EXCH_TZ).date() == target_date:
                     ticks.append(ev)
@@ -379,12 +415,16 @@ def _compare_single_symbol(
     tol: float,
     runtime: Any,
     builder_factory: Any = None,
+    session_id: str | None = None,
 ) -> tuple[SymbolCompareResult | None, str | None, str | None]:
     """Compare single symbol tick-built bars against source bars.
 
     Returns (result, built_refusal_reason, source_refusal_reason).
     """
-    inst_id, ticks = _load_ticks_for_symbol_date(runtime, sym, date_val)
+    if session_id is not None:
+        inst_id, ticks = _load_ticks_for_symbol_date(runtime, sym, date_val, session_id=session_id)
+    else:
+        inst_id, ticks = _load_ticks_for_symbol_date(runtime, sym, date_val)
     built_bars = _build_bars_from_ticks(ticks, builder_factory=builder_factory) if ticks else []
 
     key = SeriesKey(
@@ -426,6 +466,8 @@ def compare_ticks_with_source(
     tolerance_pct: float | None = None,
     data_service: Any = None,
     builder_factory: Any = None,
+    session_id: str | None = None,
+    all_sessions: bool = False,
 ) -> CompareReport:
     """Compare in-memory tick-built 1m bars against vendor source 1m bars."""
     tol = _resolve_tolerance(runtime, tolerance_pct)
@@ -435,6 +477,34 @@ def compare_ticks_with_source(
             what=f"No recorded ticks found on {date_val.isoformat()}",
             where="data.compare",
             fix="Specify --symbols or record live/synthetic ticks for this date",
+        )
+
+    sessions = _discover_tick_sessions(runtime, sym_list, date_val)
+    warning_msg: str | None = None
+    if len(sessions) > 1 and session_id is None:
+        if not all_sessions:
+            sess_lines = "\n".join(
+                f"  - {sid} (start: {st.astimezone(_EXCH_TZ).isoformat()})"
+                for sid, st in sorted(sessions.items(), key=lambda kv: kv[1])
+            )
+            raise DataError(
+                what=f"Multiple session_ids found on {date_val.isoformat()}:\n{sess_lines}",
+                where="data.compare",
+                fix=(
+                    "Pass --session RUN to compare a single session, "
+                    "or --all-sessions (totals double-count)"
+                ),
+            )
+        warning_msg = (
+            f"Warning: combining {len(sessions)} sessions on {date_val.isoformat()}; "
+            "totals double-count across sessions"
+        )
+    elif session_id is not None and sessions and session_id not in sessions:
+        avail = ", ".join(sorted(sessions))
+        raise DataError(
+            what=f"Session '{session_id}' not found on {date_val.isoformat()} (available: {avail})",
+            where="data.compare",
+            fix="Pass one of the available --session ids",
         )
 
     ds = data_service
@@ -447,7 +517,7 @@ def compare_ticks_with_source(
 
     start_dt = datetime.combine(date_val, time(0, 0), tzinfo=_EXCH_TZ).astimezone(UTC)
     end_dt = datetime.combine(date_val, time(23, 59, 59), tzinfo=_EXCH_TZ).astimezone(UTC)
-    report = CompareReport(date_val=date_val, source=source, tolerance_pct=tol)
+    report = CompareReport(date_val=date_val, source=source, tolerance_pct=tol, warning=warning_msg)
 
     refusals: list[tuple[str, str | None, str | None]] = []
     for sym in sym_list:
@@ -461,6 +531,7 @@ def compare_ticks_with_source(
             tol,
             runtime,
             builder_factory=builder_factory,
+            session_id=session_id,
         )
         if b_err or s_err:
             refusals.append((sym, b_err, s_err))

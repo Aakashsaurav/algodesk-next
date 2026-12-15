@@ -833,6 +833,12 @@ def data_compare(
     source: str = typer.Option(
         "yfinance", "--source", help="Data source broker plugin to compare against"
     ),
+    session: str | None = typer.Option(
+        None, "--session", help="Filter recorded ticks to a single session_id"
+    ),
+    all_sessions: bool = typer.Option(
+        False, "--all-sessions", help="Combine all sessions (totals double-count)"
+    ),
 ) -> None:
     """Compare in-memory tick-built 1m bars against vendor source 1m bars."""
     from algodesk.data.compare import compare_ticks_with_source
@@ -856,7 +862,11 @@ def data_compare(
             runtime=rt,
             data_service=_build_data_service(rt, source),
             builder_factory=_make_builder,
+            session_id=session,
+            all_sessions=all_sessions,
         )
+        if rep.warning:
+            typer.echo(rep.warning)
         _format_and_print_compare_table(rep, date_val, source)
 
 
