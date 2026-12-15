@@ -1,0 +1,38 @@
+allocated_capital = 100000
+
+[run]
+name = "demo_mcx_observe"
+mode = "paper"
+stop_time = "23:20"
+
+[data_source]
+plugin = "upstox"
+auth_priority = ["analytics", "oauth"]
+
+[execution_venue]
+plugin = "sim"
+seed = 7
+
+[fees]
+schedule = "zerodha_nse"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "mcx"
+
+[secrets]
+plugin = "keychain"
+
+[universe]
+symbols = [
+    "MCX:FUT:GOLD:2027-02-05",
+    "MCX:FUT:GOLDM:2027-01-05",
+]
+
+[[strategies]]
+plugin = "sma_cross"
+risk_profile = "conservative"
+params = { timeframe = "1m", fast = 3, slow = 8, qty = 1, exit_time = "23:10", product = "MIS" }
+
+[[notifiers]]
+plugin = "telegram"
