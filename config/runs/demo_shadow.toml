@@ -46,3 +46,7 @@ params = { timeframe = "1m", fast = 3, slow = 8, qty = 1, exit_time = "15:15", p
 
 [[notifiers]]
 plugin = "telegram"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "mcx"
