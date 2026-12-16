@@ -36,6 +36,7 @@ symbols = [
 [[strategies]]
 plugin = "sma_cross"
 risk_profile = "conservative"
+machinery_test = true
 params = { timeframe = "1m", fast = 5, slow = 10, qty = 1, exit_time = "21:10" }
 
 [[notifiers]]

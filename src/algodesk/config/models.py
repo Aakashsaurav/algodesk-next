@@ -139,6 +139,7 @@ class StrategyConfig(PluginRef):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     risk_profile: str
+    machinery_test: bool | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
 

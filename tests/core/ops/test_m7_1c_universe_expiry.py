@@ -88,7 +88,8 @@ def _make_run_project(
         'exchange = "mcx"\n\n'
         "[[strategies]]\n"
         'plugin = "sma_cross"\n'
-        'risk_profile = "conservative"\n\n'
+        'risk_profile = "conservative"\n'
+        "machinery_test = true\n\n"
         f"{venue_block}"
     )
     return proj

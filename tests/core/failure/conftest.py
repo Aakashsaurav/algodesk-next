@@ -226,6 +226,7 @@ symbols = [
 [[strategies]]
 plugin = "sma_cross"
 risk_profile = "{risk_profile}"
+machinery_test = true
 params = {{ timeframe = "1m", fast = {fast}, slow = {slow}, qty = {qty}, \
 exit_time = "{exit_time}", product = "{product}", outage_policy = "{outage_policy}"{stop_part} }}
 

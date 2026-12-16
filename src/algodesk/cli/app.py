@@ -12,6 +12,7 @@ import typer
 
 from algodesk.api.errors import AlgoDeskError
 from algodesk.cli import common
+from algodesk.cli.campaign import campaign_app
 from algodesk.cli.common import (
     CliState,
     _get_cli_state,
@@ -40,6 +41,7 @@ from algodesk.cli.secrets import secrets_app
 from algodesk.cli.session import session_app
 from algodesk.cli.shadow import shadow_app
 from algodesk.cli.spike import spike_app
+from algodesk.cli.strategy import strategy_app
 from algodesk.cli.telegram import telegram_app
 from algodesk.cli.zerodha import zerodha_app
 from algodesk.ops.checks import build_core_checks
@@ -180,6 +182,8 @@ app.add_typer(shadow_app, name="shadow")
 app.add_typer(zerodha_app, name="zerodha")
 app.add_typer(telegram_app, name="telegram")
 app.add_typer(runner_app, name="runner")
+app.add_typer(strategy_app, name="strategy")
+app.add_typer(campaign_app, name="campaign")
 app.add_typer(spike_app, name="spike")
 app.add_typer(
     __import__("algodesk.cli.indicators", fromlist=["indicators_app"]).indicators_app,

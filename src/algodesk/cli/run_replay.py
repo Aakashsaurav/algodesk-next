@@ -163,6 +163,8 @@ def run_cmd(
             )
             resolved_univ = prep_runner._resolve_universe()
             typer.echo(f"Resolved universe size: {len(resolved_univ)}")
+            if any(getattr(s, "machinery_test", False) for s in getattr(eff.run, "strategies", [])):
+                typer.echo("Lifecycle: machinery test, no lifecycle claim")
             typer.echo("Doctor pre-start check: 0 critical")
             typer.echo(f"Preparation complete for run '{run_name}': all OK, doctor 0 critical")
             return
@@ -219,6 +221,8 @@ def run_cmd(
                         f"Strategies:        {', '.join(s.plugin for s in strats)}",
                     ]
                 )
+                if any(getattr(s, "machinery_test", False) for s in strats):
+                    plan_lines.append("Lifecycle:         machinery test, no lifecycle claim")
             plan_lines.extend(
                 [
                     "Doctor checks:     0 critical, 0 warnings",

@@ -1640,7 +1640,80 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
     if mode_str in ("paper", "shadow", "observe", "live"):
         checks.append(_build_universe_expiry_check(runtime, eff.run))
         checks.append(_build_universe_sessions_check(runtime, eff.run))
+        checks.append(_build_strategy_lifecycle_check(runtime, eff.run))
     return checks
+
+
+def _build_strategy_lifecycle_check(runtime: Runtime, run_cfg: Any) -> DoctorCheck:
+    """Enforce strategy lifecycle state >= paper on paper/shadow/live runs."""
+
+    def _run() -> CheckResult:
+        from algodesk.api.kinds import PluginKind
+        from algodesk.results.lifecycle import (
+            LifecycleState,
+            LifecycleStore,
+            format_lifecycle_refusal,
+            is_machinery_plugin,
+        )
+
+        strats = getattr(run_cfg, "strategies", None) or []
+        store = LifecycleStore(runtime.paths.data / "state" / "strategies.db")
+        machinery_used: list[str] = []
+
+        for s_cfg in strats:
+            p_name = s_cfg.plugin
+            if getattr(s_cfg, "machinery_test", False):
+                if not is_machinery_plugin(p_name, runtime.params, root=runtime.root):
+                    return CheckResult(
+                        ok=False,
+                        severity=Severity.CRITICAL,
+                        message=(
+                            f"Strategy '{p_name}' sets machinery_test=true "
+                            "but is not in lifecycle.machinery_only"
+                        ),
+                        fix=f"Remove machinery_test=true or promote '{p_name}' to paper",
+                    )
+                machinery_used.append(p_name)
+                continue
+
+            try:
+                p_info = runtime.plugins.info(PluginKind.STRATEGY, p_name)
+            except Exception as exc:
+                return CheckResult(
+                    ok=False,
+                    severity=Severity.CRITICAL,
+                    message=f"Strategy plugin '{p_name}' not found: {exc}",
+                    fix=f"Ensure strategy plugin '{p_name}' exists under plugins/strategies/",
+                )
+
+            eff_status = store.effective_status(p_name, p_info.code_hash)
+            if eff_status.effective_state not in (
+                LifecycleState.PAPER,
+                LifecycleState.LIVE_CANDIDATE,
+            ):
+                what, _where, fix = format_lifecycle_refusal(p_name, eff_status.effective_label)
+                return CheckResult(
+                    ok=False,
+                    severity=Severity.CRITICAL,
+                    message=what,
+                    fix=fix,
+                )
+
+        if machinery_used:
+            return CheckResult(
+                ok=True,
+                message=(
+                    f"Strategy lifecycle OK (machinery test, no lifecycle claim: "
+                    f"{', '.join(machinery_used)})"
+                ),
+            )
+        return CheckResult(ok=True, message="All strategies meet paper lifecycle requirement")
+
+    return DoctorCheck(
+        id="strategy.lifecycle",
+        severity=Severity.CRITICAL,
+        run=_run,
+    )
 
 
 def _resolve_expiry_warn_days(runtime: Runtime) -> int:

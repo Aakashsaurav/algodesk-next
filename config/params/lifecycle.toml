@@ -1,0 +1,10 @@
+# Strategy lifecycle and campaign governance parameters
+
+[[param]]
+name = "lifecycle.machinery_only"
+type = "str"
+default = "sma_cross"
+scope = "global"
+tighten = "none"
+description = "Comma-separated strategy plugin names restricted to machinery tests (cannot be promoted)"
+owner = "results"

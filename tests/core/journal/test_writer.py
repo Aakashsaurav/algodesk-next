@@ -191,7 +191,8 @@ def test_backpressure_error_raises_and_warns_without_dropping(
                 j.append("test.event", {"idx": 4})
 
         stall_event.set()
-        time.sleep(0.05)
+        j.settings = _settings(flush_ms=1000, max_buf=2, timeout_ms=2000)
+        j.flush()
 
 
 # Backward-compatible alias for test discovery/historical references
@@ -233,6 +234,7 @@ def test_backpressure_accepted_events_persist_after_error(
 
         # Unblock worker and flush
         stall_event.set()
+        j.settings = _settings(flush_ms=500, max_buf=2, timeout_ms=2000)
         j.flush()
         j.end_run("ok")
 

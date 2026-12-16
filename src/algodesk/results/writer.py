@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -769,7 +770,14 @@ class ResultsWriter:
             )
             disclaimer = f"Note: {assumptions}\n"
         else:
-            disclaimer = f"Note: {open_note}Simulated paper fills assume zero impact.\n"
+            machinery_note = (
+                " machinery test, no lifecycle claim."
+                if self._is_machinery_run(summary_info)
+                else ""
+            )
+            disclaimer = (
+                f"Note: {open_note}Simulated paper fills assume zero impact.{machinery_note}\n"
+            )
 
         by_ex = metrics.get("feed_delay_p95_by_exchange")
         fd_clause = ""
@@ -1255,6 +1263,13 @@ class ResultsWriter:
         except Exception as exc:
             logger.warning("Failed writing equity.csv: %s", exc)
 
+    def _is_machinery_run(self, summary_info: Mapping[str, Any] | None) -> bool:
+        """Return True if the run config marks any strategy with machinery_test = true."""
+        if summary_info and summary_info.get("machinery_test"):
+            return True
+        cfg_txt = getattr(self, "_effective_config_text", "") or ""
+        return bool(re.search(r"machinery_test\s*[:=]\s*true", cfg_txt, re.IGNORECASE))
+
     def _write_session_md(
         self,
         session_text: str | None,
@@ -1276,6 +1291,11 @@ class ResultsWriter:
                 f"Net P&L: ₹{net_pnl:.2f} | Trades: {trades} | Max DD: {max_dd:.2f}%\n"
                 f"Status: {summary_info.get('verdict', 'COMPLETED')}\n"
             )
+        if (
+            self._is_machinery_run(summary_info)
+            and "machinery test, no lifecycle claim" not in content
+        ):
+            content = content.rstrip("\n") + "\nLifecycle: machinery test, no lifecycle claim\n"
         self._write_text_file("session.md", content)
 
     def _write_text_file(self, filename: str, content: str) -> None:

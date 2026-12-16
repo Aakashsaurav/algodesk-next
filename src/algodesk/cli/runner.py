@@ -341,6 +341,7 @@ symbols = ["NSE:EQ:RELIANCE"]
 [[strategies]]
 plugin = "sma_cross"
 risk_profile = "conservative"
+machinery_test = true
 params = { timeframe = "1m", fast = 3, slow = 7, qty = 1, product = "MIS" }
 """,
             encoding="utf-8",

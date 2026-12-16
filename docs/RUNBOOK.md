@@ -327,5 +327,19 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 - In `paper`, `shadow`, `observe`, and `live` modes, `universe.sessions` fails closed before start (`run`, `run --prepare`, `runner morning`) if any universe instrument has no session mapping, missing `[[calendars]]`, or missing `market.<exchange>.<segment>.*` keys.
 - If a no-session tick ever arrives during a run, `feed.no_session` is journaled once per instrument, `no_session_instruments` is recorded in `metrics.json`, and `session report` prints a `No session:` line.
 
+## Strategy lifecycle and campaign plans (M8-1)
+- **Inspect state and missing evidence**:
+  - `uv run algodesk strategy status [NAME]` — shows stored state, effective state (`needs re-promotion` if plugin `code_hash` changed), and `(machinery_only)` marker.
+  - `uv run algodesk strategy evidence NAME [--run RUN_ID] [--plan FILE]` — lists present and missing evidence per transition.
+- **Promote, demote, retire**:
+  - `uv run algodesk strategy promote NAME --to backtested --run RUN_ID --note "..." [--ack-low-trades "..."] [--accept-fee-fallback]`
+  - `uv run algodesk strategy promote NAME --to paper --plan config/campaigns/<name>.toml --note "..."`
+  - `uv run algodesk strategy promote NAME --to live_candidate --note "..." --override "<reason>"` (requires typing `OVERRIDE NAME`, journals `lifecycle.override`, sends best-effort Telegram notice; without `--override`, refuses until M8-4). Promotion to `live` is always refused (`M9 gates, PRD 8.5`).
+  - `uv run algodesk strategy demote NAME --reason "..."` / `uv run algodesk strategy retire NAME --reason "..."`
+- **Campaign plan validation**:
+  - `uv run algodesk campaign plan check config/campaigns/rotation_nifty50_c1.toml` — validates the strict TOML schema, prints the canonical sha256 hash, and warns if the target run file does not exist yet.
+- **Machinery-only runs (`sma_cross`)**:
+  - `sma_cross` is listed in `lifecycle.machinery_only` and cannot be promoted. Paper/shadow runs using it set `machinery_test = true` under `[[strategies]]` and print `machinery test, no lifecycle claim` in `run --prepare`, `run --dry-run`, `SUMMARY.md`, and `session.md`.
+
 
 

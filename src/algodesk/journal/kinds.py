@@ -107,6 +107,9 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "shadow.request",
     "shadow.cancel",
     "shadow.invalid",
+    # Strategy lifecycle events (M8-1)
+    "lifecycle.change",
+    "lifecycle.override",
 }
 
 

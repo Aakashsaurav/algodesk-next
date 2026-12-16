@@ -1,0 +1,20 @@
+# Draft campaign plan for screen_rotation on Nifty 50 (M8 design §4.2, Proposed values)
+
+name = "rotation_nifty50_c1"
+strategy = "screen_rotation"
+run = "campaign_rotation"
+risk_profile = "swing"
+start_after = "2026-12-21"
+min_sessions = 20
+min_trades = 30
+exception = "swing strategy: at least 4 rebalances instead of 30 trades"
+min_rebalances = 4
+
+[criteria]
+completed_sessions_pct = 95
+unhandled_exceptions = 0
+replay_equal_pct = 100
+signal_agreement_pct = 90
+median_entry_slippage_bps_max = 10
+hard_limit_breaches = 0
+unreviewed_blocks = 0

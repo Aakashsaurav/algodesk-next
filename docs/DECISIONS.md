@@ -708,6 +708,16 @@ ADR-072 not used (numbering gap).
   3. If ticks ever arrive during a run for an instrument with no configured market session, `SessionRunner` logs a warning and journals `feed.no_session` once per instrument, records `no_session_instruments` in `metrics.json` (additive), and `session report` prints a `No session:` line.
 - **Consequences:** Derivative instruments (MCX FUT/OPT, NSE/BSE FUT/OPT) build bars and trigger strategy signals across their full exchange sessions without altering recorded NSE equity replays or `result_hash`, and misconfigured run calendars fail closed before start.
 
+## ADR-128: Strategy lifecycle store, pre-start enforcement, and campaign plan schema (M8-1)
+- **Status:** Accepted (2026-12-16)
+- **Context:** Unpromoted or code-modified strategies could be started in paper/shadow runs without recorded backtest evidence or a pre-written campaign plan.
+- **Decision:**
+  1. Persist strategy lifecycle state in WAL SQLite `data/state/strategies.db` (`strategy_lifecycle` + append-only `lifecycle_history` guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers), defaulting unrecorded plugins to `draft` and dropping effective state to `draft` (`"needs re-promotion"`) whenever `registry.code_hash` changes.
+  2. Expose `algodesk strategy status|evidence|promote|demote|retire` (`src/algodesk/cli/strategy.py`): `draft -> backtested` verifies results index membership, current code hash, `readiness.json` zero problems, `out_of_sample`, `trial_number`, `--accept-fee-fallback` if `fees.fallback_used > 0`, and `--ack-low-trades` if `trades < report.min_trades`; `backtested -> paper` verifies a valid campaign plan and existing risk profile; `paper -> live_candidate` refuses until M8-4 unless `--override` with typed `OVERRIDE <name>` confirmation (journaling `lifecycle.override` and best-effort Telegram notice); `-> live` is always refused (`"M9 gates, PRD 8.5"`).
+  3. Enforce `strategy.lifecycle` (CRITICAL) in `build_run_checks` for `paper`, `shadow`, and `live` modes (never `backtest`, `replay`, or `research`), unless `[[strategies]] machinery_test = true` and the plugin is in `lifecycle.machinery_only` (`"sma_cross"`), which prints `"machinery test, no lifecycle claim"` in `run --prepare`, `run --dry-run`, `SUMMARY.md`, and `session.md`.
+  4. Define strict Pydantic `CampaignPlan` / `CampaignCriteria` schema and canonical sha256 hash (`src/algodesk/results/campaign_plan.py`), `algodesk campaign plan check`, and draft `config/campaigns/rotation_nifty50_c1.toml`. Register journal kinds `lifecycle.change` and `lifecycle.override`.
+- **Consequences:** Paper and shadow runs fail closed before start if a strategy is unpromoted or stale, while `sma_cross` machinery runs remain explicitly labelled and non-promotable.
+
 
 
 

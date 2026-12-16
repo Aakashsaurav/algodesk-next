@@ -387,7 +387,7 @@ Each row: ID · requirement · priority · acceptance test. Every section starts
 | FR-STR-7 | Reusable helpers for risk-first sizing (stop → rupee risk → quantity) and stops/targets. | P1 | Unit tests |
 | FR-STR-8 | Declarative rule strategies (TOML entry/exit rules, sizing, stops). Deferred: v1 strategies are Python (decided 17 Oct). | P3 | Not in v1 |
 | FR-STR-9 | Several strategies run together under shared account-level risk. | P2 | Test |
-| FR-STR-10 | The lifecycle state of each strategy is stored and enforced (§5). | P1 | Promotion test |
+| FR-STR-10 | The lifecycle state of each strategy is stored and enforced (§5). *(Partial: store and enforcement done, live-candidate evidence in M8-4)* | P1 | Promotion test |
 
 ### 4.8 Backtesting (FR-BKT)
 **In short:** backtest is a mode of the same engine, with conservative cost and fill models and loud data checks.
