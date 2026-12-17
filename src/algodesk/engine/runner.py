@@ -229,6 +229,7 @@ class SessionRunner:
             self._recorded_events_by_seq: dict[int, list[dict[str, Any]]] = {}
             self._recorded_stop_seq: int | None = None
             self._recorded_stop_reason: str | None = None
+            self._has_recorded_guard_seqs: bool = False
             if events_jsonl.is_file():
                 try:
                     for line in events_jsonl.read_text(encoding="utf-8").splitlines():
@@ -245,11 +246,28 @@ class SessionRunner:
                         if (
                             k
                             in (
+                                "feed.disconnected",
+                                "feed.connected",
+                                "feed.gap",
+                                "guard.state",
+                                "system.suspended",
+                            )
+                            and seq is not None
+                        ):
+                            self._has_recorded_guard_seqs = True
+                        if (
+                            k
+                            in (
                                 "bar.timer_close",
                                 "timer.strategy",
                                 "market.closing",
                                 "portfolio.snapshot",
                                 "control.command",
+                                "feed.disconnected",
+                                "feed.connected",
+                                "feed.gap",
+                                "guard.state",
+                                "system.suspended",
                                 "run.end",
                             )
                             and seq is not None
@@ -297,6 +315,7 @@ class SessionRunner:
             self._recorded_seq_idx = 0
             self._recorded_stop_seq = None
             self._recorded_stop_reason = None
+            self._has_recorded_guard_seqs = False
 
         if replay_dates:
             cleaned_dates: list[str] = []
@@ -407,6 +426,11 @@ class SessionRunner:
         self._last_tick_recv_ts: datetime | None = None
         self._tick_seq: int = 0
         self._dispatched_seq: int = 0
+        self._campaign_state_in: dict[str, Any] | None = None
+        self._campaign_prev_hash: str | None = None
+        self._campaign_plan_hash: str | None = None
+        self._campaign_state_ok: bool = True
+        self._corp_action_holds: list[dict[str, Any]] = []
         self._active_feed_task: asyncio.Task[Any] | None = None
         self._active_feed_stream: Any = None
         self._bars_closed: int = 0
@@ -579,6 +603,8 @@ class SessionRunner:
                     config_hash=config_hash,
                     registry_hash="core",
                 )
+                self._restore_campaign_state_if_needed(components, clock, journal)
+                self._check_corp_actions_at_start(components, clock, journal)
                 try:
                     self._journal_initial_bytes = (
                         journal.db_path.stat().st_size if journal.db_path.exists() else 0
@@ -1258,6 +1284,8 @@ class SessionRunner:
             risk_state=risk_state,
             clock=clock,
             journal=journal,
+            seq_fn=lambda: self._tick_seq,
+            replay_recorded_guards=bool(self._is_replay and self._has_recorded_guard_seqs),
         )
         return risk_engine, killswitch, monitor
 
@@ -2315,6 +2343,44 @@ class SessionRunner:
             elif kind == "control.command":
                 if self._control_service is not None:
                     self._control_service.apply_recorded(p, now=clock.now())
+            elif kind in ("feed.disconnected", "feed.gap"):
+                self._feed_halted = True
+                if self._outage_mgr is not None:
+                    self._outage_mgr.on_feed_disconnected(clock.now())
+                self._feed_gaps += 1
+                journal.append(
+                    kind,
+                    {
+                        "state": p.get("state", "disconnected"),
+                        "details": p.get("details", ""),
+                        "seq": seq,
+                    },
+                )
+            elif kind == "feed.connected":
+                self._feed_halted = False
+                if self._outage_mgr is not None:
+                    self._outage_mgr.on_feed_connected(clock.now())
+                journal.append(
+                    "feed.connected",
+                    {
+                        "state": p.get("state", "connected"),
+                        "details": p.get("details", ""),
+                        "seq": seq,
+                    },
+                )
+            elif kind == "system.suspended":
+                journal.append(
+                    "system.suspended",
+                    {
+                        "seconds": p.get("seconds", 0.0),
+                        "wall_start": p.get("wall_start", ""),
+                        "wall_end": p.get("wall_end", ""),
+                        "seq": seq,
+                    },
+                )
+            elif kind == "guard.state":
+                if self._health_guards is not None:
+                    self._health_guards.apply_recorded_transition(p, now_dt=clock.now())
             elif kind == "run.end":
                 self.stop(reason="end of session")
 
@@ -2417,6 +2483,16 @@ class SessionRunner:
                     c["recorder"].on_market_event(ev, seq=curr_seq)
                 except Exception as exc:
                     notify.notify_error(f"Recorder disk full or error: {exc}", "recorder")
+
+            # 1b. Replay any recorded events strictly before curr_seq (e.g. inter-tick halts)
+            if self._is_replay and self._pending_recorded_seqs:
+                while (
+                    self._recorded_seq_idx < len(self._pending_recorded_seqs)
+                    and self._pending_recorded_seqs[self._recorded_seq_idx] < curr_seq
+                ):
+                    due_seq = self._pending_recorded_seqs[self._recorded_seq_idx]
+                    self._recorded_seq_idx += 1
+                    await self._apply_recorded_events(due_seq, c, clock, journal)
 
             # 2. Market event handling
             if isinstance(ev, Quote):
@@ -2578,7 +2654,10 @@ class SessionRunner:
                     if self._outage_mgr is not None:
                         self._outage_mgr.on_feed_connected(clock.now())
                     logger.info("Feed connected: %s", ev.details)
-                    journal.append("feed.connected", {"state": ev.state, "details": ev.details})
+                    journal.append(
+                        "feed.connected",
+                        {"state": ev.state, "details": ev.details, "seq": curr_seq},
+                    )
                 elif ev.state in ("disconnected", "gap"):
                     self._feed_halted = True
                     if self._outage_mgr is not None:
@@ -2586,7 +2665,10 @@ class SessionRunner:
                     self._feed_gaps += 1
                     kind = "feed.gap" if ev.state == "gap" else "feed.disconnected"
                     logger.warning("Feed disconnected: %s", ev.details)
-                    journal.append(kind, {"state": ev.state, "details": ev.details})
+                    journal.append(
+                        kind,
+                        {"state": ev.state, "details": ev.details, "seq": curr_seq},
+                    )
 
             # 3. Process venue execution events
             if d_venue_q is None or not d_venue_q.empty():
@@ -2955,6 +3037,7 @@ class SessionRunner:
                             "seconds": ev.seconds,
                             "wall_start": ev.wall_start,
                             "wall_end": ev.wall_end,
+                            "seq": self._tick_seq,
                         },
                     )
                     notify.notify_error(
@@ -4444,6 +4527,9 @@ class SessionRunner:
             "strategy_bars_handled": self._strategy_bars_handled,
             "strategy_signals": self._signals_count,
         }
+        if self._corp_action_holds:
+            metrics["corp_action_hold_flagged"] = True
+            metrics["corp_action_holds"] = list(self._corp_action_holds)
 
         # 5. Write results
         writer = ResultsWriter(self.run_id, results_dir=self.runtime.paths.results)
@@ -4664,6 +4750,17 @@ class SessionRunner:
         if self._health_guards is not None:
             self._health_guards.flush_warn_digest(clock.now())
 
+        if self._campaign_state_in is not None:
+            try:
+                (res_path / "state_in.json").write_text(
+                    json.dumps(self._campaign_state_in, indent=2, sort_keys=True, default=str),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                logger.warning("Failed to write state_in.json copy: %s", exc)
+
+        self._write_campaign_state_snapshot(c, clock, journal, res_hash)
+
         if notify is not None:
             tg_lines = [
                 ln
@@ -4680,6 +4777,249 @@ class SessionRunner:
 
         self._export_run_events(res_path, journal)
         return res_path
+
+    def _resolve_campaign_plan_hash(self) -> str | None:
+        if not self.run_config or self.run_config.campaign is None:
+            return None
+        plan_ref = self.run_config.campaign.plan
+        if not plan_ref:
+            return None
+        from algodesk.results.campaign_plan import load_campaign_plan
+
+        plan_path = Path(plan_ref)
+        if not plan_path.is_absolute():
+            plan_path = self.runtime.root / plan_path
+        _plan, plan_hash = load_campaign_plan(plan_path)
+        return str(plan_hash)
+
+    def _restore_campaign_state_if_needed(
+        self, c: dict[str, Any], clock: Clock, journal: Journal
+    ) -> None:
+        """Restore campaign state at start (or state_in.json in replay). Fails closed."""
+        from algodesk.results.campaign_state import CampaignStateStore, verify_snapshot_payload
+
+        if self._is_replay and self.replay_session:
+            state_in_path = self.runtime.paths.results / self.replay_session / "state_in.json"
+            if not state_in_path.is_file():
+                return
+            try:
+                raw = state_in_path.read_text(encoding="utf-8")
+                state_in = json.loads(raw)
+                verify_snapshot_payload(state_in, source=str(state_in_path))
+                self._apply_campaign_state_in(c, state_in)
+                self._campaign_state_in = state_in
+                journal.append(
+                    "state.restore",
+                    {
+                        "source": "replay_state_in",
+                        "date": state_in.get("date"),
+                        "snapshot_hash": state_in.get("snapshot_hash"),
+                    },
+                )
+            except Exception as exc:
+                self._campaign_state_ok = False
+                journal.append("state.mismatch", {"source": str(state_in_path), "error": str(exc)})
+                if isinstance(exc, AlgoDeskError):
+                    raise
+                raise SafetyViolation(
+                    what=f"Failed to restore replay state_in.json: {exc}",
+                    where=str(state_in_path),
+                    fix="Ensure state_in.json in the recorded results folder is valid.",
+                ) from exc
+            return
+
+        if (
+            not self.run_config
+            or self.run_config.campaign is None
+            or self._is_replay
+            or self.mode == Mode.BACKTEST
+        ):
+            return
+
+        camp_name = self.run_config.campaign.name
+        notify: NotifyBridge | None = c.get("notify")
+        try:
+            plan_hash = self._resolve_campaign_plan_hash()
+            self._campaign_plan_hash = plan_hash
+            store = CampaignStateStore(self.runtime.root, camp_name)
+            state_in = store.load_latest(expected_plan_hash=plan_hash)
+        except Exception as exc:
+            self._campaign_state_ok = False
+            journal.append("state.mismatch", {"campaign": camp_name, "error": str(exc)})
+            if notify is not None:
+                try:
+                    notify.notify_error(str(exc), source="campaign.state")
+                except Exception:
+                    pass
+            if isinstance(exc, AlgoDeskError):
+                raise
+            raise SafetyViolation(
+                what=f"Campaign '{camp_name}' state load failed: {exc}",
+                where=f"data/campaigns/{camp_name}/state",
+                fix="Verify campaign state with 'algodesk campaign state verify'.",
+            ) from exc
+
+        if state_in is None:
+            return
+
+        self._campaign_state_in = state_in
+        self._campaign_prev_hash = str(state_in["snapshot_hash"])
+        self._apply_campaign_state_in(c, state_in)
+        journal.append(
+            "state.restore",
+            {
+                "campaign": camp_name,
+                "date": state_in.get("date"),
+                "snapshot_hash": state_in.get("snapshot_hash"),
+            },
+        )
+
+    def _apply_campaign_state_in(self, c: dict[str, Any], state_in: Mapping[str, Any]) -> None:
+        ledger = c.get("ledger")
+        if ledger is not None and isinstance(state_in.get("ledger"), Mapping):
+            ledger.restore_state(state_in["ledger"], reset_day_baseline=True)
+        strat_rt = c.get("strat_rt")
+        if strat_rt is not None and isinstance(state_in.get("strategy"), Mapping):
+            strat_rt.restore(state_in["strategy"])
+        ctrl = state_in.get("control")
+        if isinstance(ctrl, Mapping):
+            rs = c.get("risk_state") or getattr(c.get("monitor"), "risk_state", None)
+            if rs is not None and isinstance(ctrl.get("risk_state"), Mapping):
+                rs.restore_state(ctrl["risk_state"])
+            mon = c.get("monitor")
+            if mon is not None and isinstance(ctrl.get("risk_monitor"), Mapping):
+                mon.restore_state(ctrl["risk_monitor"])
+
+    def _write_campaign_state_snapshot(
+        self, c: dict[str, Any], clock: Clock, journal: Journal, session_result_hash: str
+    ) -> None:
+        if (
+            not self.run_config
+            or self.run_config.campaign is None
+            or self._is_replay
+            or self.mode == Mode.BACKTEST
+            or self.dry_run
+            or not self._campaign_state_ok
+        ):
+            return
+
+        camp_name = self.run_config.campaign.name
+        oms: OrderManager | None = c.get("oms")
+        notify: NotifyBridge | None = c.get("notify")
+        if oms is not None:
+            open_states = (
+                OrderState.CREATED,
+                OrderState.SUBMITTED,
+                OrderState.ACKNOWLEDGED,
+                OrderState.PARTIALLY_FILLED,
+                OrderState.UNKNOWN,
+                OrderState.RECONCILING,
+            )
+            open_orders = [
+                f"{ref} ({getattr(o, 'instrument', '')} {getattr(o, 'state', '')})"
+                for ref, o in sorted(oms.orders.items())
+                if getattr(o, "state", None) in open_states
+            ]
+            if open_orders:
+                msg = (
+                    f"Cannot write campaign state snapshot with open orders: "
+                    f"{', '.join(open_orders)}"
+                )
+                journal.append(
+                    "state.mismatch", {"campaign": camp_name, "open_orders": open_orders}
+                )
+                if notify is not None:
+                    try:
+                        notify.notify_error(msg, source="campaign.state")
+                    except Exception:
+                        pass
+                raise SafetyViolation(
+                    what=msg,
+                    where=f"campaign:{camp_name}",
+                    fix="Ensure all open orders are cancelled or closed before snapshot.",
+                )
+
+        from algodesk.results.campaign_state import CampaignStateStore
+
+        ist_date = clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        ledger = c.get("ledger")
+        strat_rt = c.get("strat_rt")
+        rs = c.get("risk_state") or getattr(c.get("monitor"), "risk_state", None)
+        mon = c.get("monitor")
+        ledger_state = ledger.export_state() if ledger is not None else {}
+        strategy_state = strat_rt.state() if strat_rt is not None else {}
+        control_state = {
+            "risk_state": rs.export_state() if rs is not None else {},
+            "risk_monitor": mon.export_state() if mon is not None else {},
+        }
+        code_ver = "0.1.0"
+        store = CampaignStateStore(self.runtime.root, camp_name)
+        snap_path, snap_payload = store.write_snapshot(
+            ist_date=ist_date,
+            run_id=self.run_id,
+            previous_snapshot_hash=self._campaign_prev_hash,
+            plan_hash=self._campaign_plan_hash,
+            code_version=code_ver,
+            session_result_hash=session_result_hash,
+            ledger_state=ledger_state,
+            strategy_state=strategy_state,
+            control_state=control_state,
+            clock=clock,
+        )
+        journal.append(
+            "state.snapshot",
+            {
+                "campaign": camp_name,
+                "date": ist_date,
+                "path": str(snap_path),
+                "snapshot_hash": snap_payload["snapshot_hash"],
+            },
+        )
+
+    def _check_corp_actions_at_start(
+        self, c: dict[str, Any], clock: Clock, journal: Journal
+    ) -> None:
+        """Check held instruments for corporate actions on today's IST date (read-only)."""
+        if self._is_replay or self.mode == Mode.BACKTEST:
+            return
+        from algodesk.results.campaign_state import check_held_corp_actions
+        from algodesk.risk.state import ResetRule, Scope, TripAction, TripPolicy
+
+        ledger = c.get("ledger")
+        ist_date = clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
+        hits = check_held_corp_actions(self.runtime.paths.data, ledger, ist_date)
+        if not hits:
+            return
+
+        rs = c.get("risk_state") or getattr(c.get("monitor"), "risk_state", None)
+        notify: NotifyBridge | None = c.get("notify")
+        policy = TripPolicy(
+            scope=Scope.INSTRUMENT,
+            action=TripAction.BLOCK_ENTRIES,
+            reset=ResetRule.MANUAL,
+        )
+        for hit in hits:
+            inst_str = str(hit["instrument"])
+            msg = (
+                f"Corporate action hold-block on {inst_str}: "
+                f"{hit['type']} ({hit['status']}) on ex-date {hit['ex_date']}"
+            )
+            if rs is not None:
+                rs.add_block(
+                    policy=policy,
+                    rule="corp_action.hold_block",
+                    reason=msg,
+                    values=hit,
+                    target=inst_str,
+                    now=clock.now(),
+                )
+            journal.append("corp_action.hold_block", hit)
+            if notify is not None:
+                try:
+                    notify.notify_error(msg, source="corp_action.hold_block")
+                except Exception:
+                    pass
+            self._corp_action_holds.append(hit)
 
     def _export_run_events(self, res_path: Path, journal: Journal | None = None) -> None:
         """Export session journal events to events.jsonl in results folder."""

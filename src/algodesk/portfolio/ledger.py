@@ -274,6 +274,67 @@ class PortfolioLedger:
             margin_used=self.margin_used,
         )
 
+    def export_state(self) -> dict[str, Any]:
+        """Serialize ledger state (cash, positions, realized P&L, charges) for snapshots."""
+        positions_list = [
+            {
+                "instrument": str(pos.instrument),
+                "product": pos.product.value,
+                "qty": pos.qty,
+                "avg_price": str(pos.avg_price),
+                "realized": str(pos.realized),
+                "unrealized": str(pos.unrealized),
+            }
+            for (_, _), pos in sorted(
+                self._positions.items(), key=lambda kv: (str(kv[0][0]), kv[0][1].value)
+            )
+        ]
+        return {
+            "starting_cash": str(self.starting_cash),
+            "cash": str(self.cash),
+            "start_of_day_equity": str(self._start_of_day_equity),
+            "total_realized": str(self._total_realized),
+            "total_charges": str(self._total_charges),
+            "positions": positions_list,
+        }
+
+    def restore_state(self, state: Mapping[str, Any], *, reset_day_baseline: bool = False) -> None:
+        """Restore ledger state from a serialized snapshot."""
+        self.starting_cash = Decimal(str(state["starting_cash"]))
+        self.cash = Decimal(str(state["cash"]))
+        self._total_realized = Decimal(str(state["total_realized"]))
+        self._total_charges = Decimal(str(state["total_charges"]))
+
+        self._positions.clear()
+        self._keys_by_instrument.clear()
+        raw_positions = state.get("positions", [])
+        if not isinstance(raw_positions, list):
+            raise ValueError("Expected 'positions' list in ledger snapshot")
+        for p in raw_positions:
+            inst = InstrumentId(str(p["instrument"]))
+            prod = Product(str(p["product"]))
+            pos = Position(
+                instrument=inst,
+                product=prod,
+                qty=int(p["qty"]),
+                avg_price=Decimal(str(p["avg_price"])),
+                realized=Decimal(str(p["realized"])),
+                unrealized=Decimal(str(p.get("unrealized", "0.00"))),
+            )
+            key = (inst, prod)
+            self._positions[key] = pos
+            self._keys_by_instrument.setdefault(inst, []).append(key)
+
+        self._margin_dirty = True
+        self._unrealized_dirty = True
+        self._snapshot_positions_cache = None
+        self._state_version += 1
+
+        if reset_day_baseline or "start_of_day_equity" not in state:
+            self._start_of_day_equity = self.equity
+        else:
+            self._start_of_day_equity = Decimal(str(state["start_of_day_equity"]))
+
     def _on_snapshot_timer(self) -> None:
         """Periodic snapshot callback appending portfolio.snapshot to journal."""
         if self.journal is not None and hasattr(self.journal, "append"):

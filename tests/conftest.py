@@ -122,6 +122,7 @@ def _install_real_repo_guards() -> None:
     import algodesk.ops.paths as ops_paths
     import algodesk.ops.runtime as ops_runtime
     import algodesk.params.registry as params_registry
+    import algodesk.results.campaign_state as results_campaign_state
     import algodesk.results.lifecycle as results_lifecycle
     import algodesk.risk.killswitch as risk_ks
     import algodesk.risk.state as risk_state
@@ -134,6 +135,7 @@ def _install_real_repo_guards() -> None:
     orig_pr_init = params_registry.ParamRegistry.__init__
     orig_j_init = journal_writer.Journal.__init__
     orig_ls_init = results_lifecycle.LifecycleStore.__init__
+    orig_cs_init = results_campaign_state.CampaignStateStore.__init__
     orig_sr_init = engine_runner.SessionRunner.__init__
     orig_path_mkdir = Path.mkdir
     orig_path_write_text = Path.write_text
@@ -194,6 +196,13 @@ def _install_real_repo_guards() -> None:
             _assert_not_real_repo_state(db_path)
         orig_ls_init(self, db_path, *a, **kw)
 
+    @functools.wraps(orig_cs_init)
+    def _guarded_cs_init(
+        self: Any, root: Path | str, campaign_name: str, *a: Any, **kw: Any
+    ) -> None:
+        _assert_not_real_repo_state(Path(root) / "data" / "campaigns" / campaign_name)
+        orig_cs_init(self, root, campaign_name, *a, **kw)
+
     @functools.wraps(orig_sr_init)
     def _guarded_sr_init(self: Any, runtime: Any, *a: Any, **kw: Any) -> None:
         if getattr(runtime, "root", None) is not None:
@@ -227,6 +236,7 @@ def _install_real_repo_guards() -> None:
     params_registry.ParamRegistry.__init__ = _guarded_pr_init  # type: ignore[method-assign]
     journal_writer.Journal.__init__ = _guarded_j_init  # type: ignore[method-assign]
     results_lifecycle.LifecycleStore.__init__ = _guarded_ls_init  # type: ignore[method-assign]
+    results_campaign_state.CampaignStateStore.__init__ = _guarded_cs_init  # type: ignore[method-assign]
     engine_runner.SessionRunner.__init__ = _guarded_sr_init  # type: ignore[method-assign]
     Path.mkdir = _guarded_mkdir  # type: ignore[method-assign]
     Path.write_text = _guarded_write_text  # type: ignore[method-assign]

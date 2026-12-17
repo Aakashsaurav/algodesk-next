@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -483,6 +484,40 @@ class RiskState:
                 best_action = b.action
                 best_block = b
         return best_action, best_block
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize current risk blocks for campaign state snapshots."""
+        if not self.in_memory:
+            self._sync()
+        return {
+            "version": 1,
+            "corrupt": self._corrupt,
+            "blocks": [b.to_dict() for b in self._blocks],
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restore risk blocks from snapshot; never less restrictive than existing state."""
+        try:
+            if not isinstance(state, Mapping) or not isinstance(state.get("blocks"), list):
+                raise ValueError("Expected mapping with 'blocks' list")
+            if state.get("corrupt"):
+                raise ValueError("Saved risk state was marked corrupt")
+            restored = [RiskBlock.from_dict(b) for b in state["blocks"]]
+        except Exception as exc:
+            self._corrupt = True
+            self._corrupt_error = str(exc)
+            return
+
+        # Merge with any existing blocks, keeping the stricter action per (scope, target, rule)
+        by_key: dict[tuple[Scope, str, str], RiskBlock] = {}
+        for blk in list(self._blocks) + restored:
+            k = (blk.scope, blk.target, blk.rule)
+            prev = by_key.get(k)
+            if prev is None or action_rank(blk.action) >= action_rank(prev.action):
+                by_key[k] = blk
+        self._blocks = list(by_key.values())
+        if not self.in_memory:
+            self._write_atomic()
 
     def status(self, now: datetime | None = None) -> dict[str, Any]:
         """Return read-only status summary of risk state."""

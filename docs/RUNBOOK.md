@@ -341,5 +341,18 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 - **Machinery-only runs (`sma_cross`)**:
   - `sma_cross` is listed in `lifecycle.machinery_only` and cannot be promoted. Paper/shadow runs using it set `machinery_test = true` under `[[strategies]]` and print `machinery test, no lifecycle claim` in `run --prepare`, `run --dry-run`, `SUMMARY.md`, and `session.md`.
 
+## Campaign state snapshots, corporate-action holds, and replay of halts (M8-2)
+- **Campaign state commands**:
+  - `uv run algodesk campaign state show <name>` — inspect the latest daily snapshot under `data/campaigns/<name>/state/<IST date>.json` (hash, previous hash, cash, positions, active risk blocks).
+  - `uv run algodesk campaign state verify <name> [--plan FILE]` — verify the full SHA-256 hash chain across all daily snapshots and optional plan hash.
+  - On any missing, corrupt, or mismatched snapshot at session start, `SessionRunner` refuses to start with a 3-line error, Telegram alert, and `state.mismatch` journal event. First day starts from `allocated_capital`.
+  - Each session stores a copy of its restored `state_in.json` in `results/<run_id>/`; `algodesk replay --session <run_id>` restores it first.
+- **Corporate-action hold-block**:
+  - At start, held instruments with `confirmed`, `unverified`, `conflict`, or `manual_required` actions on that IST day's `ex_date` receive an instrument-scoped manual `corp_action.hold_block`, alert, and `corp_action.hold_block` journal event.
+  - Acknowledge and clear: `uv run algodesk campaign ack-action <INSTRUMENT> --reason "..."`.
+- **Replay of halts and guard blocks**:
+  - Recordings with `seq` on `feed.disconnected`, `feed.connected`, `feed.gap`, `system.suspended`, and `guard.state` replay those transitions at the exact recorded `seq` with wall-clock guard evaluation switched off.
+  - Legacy recordings without `seq` on halt/guard events (including sessions recorded before M8-2) keep legacy replay behaviour.
+
 
 

@@ -197,6 +197,23 @@ class ShadowConfig(BaseModel):
         return v.strip()
 
 
+class CampaignConfig(BaseModel):
+    """Optional campaign linkage for multi-day paper state snapshots."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    plan: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("[campaign].name must be non-empty")
+        return cleaned
+
+
 class RunConfig(BaseModel):
     """Complete run configuration assembled from layered TOML files."""
 
@@ -215,10 +232,11 @@ class RunConfig(BaseModel):
     notifiers: list[PluginRef] = Field(default_factory=list)
     backtest: BacktestConfig | None = None
     shadow: ShadowConfig | None = None
+    campaign: CampaignConfig | None = None
 
     def __repr_args__(self) -> Any:
         for k, v in super().__repr_args__():
-            if k == "shadow" and v is None:
+            if k in ("shadow", "campaign") and v is None:
                 continue
             yield k, v
 

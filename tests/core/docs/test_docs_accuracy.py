@@ -167,6 +167,11 @@ ALLOWED_NON_PARAM_NAMES = {
     "runner.heartbeat": "Doctor diagnostic check ID for Healthchecks ping URL",
     "os.replace": "Python stdlib atomic file replacement function",
     "secrets.toml": "File secrets store TOML filename",
+    "state.snapshot": "Journal event type for daily campaign state snapshot",
+    "state.restore": "Journal event type for campaign state restoration at start",
+    "state.mismatch": "Journal event type for campaign state verification failure",
+    "corp_action.hold_block": "Journal event type and risk rule for corporate-action hold-block",
+    "state_in.json": "Copied state-in snapshot JSON filename in session results folder",
 }
 
 KNOWN_RUNTIME_PREFIXES = (

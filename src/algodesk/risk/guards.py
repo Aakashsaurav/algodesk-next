@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -66,6 +66,8 @@ class HealthGuards:
         notify: Any | None = None,
         calendar: Any | None = None,
         session_manager: Any | None = None,
+        seq_fn: Callable[[], int] | None = None,
+        replay_recorded_guards: bool = False,
     ) -> None:
         self.params = params
         self.risk_state = risk_state
@@ -74,6 +76,8 @@ class HealthGuards:
         self.notify = notify
         self.calendar = calendar
         self.session_manager = session_manager
+        self._seq_fn = seq_fn
+        self._replay_recorded_guards = replay_recorded_guards
 
         self._last_recv_ts: dict[str, datetime] = {}
         self._last_exch_ts: dict[str, datetime] = {}
@@ -300,20 +304,20 @@ class HealthGuards:
                 target=target,
                 now=now_utc,
             )
-        self._journal_guard(
-            "guard.state",
-            {
-                "state": "active",
-                "rule": rule,
-                "scope": policy.scope.value,
-                "target": target,
-                "action": policy.action.value,
-                "reason": reason,
-                "values": {k: str(v) for k, v in values.items()},
-                "wall_clock": wall_clock,
-                "ts": now_utc.isoformat(),
-            },
-        )
+        start_payload: dict[str, Any] = {
+            "state": "active",
+            "rule": rule,
+            "scope": policy.scope.value,
+            "target": target,
+            "action": policy.action.value,
+            "reason": reason,
+            "values": {k: str(v) for k, v in values.items()},
+            "wall_clock": wall_clock,
+            "ts": now_utc.isoformat(),
+        }
+        if self._seq_fn is not None:
+            start_payload["seq"] = int(self._seq_fn())
+        self._journal_guard("guard.state", start_payload)
         self._send_transition_alert(
             rule,
             target,
@@ -346,20 +350,20 @@ class HealthGuards:
             self.risk_state.clear_target(
                 rule=rule, target=target, reason=ended_by, by=ended_by, now=now_utc
             )
-        self._journal_guard(
-            "guard.state",
-            {
-                "state": "cleared",
-                "rule": rule,
-                "scope": ev.scope,
-                "target": target,
-                "action": ev.action,
-                "ended_by": ended_by,
-                "duration_s": ev.duration_s,
-                "wall_clock": ev.wall_clock,
-                "ts": now_utc.isoformat(),
-            },
-        )
+        end_payload: dict[str, Any] = {
+            "state": "cleared",
+            "rule": rule,
+            "scope": ev.scope,
+            "target": target,
+            "action": ev.action,
+            "ended_by": ended_by,
+            "duration_s": ev.duration_s,
+            "wall_clock": ev.wall_clock,
+            "ts": now_utc.isoformat(),
+        }
+        if self._seq_fn is not None:
+            end_payload["seq"] = int(self._seq_fn())
+        self._journal_guard("guard.state", end_payload)
         self._send_transition_alert(
             rule,
             target,
@@ -377,6 +381,8 @@ class HealthGuards:
         now_dt: datetime | None = None,
     ) -> None:
         """Update tick timestamps, check feed_delay_p95, and clear recovery guards."""
+        if self._replay_recorded_guards:
+            return
         now = (now_dt or self.clock.now()).astimezone(UTC)
         inst_str = str(instrument)
         exch = _exchange_of(inst_str)
@@ -488,6 +494,8 @@ class HealthGuards:
 
     def check_staleness(self, now_dt: datetime | None = None) -> None:
         """Evaluate stale_receive across tracked instruments (two-tier: transient vs sustained)."""
+        if self._replay_recorded_guards:
+            return
         now = (now_dt or self.clock.now()).astimezone(UTC)
         for inst_str in list(self._last_recv_ts.keys()):
             if not self._in_guard_window(inst_str, now):
@@ -611,6 +619,46 @@ class HealthGuards:
         if ("clock_skew", "") in self._active:
             self._end_guard(rule="clock_skew", target="", ended_by="recovered", now_dt=now)
         return False
+
+    def apply_recorded_transition(
+        self, payload: Mapping[str, Any], now_dt: datetime | None = None
+    ) -> None:
+        """Apply a recorded guard.state transition during deterministic replay."""
+        now = (now_dt or self.clock.now()).astimezone(UTC)
+        state_val = str(payload.get("state", ""))
+        rule = str(payload.get("rule", ""))
+        target = str(payload.get("target", ""))
+        if not rule:
+            return
+        if state_val == "active":
+            scope = Scope(str(payload.get("scope", Scope.GLOBAL.value)))
+            action = TripAction(str(payload.get("action", TripAction.BLOCK_ENTRIES.value)))
+            reset_rule = ResetRule.MANUAL if rule == "suspension" else ResetRule.AUTO
+            policy = TripPolicy(scope=scope, action=action, reset=reset_rule)
+            if rule == "suspension":
+                self._suspend_active = True
+                self._ticks_resumed_at = None
+            raw_vals = payload.get("values")
+            values = dict(raw_vals) if isinstance(raw_vals, Mapping) else {}
+            self._start_guard(
+                policy=policy,
+                rule=rule,
+                target=target,
+                reason=str(payload.get("reason", "")),
+                values=values,
+                now_dt=now,
+                wall_clock=bool(payload.get("wall_clock", False)),
+            )
+        elif state_val == "cleared":
+            if rule == "suspension":
+                self._suspend_active = False
+                self._ticks_resumed_at = None
+            self._end_guard(
+                rule=rule,
+                target=target,
+                ended_by=str(payload.get("ended_by", "recovered")),
+                now_dt=now,
+            )
 
     def all_events(self) -> list[dict[str, Any]]:
         """Return all guard events (completed + still active) as dictionaries."""

@@ -110,6 +110,11 @@ REGISTERED_EVENT_KINDS: set[str] = {
     # Strategy lifecycle events (M8-1)
     "lifecycle.change",
     "lifecycle.override",
+    # Campaign state & corporate-action hold events (M8-2)
+    "state.snapshot",
+    "state.restore",
+    "state.mismatch",
+    "corp_action.hold_block",
 }
 
 

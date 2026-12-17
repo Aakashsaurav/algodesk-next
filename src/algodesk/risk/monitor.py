@@ -331,6 +331,32 @@ class RiskMonitor:
             return True
         return False
 
+    def export_state(self) -> dict[str, Any]:
+        """Serialize drawdown peak and weekly/daily loss baselines."""
+        return {
+            "peak_equity": str(self._peak_equity),
+            "week_start_equity": (
+                str(self._week_start_equity) if self._week_start_equity is not None else None
+            ),
+            "week_key": list(self._week_key) if self._week_key is not None else None,
+            "daily_baseline": str(getattr(self.portfolio, "_start_of_day_equity", self._capital())),
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restore drawdown peak and weekly loss baseline from snapshot."""
+        if "peak_equity" in state and state["peak_equity"] is not None:
+            restored_peak = Decimal(str(state["peak_equity"]))
+            if restored_peak > self._peak_equity:
+                self._peak_equity = restored_peak
+        if "week_start_equity" in state and state["week_start_equity"] is not None:
+            self._week_start_equity = Decimal(str(state["week_start_equity"]))
+        if (
+            "week_key" in state
+            and isinstance(state["week_key"], (list, tuple))
+            and len(state["week_key"]) == 2
+        ):
+            self._week_key = (int(state["week_key"][0]), int(state["week_key"][1]))
+
     def on_fill(self, fill_event: FillEvent) -> bool:
         """Event handler called after every trade fill."""
         d_tripped = self.check_daily_loss()
