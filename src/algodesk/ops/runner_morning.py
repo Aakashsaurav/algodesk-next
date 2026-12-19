@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import time
 from collections.abc import Callable
@@ -15,12 +16,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from algodesk.api.checks import Severity
-from algodesk.api.errors import ConfigError, SafetyViolation
+from algodesk.api.errors import ConfigError, JournalError, SafetyViolation
 from algodesk.api.kinds import Mode, PluginKind
 from algodesk.api.market import parse_id
 from algodesk.api.protocols import Message
 from algodesk.api.services import resolve_secret_ref
 from algodesk.config.snapshot import build_effective
+from algodesk.journal.store import JournalReader
 from algodesk.ops.checks import _check_killswitch, build_run_checks
 from algodesk.ops.context import build_context
 from algodesk.ops.doctor import DoctorRegistry
@@ -43,6 +45,164 @@ class MorningResult:
     alerts_sent: int
     exit_code: int
     message: str
+
+
+@dataclass(frozen=True)
+class PriorRunSummary:
+    """Summary of the latest journal run started on the current IST date."""
+
+    run_id: str
+    status: str
+    verdict: str | None
+    stop_reason: str | None
+    ended_utc: datetime | None
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except Exception:
+        return None
+
+
+def _read_end_metadata(
+    reader: JournalReader,
+    run_row: dict[str, Any],
+    results_dir: Path,
+) -> tuple[str | None, str | None, datetime | None]:
+    run_id = str(run_row["run_id"])
+    verdict: str | None = None
+    stop_reason: str | None = None
+    ended_utc = _parse_iso_utc(run_row.get("ended_utc"))
+    end_evs = reader.events(run_id=run_id, kind="run.end")
+    if end_evs:
+        ev = end_evs[-1]
+        raw_payload = ev.get("payload") or ev.get("payload_json") or {}
+        if isinstance(raw_payload, str):
+            try:
+                raw_payload = json.loads(raw_payload)
+            except Exception:
+                raw_payload = {}
+        if isinstance(raw_payload, dict):
+            if raw_payload.get("verdict") is not None:
+                verdict = str(raw_payload["verdict"])
+            elif raw_payload.get("is_fail") is True:
+                verdict = "FAIL"
+            if raw_payload.get("stop_reason") is not None:
+                stop_reason = str(raw_payload["stop_reason"])
+        ended_utc = ended_utc or _parse_iso_utc(ev.get("ts_utc"))
+    m_path = results_dir / run_id / "metrics.json"
+    if m_path.is_file():
+        try:
+            m_data = json.loads(m_path.read_text(encoding="utf-8"))
+            if isinstance(m_data, dict):
+                if verdict is None and m_data.get("verdict"):
+                    verdict = str(m_data["verdict"])
+                if stop_reason is None and m_data.get("stop_reason"):
+                    stop_reason = str(m_data["stop_reason"])
+        except Exception:
+            pass
+    return verdict, stop_reason, ended_utc
+
+
+def _classify_prior_run(
+    run_row: dict[str, Any],
+    verdict: str | None,
+    stop_reason: str | None,
+    ended_utc: datetime | None,
+    latest_session_end_utc: datetime | None,
+) -> str:
+    status_lower = str(run_row.get("status") or "").lower()
+    verdict_upper = (verdict or "").upper()
+    stop_lower = (stop_reason or "").lower()
+    if status_lower == "running" and verdict is None:
+        return "running"
+    early_status = status_lower in ("crashed", "failed", "stopped", "interrupted")
+    early_verdict = verdict_upper in ("CRASHED", "STOPPED")
+    early_reason = any(
+        tok in stop_lower for tok in ("sigterm", "sigkill", "interrupt", "crash", "reboot")
+    )
+    ended_before_close = (
+        ended_utc is not None
+        and latest_session_end_utc is not None
+        and ended_utc < latest_session_end_utc
+    )
+    if early_status or early_verdict or early_reason or ended_before_close:
+        return "stopped_early"
+    return "completed"
+
+
+def inspect_prior_runs_today(
+    journal_db: Path,
+    today_ist: date,
+    sessions_today: list[dict[str, str]],
+    results_dir: Path,
+    *,
+    busy_timeout_ms: int | None = None,
+) -> tuple[str, PriorRunSummary | None]:
+    """Inspect journal read-only for today's latest run.
+
+    Returns (state, summary) where state is 'none', 'running', 'completed', or 'stopped_early'.
+    """
+    if not journal_db.is_file():
+        return "none", None
+    latest_end: datetime | None = None
+    for s in sessions_today:
+        dt = _parse_iso_utc(s.get("end_utc"))
+        if dt is not None and (latest_end is None or dt > latest_end):
+            latest_end = dt
+    try:
+        reader_cm = (
+            JournalReader(journal_db, busy_timeout_ms=busy_timeout_ms)
+            if busy_timeout_ms is not None
+            else JournalReader(journal_db)
+        )
+        with reader_cm as reader:
+            today_runs: list[dict[str, Any]] = []
+            for row in reader.runs():
+                started = _parse_iso_utc(row.get("started_utc"))
+                if started is not None and started.astimezone(IST).date() == today_ist:
+                    today_runs.append(row)
+            if not today_runs:
+                return "none", None
+            latest = today_runs[-1]
+            verdict, stop_reason, ended_utc = _read_end_metadata(reader, latest, results_dir)
+            state = _classify_prior_run(latest, verdict, stop_reason, ended_utc, latest_end)
+            summary = PriorRunSummary(
+                run_id=str(latest["run_id"]),
+                status=str(latest.get("status") or ""),
+                verdict=verdict,
+                stop_reason=stop_reason,
+                ended_utc=ended_utc,
+            )
+            return state, summary
+    except (JournalError, sqlite3.Error, OSError) as exc:
+        logger.warning("Morning prior-run journal read failed safely: %s", exc)
+        return "none", None
+
+
+def _format_restart_notice(
+    run_name: str,
+    prior: PriorRunSummary,
+    restarts_used: int,
+    max_restarts: int,
+) -> str:
+    end_str = (
+        prior.ended_utc.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        if prior.ended_utc is not None
+        else "unknown"
+    )
+    status_parts = [p for p in (prior.status, prior.verdict, prior.stop_reason) if p]
+    status_label = " / ".join(dict.fromkeys(status_parts)) if status_parts else "unknown"
+    return (
+        f"Runner restarted '{run_name}' (restart {restarts_used}/{max_restarts}). "
+        f"Previous run {prior.run_id} ended at {end_str} with status: {status_label}."
+    )
 
 
 def restarts_file_path(data_dir: Path) -> Path:
@@ -527,6 +687,7 @@ def run_morning(
     zerodha_login_fn: Callable[[float], int] | None = None,
     accumulate_fn: Callable[[str], bool] | None = None,
     actions_refresh_fn: Callable[[list[str]], bool] | None = None,
+    journal_db: Path | None = None,
     echo_fn: Callable[[str], None] = print,
 ) -> MorningResult:
     """Run unattended morning startup: calendar check, prepare, readiness wait, crash-loop guard."""
@@ -569,6 +730,20 @@ def run_morning(
     restarts_path = restarts_file_path(rt.paths.data)
     restarts_used, is_corrupt = read_restart_count(restarts_path, today_ist)
 
+    resolved_journal_db = journal_db or (
+        getattr(getattr(rt, "state", None), "journal_db", None)
+        or (rt.paths.data / "state" / "journal.db")
+    )
+    results_dir = getattr(rt.paths, "results", rt.paths.data / "results")
+    busy_ms = int(_read_param(rt, "journal.busy_timeout_ms", 5000))
+    prior_state, prior_run = inspect_prior_runs_today(
+        Path(resolved_journal_db),
+        today_ist,
+        sessions_today,
+        Path(results_dir),
+        busy_timeout_ms=busy_ms,
+    )
+
     secrets = resolve_ops_secrets(rt, eff.run)
 
     def _check_ready(ts: datetime) -> tuple[bool, str]:
@@ -590,6 +765,8 @@ def run_morning(
             f"(remind every {reminder_minutes}m, poll {poll_seconds}s)",
             f"  Latest start:     {latest_start_str} IST",
             f"  Restarts used:    {restarts_label}",
+            f"  Prior run today:  {prior_state}"
+            + (f" ({prior_run.run_id})" if prior_run is not None else ""),
         ]
         for line in plan_lines:
             echo_fn(line)
@@ -605,10 +782,35 @@ def run_morning(
             message="dry-run complete",
         )
 
-    if prepare_fn is not None:
-        prepare_fn()
-    else:
-        _run_prepare_steps(rt, resolved_run, eff.run)
+    if prior_state == "running" and prior_run is not None:
+        msg = f"session already running today ({prior_run.run_id})"
+        echo_fn(msg)
+        return MorningResult(
+            status="already_running",
+            run_name=resolved_run,
+            sessions_today=sessions_today,
+            ready=False,
+            restarts_used=restarts_used,
+            max_restarts=max_restarts,
+            alerts_sent=0,
+            exit_code=0,
+            message=msg,
+        )
+
+    if prior_state == "completed" and prior_run is not None:
+        msg = f"session already completed today ({prior_run.run_id})"
+        echo_fn(msg)
+        return MorningResult(
+            status="already_completed",
+            run_name=resolved_run,
+            sessions_today=sessions_today,
+            ready=False,
+            restarts_used=restarts_used,
+            max_restarts=max_restarts,
+            alerts_sent=0,
+            exit_code=0,
+            message=msg,
+        )
 
     alerts_sent = 0
 
@@ -622,6 +824,31 @@ def run_morning(
                 logger.debug("notify_fn failed safely: %s", exc)
             return
         _send_telegram_safe(rt, eff.run, secrets, title, text, severity=severity)
+
+    latest_start_utc = _parse_ist_hhmm(latest_start_str, today_ist)
+    if prior_state == "stopped_early" and now_utc > latest_start_utc:
+        msg = (
+            f"Runner missed latest start {latest_start_str} IST "
+            f"for '{resolved_run}' after prior stop; no session started."
+        )
+        _alert("Runner latest start missed", msg, "CRITICAL")
+        echo_fn(msg)
+        return MorningResult(
+            status="latest_start_missed",
+            run_name=resolved_run,
+            sessions_today=sessions_today,
+            ready=False,
+            restarts_used=restarts_used,
+            max_restarts=max_restarts,
+            alerts_sent=alerts_sent,
+            exit_code=0,
+            message=msg,
+        )
+
+    if prepare_fn is not None:
+        prepare_fn()
+    else:
+        _run_prepare_steps(rt, resolved_run, eff.run)
 
     if is_corrupt or restarts_used >= max_restarts:
         reason = (
@@ -645,7 +872,6 @@ def run_morning(
         )
 
     wait_until_utc = _parse_ist_hhmm(wait_until_str, today_ist)
-    latest_start_utc = _parse_ist_hhmm(latest_start_str, today_ist)
     wait_alert_sent = False
     last_alert_utc: datetime | None = None
     run_mode = str(getattr(getattr(eff.run, "run", None), "mode", "paper") or "paper").lower()
@@ -753,6 +979,9 @@ def run_morning(
 
             new_count = restarts_used + 1
             write_restart_count(restarts_path, today_ist, new_count)
+            if prior_state == "stopped_early" and prior_run is not None:
+                notice = _format_restart_notice(resolved_run, prior_run, new_count, max_restarts)
+                _alert("Runner restarted", notice, "WARNING")
             if run_fn is None:
                 raise ConfigError(
                     what="No session runner callback provided to run_morning",

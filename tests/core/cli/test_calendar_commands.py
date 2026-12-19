@@ -95,11 +95,19 @@ def test_calendar_check_success_and_failure(
     assert res_ok.exit_code == 0
     assert "OK:" in res_ok.output
 
-    # 30 days check includes 2026-11-08 with pending special session timings -> exit code 1
-    res_fail = runner.invoke(
+    # 30 days check for NSE now succeeds since 2026-11-08 Muhurat timings are confirmed
+    res_nse_30 = runner.invoke(
         app,
         ["calendar", "check", "--exchange", "nse", "--days", "30"],
     )
+    assert res_nse_30.exit_code == 0
+    assert "OK:" in res_nse_30.output
+
+    # BSE still has pending special session timings on 2026-11-08 -> exit code 1
+    res_fail = runner.invoke(
+        app,
+        ["calendar", "check", "--exchange", "bse", "--days", "30"],
+    )
     assert res_fail.exit_code == 1
-    assert "Calendar check failed for NSE" in res_fail.output
+    assert "Calendar check failed for BSE" in res_fail.output
     assert "Pending special session without timings" in res_fail.output

@@ -401,7 +401,7 @@ def test_universe_config_rejects_nonpositive_top_n() -> None:
 
 def test_campaign_rotation_toml_validates_and_matches_plan() -> None:
     raw = tomllib.loads(Path("config/runs/campaign_rotation.toml").read_text(encoding="utf-8"))
-    bt = tomllib.loads(Path("config/runs/rotation_1d_bt.toml").read_text(encoding="utf-8"))
+    bt = tomllib.loads(Path("config/runs/rotation_5d_bt.toml").read_text(encoding="utf-8"))
     cfg = RunConfig.model_validate(raw)
     assert cfg.run.mode == Mode.PAPER
     assert cfg.campaign is not None

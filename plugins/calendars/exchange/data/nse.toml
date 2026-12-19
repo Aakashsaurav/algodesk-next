@@ -511,4 +511,13 @@ sessions = [
 [[special]]
 date = 2026-11-08
 name = "Diwali-Laxmi Pujan (Muhurat trading session)"
-timings_pending = true
+timings_pending = false
+source = "Official NSE circular NSE/CMTR/76941 (Circular Ref. No: 149/2026) dated 2026-10-19"
+evidence_date = 2026-10-19
+verified_on = 2026-12-19
+sessions = [
+    { name = "preopen", open = "14:05", close = "14:20", tradable = false },
+    { name = "muhurat", open = "14:20", close = "15:30", tradable = true },
+    { name = "closing_auction", open = "15:20", close = "15:35", tradable = false },
+    { name = "post_close", open = "15:50", close = "16:00", tradable = false }
+]

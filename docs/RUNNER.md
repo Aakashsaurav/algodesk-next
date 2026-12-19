@@ -39,7 +39,7 @@ The runner is a headless Ubuntu micro VM that runs unattended paper and shadow s
 ## Recovery
 
 1. **Restart service (SERVER)**: `sudo systemctl restart algodesk-runner.service` (within `runner.latest_start` 15:00 IST and `runner.max_restarts_per_day` 3).
-2. **Reboot VM (SERVER)**: `sudo reboot`; `algodesk-runner.timer` (`Persistent=true`) and `algodesk-heartbeat.timer` resume automatically.
+2. **Reboot VM (SERVER)**: `sudo reboot`; `algodesk-runner.timer` (`OnBootSec=3min`, `Persistent=true`) fires 3 minutes after boot. `runner morning` is idempotent: it exits 0 on closed days or when today's session already completed/is running, resumes a crashed or stopped-early session before `runner.latest_start` (sending a Telegram restart notice and respecting `runner.max_restarts_per_day`), and alerts once without starting after `runner.latest_start`. `algodesk-heartbeat.timer` resumes automatically.
 3. **Rebuild from volume backup**: Attach/restore the latest volume snapshot, verify `.algodesk/secrets.toml`, run `bash scripts/runner_exec.sh runner status`.
 4. **Rebuild VM and move reserved IP**: Provision Ubuntu VM, clone repo (`source scripts/env.sh && uv sync`), copy `deploy/runner/algodesk-*.{service,timer}` with `sudo cp` + `sudo systemctl daemon-reload` + `sudo systemctl enable --now algodesk-heartbeat.timer algodesk-backup.timer algodesk-runner.timer`, restore `.algodesk/` and `data/backup/YYYY-MM-DD/`, and reassign the reserved IP to the new VM.
 

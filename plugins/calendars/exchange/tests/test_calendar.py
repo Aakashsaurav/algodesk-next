@@ -108,18 +108,74 @@ def test_nse_sessions_and_holidays() -> None:
     assert sessions[1].end == datetime(2026, 10, 23, 10, 0, tzinfo=UTC)
 
 
-def test_special_session_timings_pending() -> None:
+def test_special_session_muhurat_2026_confirmed() -> None:
     cal = _make_plugin("nse")
 
-    # 2026-11-08 has Diwali Muhurat special session with timings_pending = true
+    # 2026-11-08 is confirmed per NSE circular NSE/CMTR/76941 dated 2026-10-19
     pending = cal.pending_special_sessions()
-    assert any(p["date"] == date(2026, 11, 8) for p in pending)
+    assert not any(p["date"] == date(2026, 11, 8) for p in pending)
+    assert cal.is_special(date(2026, 11, 8)) is True
+    assert cal.is_trading_day(date(2026, 11, 8), segment="eq") is True
 
-    with pytest.raises(CalendarCoverageError, match="Timings pending for special session"):
-        cal.is_trading_day(date(2026, 11, 8), segment="eq")
+    # Day before (Saturday 2026-11-07) closed; day after (Monday 2026-11-09) regular trading day
+    assert cal.is_trading_day(date(2026, 11, 7), segment="eq") is False
+    assert cal.is_trading_day(date(2026, 11, 9), segment="eq") is True
 
-    with pytest.raises(CalendarCoverageError, match="Timings pending for special session"):
-        cal.sessions(date(2026, 11, 8), segment="eq")
+    sessions = cal.sessions(date(2026, 11, 8), segment="eq")
+    by_name = {s.name: s for s in sessions}
+    assert set(by_name.keys()) == {"preopen", "muhurat", "closing_auction", "post_close"}
+    # Pre-open 14:05-14:20 IST -> 08:35-08:50 UTC (non-tradable)
+    assert by_name["preopen"].start == datetime(2026, 11, 8, 8, 35, tzinfo=UTC)
+    assert by_name["preopen"].end == datetime(2026, 11, 8, 8, 50, tzinfo=UTC)
+    assert by_name["preopen"].tradable is False
+    # Continuous Muhurat 14:20-15:30 IST -> 08:50-10:00 UTC (tradable)
+    assert by_name["muhurat"].start == datetime(2026, 11, 8, 8, 50, tzinfo=UTC)
+    assert by_name["muhurat"].end == datetime(2026, 11, 8, 10, 0, tzinfo=UTC)
+    assert by_name["muhurat"].tradable is True
+    # CAS 15:20-15:35 IST -> 09:50-10:05 UTC (non-tradable)
+    assert by_name["closing_auction"].start == datetime(2026, 11, 8, 9, 50, tzinfo=UTC)
+    assert by_name["closing_auction"].end == datetime(2026, 11, 8, 10, 5, tzinfo=UTC)
+    assert by_name["closing_auction"].tradable is False
+    # Post-close 15:50-16:00 IST -> 10:20-10:30 UTC (non-tradable)
+    assert by_name["post_close"].start == datetime(2026, 11, 8, 10, 20, tzinfo=UTC)
+    assert by_name["post_close"].end == datetime(2026, 11, 8, 10, 30, tzinfo=UTC)
+    assert by_name["post_close"].tradable is False
+
+
+def test_nse_muhurat_2026_metadata_and_other_specials_unchanged() -> None:
+    cal = _make_plugin("nse")
+    specials = cal._data["special"]
+    target = next(s for s in specials if s["date"] == date(2026, 11, 8))
+    assert target["timings_pending"] is False
+    assert "NSE/CMTR/76941" in target["source"]
+    assert target["evidence_date"] == date(2026, 10, 19)
+    assert target["verified_on"] == date(2026, 12, 19)
+
+    other_dates = {s["date"] for s in specials if s["date"] != date(2026, 11, 8)}
+    assert other_dates == {
+        date(2022, 10, 24),
+        date(2023, 11, 12),
+        date(2024, 1, 20),
+        date(2024, 3, 2),
+        date(2024, 5, 18),
+        date(2024, 11, 1),
+        date(2025, 2, 1),
+        date(2025, 10, 21),
+        date(2026, 2, 1),
+    }
+
+
+def test_nse_backtest_range_nov_2026_does_not_raise() -> None:
+    cal = _make_plugin("nse")
+    trading_days: list[date] = []
+    for day in range(1, 16):
+        d = date(2026, 11, day)
+        if cal.is_trading_day(d, segment="eq"):
+            trading_days.append(d)
+            assert len(cal.sessions(d, segment="eq")) >= 1
+    assert date(2026, 11, 8) in trading_days
+    assert date(2026, 11, 7) not in trading_days
+    assert date(2026, 11, 10) not in trading_days  # Diwali-Balipratipada holiday
 
 
 def test_dynamic_param_change_effect() -> None:

@@ -365,6 +365,22 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - **Unplaced replacement buys (`> rotation.latest_buy_time`, Proposed `10:30` IST)**: remaining buys defer to the next morning (`buys_deferred = true`); verify sell fills in `trades.csv` and let the next session place them at `09:16` IST.
   - **Stale screen / missing daily bar (`rebalance_skipped`)**: run `uv run algodesk data accumulate --group nifty50 --source upstox --timeframe 1d` (and `uv run algodesk campaign ack-action <INSTRUMENT> --reason "..."` if an entry hold-block was added) before the next session.
 
+## Runner reboot resume and restart notice (M7-8)
+- **Reboot behaviour (`algodesk-runner.timer`)**:
+  - `algodesk-runner.timer` triggers at `08:30 IST` (`03:00 UTC`) on weekdays **and** 3 minutes after boot (`OnBootSec=3min`, `Persistent=true`).
+  - `runner morning` is idempotent:
+    - Market closed → exits `0` (`market_closed`).
+    - Today's run already running → exits `0` (`already_running`, `"session already running today"`).
+    - Today's run completed normally at or after session close → exits `0` (`already_completed`, `"session already completed today"`).
+    - Today's run crashed or stopped early (SIGTERM, SIGKILL, reboot, or ended before close) and current time ≤ `runner.latest_start` → resumes a late session (subject to `runner.max_restarts_per_day`).
+    - Today's run crashed or stopped early and current time > `runner.latest_start` → sends one critical alert and exits `0` (`latest_start_missed`).
+- **Restart notice (Telegram)**:
+  - Whenever `runner morning` starts a session after a prior crashed or stopped-early run on the same IST date, it sends one best-effort Telegram notice (`"Runner restarted"`) with restart count `n/max`, prior run id, end time (IST), and status/stop reason.
+  - Notification failure never blocks session startup.
+- **After pulling M7-8 on SERVER** (after the day's session ends):
+  - Copy updated unit files: `sudo cp deploy/runner/algodesk-*.service deploy/runner/algodesk-*.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl restart algodesk-runner.timer`
+  - Re-verify plugin conformance after the NSE Muhurat 2026 calendar update: `bash scripts/runner_exec.sh plugins test --all --run demo_shadow`
+
 
 
 

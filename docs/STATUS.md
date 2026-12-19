@@ -28,6 +28,7 @@ Milestones M0–M7 build is complete (M7-1..M7-7: `runner` profile, Zerodha logi
 - **M8-1**: Lifecycle store (`strategies.db`), `strategy`/`campaign plan` CLI, `strategy.lifecycle` check, `machinery_test` (ADR-128).
 - **M8-2**: Deterministic replay of halts/guards (`seq`), daily campaign snapshots (`state_in.json`), corp-action hold-blocks, 73 tests (ADR-129).
 - **M8-3**: `screen_rotation` paper/shadow (`rotation.open_trigger_time`, two-step `on_fill` + 30s timer, deferrals), cache-only `ctx.screen` in paper, `holdings | top_n` universe, morning `1d`/`nse_actions` prep, 75 tests (ADR-130).
+- **M7-8**: Reboot resume (`OnBootSec=3min`, idempotent morning), Telegram restart notice, NSE Muhurat 2026 (`NSE/CMTR/76941`), 25 tests (ADR-131).
 
 ## Known Limits
 

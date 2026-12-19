@@ -41,7 +41,7 @@ top_n = 5
 [[strategies]]
 plugin = "screen_rotation"
 risk_profile = "swing"
-params = { screen = "trend_rank_test", top_n = 5, weight_pct = 15.0, rebalance_every = 21, timeframe = "1d", product = "CNC" }
+params = { screen = "trend_rank_test", top_n = 5, weight_pct = 15.0, rebalance_every = 5, timeframe = "1d", product = "CNC" }
 
 [[notifiers]]
 plugin = "telegram"
