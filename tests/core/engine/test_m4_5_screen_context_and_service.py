@@ -100,16 +100,19 @@ def test_strategy_context_default_raises_notsupported() -> None:
     assert "not supported" in str(exc_info.value).lower()
 
 
-def test_build_strategy_context_paper_and_live_mode_raise_notsupported() -> None:
+def test_build_strategy_context_paper_delegates_and_live_mode_raises_notsupported() -> None:
     clock = SimClock(datetime(2024, 1, 2, 10, 0, tzinfo=UTC))
     ind_mgr = IndicatorManager()
     buf = BarBuffer()
+    expected_paper = ScreenSelection(
+        ("NSE:EQ:RELIANCE",), {"NSE:EQ:RELIANCE": 10.0}, date(2024, 1, 2), "paper_hash"
+    )
 
     class DummyService:
         def screen(self, name: str, *, group: str | None = None) -> ScreenSelection:
-            return ScreenSelection((), {}, date(2024, 1, 2), "hash")
+            return expected_paper
 
-    # Paper mode
+    # Paper mode delegates (M8-3)
     ctx_paper = build_strategy_context(
         clock=clock,
         instruments={},
@@ -118,11 +121,9 @@ def test_build_strategy_context_paper_and_live_mode_raise_notsupported() -> None
         screen_service=DummyService(),
         mode=Mode.PAPER,
     )
-    with pytest.raises(NotSupported) as exc_paper:
-        ctx_paper.screen("test_screen")
-    assert "not supported in paper mode" in str(exc_paper.value)
+    assert ctx_paper.screen("test_screen") == expected_paper
 
-    # Live mode
+    # Live mode still raises NotSupported
     ctx_live = build_strategy_context(
         clock=clock,
         instruments={},

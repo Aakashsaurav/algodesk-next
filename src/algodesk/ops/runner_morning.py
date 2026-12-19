@@ -380,6 +380,138 @@ def _send_telegram_safe(
             logger.debug("Morning notification failed safely: %s", exc)
 
 
+def _resolve_campaign_screen_group(rt: Runtime, run_config: Any) -> tuple[str | None, int]:
+    """Return (screen_group, rebalance_every) for a campaign run."""
+    rebalance_every = 21
+    screen_name: str | None = None
+    group_name: str | None = None
+    for s_cfg in getattr(run_config, "strategies", []) or []:
+        params = getattr(s_cfg, "params", {}) or {}
+        if "rebalance_every" in params:
+            try:
+                rebalance_every = max(1, int(params["rebalance_every"]))
+            except Exception:
+                pass
+        if params.get("group"):
+            group_name = str(params["group"])
+        if params.get("screen"):
+            screen_name = str(params["screen"])
+            break
+
+    if group_name:
+        return group_name, rebalance_every
+    if not screen_name:
+        screen_name = getattr(getattr(run_config, "universe", None), "screen", None)
+    if not screen_name:
+        return None, rebalance_every
+
+    screen_file = rt.root / "config" / "screens" / f"{screen_name}.toml"
+    if screen_file.is_file():
+        try:
+            from algodesk.screens.models import load_toml_screen
+
+            scr = load_toml_screen(screen_file)
+            return str(getattr(scr, "universe", None) or "nifty50"), rebalance_every
+        except Exception:
+            pass
+    return "nifty50", rebalance_every
+
+
+def _peek_campaign_state(
+    rt: Runtime, campaign_name: str, rebalance_every: int
+) -> tuple[bool, list[str]]:
+    """Return (is_rebalance_day, held_instruments) from CampaignStateStore."""
+    from algodesk.results.campaign_state import CampaignStateStore
+
+    store = CampaignStateStore(rt.root, campaign_name)
+    snap_path = store.latest_snapshot_path()
+    if snap_path is None:
+        return True, []
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True, []
+
+    positions = data.get("ledger", {}).get("positions", [])
+    held = [
+        str(p["instrument"])
+        for p in (positions if isinstance(positions, list) else [])
+        if isinstance(p, dict) and int(p.get("qty", 0)) != 0 and p.get("instrument")
+    ]
+    strat_map = data.get("strategy", {}) or {}
+    is_reb = False
+    if not strat_map:
+        is_reb = True
+    for st in strat_map.values():
+        if not isinstance(st, dict):
+            continue
+        if st.get("deferred_rebalance") or st.get("pending_buy_target"):
+            is_reb = True
+            break
+        next_sess = int(st.get("sessions_seen", 0)) + 1
+        if next_sess == 1 or (next_sess - 1) % max(1, rebalance_every) == 0:
+            is_reb = True
+            break
+    return is_reb, held
+
+
+def _default_accumulate_1d(rt: Runtime, run_config: Any, group: str, secrets: Any) -> bool:
+    """Run 1d data accumulation for the campaign screen group."""
+    from algodesk.data.accumulate import execute_accumulation
+    from algodesk.ops.screens import build_data_service
+
+    ds_plugin = str(
+        getattr(getattr(run_config, "data_source", None), "plugin", "upstox") or "upstox"
+    )
+    p_ctx = build_context(
+        Mode.RESEARCH,
+        run_id="morning_accumulate",
+        params=rt.params,
+        secrets=secrets,
+        scrubber=getattr(rt, "scrubber", None),
+    )
+    cal = rt.plugins.create(PluginKind.CALENDAR, "exchange", config={"exchange": "nse"}, ctx=p_ctx)
+    ds = build_data_service(rt, source=ds_plugin, calendar=cal)
+    report = execute_accumulation(
+        group=group,
+        source=ds_plugin,
+        days=7,
+        runtime=rt,
+        data_service=ds,
+        calendar=cal,
+        timeframe="1d",
+    )
+    return not getattr(report, "failures", None)
+
+
+def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
+    """Refresh corporate actions for held instruments via NSE reference source (no OAuth)."""
+    if not held_symbols:
+        return True
+    from algodesk.data.actions_store import ActionsStore, CorporateActionsManager
+    from algodesk.data.manifest import DataManifest
+
+    p_ctx = build_context(Mode.RESEARCH, run_id="morning_actions_refresh", params=rt.params)
+    nse_plugin = rt.plugins.create(PluginKind.REFERENCE, "nse_actions", config={}, ctx=p_ctx)
+    m_db = rt.paths.data / "state" / "data_manifest.db"
+    if not m_db.exists() and (rt.paths.data / "manifest.db").exists():
+        m_db = rt.paths.data / "manifest.db"
+    manifest = DataManifest(m_db) if m_db.exists() else None
+    try:
+        act_sources: dict[str, Any] = {"nse": nse_plugin}
+        mgr = CorporateActionsManager(
+            ActionsStore(rt.paths.data, manifest),
+            act_sources,
+            params=rt.params,
+            groups_dir=rt.root / "config" / "groups",
+        )
+        mgr.refresh(",".join(held_symbols), source="nse")
+        return True
+    finally:
+        if manifest is not None:
+            manifest.close()
+
+
 def run_morning(
     rt: Runtime,
     *,
@@ -393,6 +525,8 @@ def run_morning(
     prepare_fn: Callable[[], None] | None = None,
     run_fn: Callable[[str], int] | None = None,
     zerodha_login_fn: Callable[[float], int] | None = None,
+    accumulate_fn: Callable[[str], bool] | None = None,
+    actions_refresh_fn: Callable[[list[str]], bool] | None = None,
     echo_fn: Callable[[str], None] = print,
 ) -> MorningResult:
     """Run unattended morning startup: calendar check, prepare, readiness wait, crash-loop guard."""
@@ -517,6 +651,16 @@ def run_morning(
     run_mode = str(getattr(getattr(eff.run, "run", None), "mode", "paper") or "paper").lower()
     zerodha_login_attempted = False
 
+    camp_cfg = getattr(eff.run, "campaign", None)
+    camp_group: str | None = None
+    camp_is_rebalance = False
+    camp_held: list[str] = []
+    camp_accum_done = False
+    camp_actions_done = False
+    if camp_cfg is not None:
+        camp_group, reb_every = _resolve_campaign_screen_group(rt, eff.run)
+        camp_is_rebalance, camp_held = _peek_campaign_state(rt, camp_cfg.name, reb_every)
+
     while True:
         cur_utc = now_fn()
         ready_now, ready_reason = _check_ready(cur_utc)
@@ -539,6 +683,74 @@ def run_morning(
                     exit_code=0,
                     message=msg,
                 )
+
+            if camp_cfg is not None and camp_is_rebalance and camp_group and not camp_accum_done:
+                accum_ok = False
+                accum_err = ""
+                try:
+                    accum_ok = (
+                        accumulate_fn(camp_group)
+                        if accumulate_fn is not None
+                        else _default_accumulate_1d(rt, eff.run, camp_group, secrets)
+                    )
+                except Exception as exc:
+                    accum_err = str(exc)
+                if accum_ok:
+                    camp_accum_done = True
+                else:
+                    if cur_utc >= latest_start_utc:
+                        msg = (
+                            f"Runner 1d data accumulation timed out after {latest_start_str} IST "
+                            f"for '{resolved_run}' ({accum_err or 'failed'}); no session started."
+                        )
+                        _alert("Runner latest start missed", msg, "CRITICAL")
+                        echo_fn(msg)
+                        return MorningResult(
+                            status="latest_start_missed",
+                            run_name=resolved_run,
+                            sessions_today=sessions_today,
+                            ready=True,
+                            restarts_used=restarts_used,
+                            max_restarts=max_restarts,
+                            alerts_sent=alerts_sent,
+                            exit_code=0,
+                            message=msg,
+                        )
+                    if cur_utc >= wait_until_utc:
+                        if not wait_alert_sent:
+                            _alert(
+                                "Runner waiting for 1d data",
+                                (
+                                    f"'{resolved_run}' 1d accumulate retrying "
+                                    f"({accum_err or 'failed'})."
+                                ),
+                                "WARNING",
+                            )
+                            wait_alert_sent = True
+                            last_alert_utc = cur_utc
+                        elif (
+                            last_alert_utc is not None
+                            and (cur_utc - last_alert_utc).total_seconds() >= reminder_minutes * 60
+                        ):
+                            _alert(
+                                "Runner 1d data reminder",
+                                f"'{resolved_run}' still retrying 1d accumulate.",
+                                "WARNING",
+                            )
+                            last_alert_utc = cur_utc
+                    sleep_fn(float(poll_seconds))
+                    continue
+
+            if camp_cfg is not None and camp_held and not camp_actions_done:
+                camp_actions_done = True
+                try:
+                    if actions_refresh_fn is not None:
+                        actions_refresh_fn(camp_held)
+                    else:
+                        _default_actions_refresh(rt, camp_held)
+                except Exception as exc:
+                    logger.warning("Morning actions refresh failed safely: %s", exc)
+
             new_count = restarts_used + 1
             write_restart_count(restarts_path, today_ist, new_count)
             if run_fn is None:

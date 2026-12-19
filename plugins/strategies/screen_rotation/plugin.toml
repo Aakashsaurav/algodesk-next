@@ -4,13 +4,13 @@ version = "0.1.0"
 api_version = 1
 entry = "plugin:ScreenRotationStrategy"
 config_schema = "config_schema:ScreenRotationConfig"
-modes_allowed = ["research", "backtest"]
+modes_allowed = ["research", "backtest", "paper"]
 order_capable = false
 verified_on = "2026-11-21"
 sources = ["AlgoDesk Next Rotation Backtest Section FR-BKT-5, ADR-089"]
 
 [capabilities]
-paper = false
+paper = true
 backtest = true
 live = false
 

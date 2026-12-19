@@ -95,17 +95,17 @@ def build_strategy_context(
         return None
 
     def _screen(name: str, *, group: str | None = None) -> ScreenSelection:
-        if mode is not None and mode != Mode.BACKTEST:
+        if mode is not None and mode not in (Mode.BACKTEST, Mode.PAPER):
             raise NotSupported(
                 what=f"Screen context call is not supported in {mode.value} mode",
                 where="StrategyContext.screen",
-                fix="Use ctx.screen only in backtest mode",
+                fix="Use ctx.screen only in backtest or paper mode",
             )
         if screen_service is None:
             raise NotSupported(
                 what="Screen service is not configured for strategy context",
                 where="StrategyContext.screen",
-                fix="Provide a ScreenService in backtest mode",
+                fix="Provide a ScreenService in backtest or paper mode",
             )
         return screen_service.screen(name, group=group)
 

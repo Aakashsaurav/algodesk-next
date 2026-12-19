@@ -18,7 +18,7 @@ Milestones M0–M7 build is complete (M7-1..M7-7: `runner` profile, Zerodha logi
 | M5 | Risk and control | Done |
 | M6 | Zerodha plugin and shadow | Done (M6-1..M6-6b, ADR-107..115) |
 | M7 | Remote, extended paper, live | Build complete, drills pending (M7-1..M7-7, ADR-116..127) |
-| M8 | Extended paper campaigns | In progress: M8-1 lifecycle & plans (ADR-128), M8-2 replay halts, campaign state & hold-block (ADR-129) |
+| M8 | Extended paper campaigns | In progress: M8-1..M8-3 (ADR-128..130) |
 
 ## M4, M5 & M6 Evidence
 
@@ -26,7 +26,8 @@ Milestones M0–M7 build is complete (M7-1..M7-7: `runner` profile, Zerodha logi
 - **M7-1..M7-2c**: `secrets/file`, `runner` profile/init/doctor, `SIGTERM`/`SIGHUP` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony`, Telegram HTML escaping, `operator_tool` allow-list (ADR-116..124).
 - **M7-5..M7-7**: Post-close heartbeat, `runner status` checks, report/compare fixes, `BatchMode`, backup timer, `RUNNER.md`, session-scoped guards, derivative mapping, `universe.sessions`, `feed.no_session` (ADR-125..127).
 - **M8-1**: Lifecycle store (`strategies.db`), `strategy`/`campaign plan` CLI, `strategy.lifecycle` check, `machinery_test` (ADR-128).
-- **M8-2**: Deterministic replay of halts/suspensions/guards (`seq`), daily campaign state snapshots (`CampaignStateStore`, `state_in.json`, `campaign state show|verify`), corporate-action hold-blocks (`campaign ack-action`), 73 new tests (ADR-129).
+- **M8-2**: Deterministic replay of halts/guards (`seq`), daily campaign snapshots (`state_in.json`), corp-action hold-blocks, 73 tests (ADR-129).
+- **M8-3**: `screen_rotation` paper/shadow (`rotation.open_trigger_time`, two-step `on_fill` + 30s timer, deferrals), cache-only `ctx.screen` in paper, `holdings | top_n` universe, morning `1d`/`nse_actions` prep, 75 tests (ADR-130).
 
 ## Known Limits
 

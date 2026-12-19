@@ -1,0 +1,47 @@
+# config/runs/campaign_rotation.toml — Daily swing paper campaign for screen_rotation
+# Nifty 50 screen universe (holdings union top_n), Zerodha shadow translation, swing risk profile
+
+allocated_capital = 1000000
+
+[run]
+name = "campaign_rotation"
+mode = "paper"
+stop_time = "15:35"
+
+[campaign]
+name = "rotation_nifty50_c1"
+
+[data_source]
+plugin = "upstox"
+auth_priority = ["analytics", "oauth"]
+
+[execution_venue]
+plugin = "sim"
+seed = 7
+
+[shadow]
+translator = "zerodha"
+
+[fees]
+schedule = "zerodha_nse"
+fallback = "earliest"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "nse"
+
+[secrets]
+plugin = "keychain"
+
+[universe]
+screen = "trend_rank_test"
+include_holdings = true
+top_n = 5
+
+[[strategies]]
+plugin = "screen_rotation"
+risk_profile = "swing"
+params = { screen = "trend_rank_test", top_n = 5, weight_pct = 15.0, rebalance_every = 21, timeframe = "1d", product = "CNC" }
+
+[[notifiers]]
+plugin = "telegram"

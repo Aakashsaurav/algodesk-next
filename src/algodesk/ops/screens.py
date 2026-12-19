@@ -403,7 +403,7 @@ def build_screen_runner(
 
 
 class RuntimeScreenService(ScreenService):
-    """Execution implementation of ScreenService protocol in backtest mode."""
+    """Execution implementation of ScreenService protocol in backtest and paper modes."""
 
     def __init__(
         self,
@@ -416,6 +416,9 @@ class RuntimeScreenService(ScreenService):
         manifest_callback: Callable[[str], None] | None = None,
         last_completed_session_fn: Callable[[], date | None] | None = None,
         run_config: Any = None,
+        held_symbols_fn: Callable[[], set[str]] | None = None,
+        on_missing_bars_fn: Callable[[list[str], date], None] | None = None,
+        on_screen_fail_fn: Callable[[str, str], None] | None = None,
     ) -> None:
         self.runtime = runtime
         self.screen_runner = screen_runner
@@ -426,20 +429,15 @@ class RuntimeScreenService(ScreenService):
         self.manifest_callback = manifest_callback
         self.last_completed_session_fn = last_completed_session_fn
         self.run_config = run_config
+        self.held_symbols_fn = held_symbols_fn
+        self.on_missing_bars_fn = on_missing_bars_fn
+        self.on_screen_fail_fn = on_screen_fail_fn
 
-    def screen(self, name: str, *, group: str | None = None) -> ScreenSelection:
-        """Run named screen as of the last completed session."""
-        if self.mode != Mode.BACKTEST:
-            raise NotSupported(
-                what=f"Screen context call is not supported in {self.mode.value} mode",
-                where="ScreenService.screen",
-                fix="Screen context calls are only supported in backtest mode",
-            )
-
+    def _resolve_as_of(self) -> date:
         as_of: date | None = None
         if self.last_completed_session_fn is not None:
             as_of = self.last_completed_session_fn()
-        else:
+        if as_of is None and (self.last_completed_session_fn is None or self.mode == Mode.PAPER):
             now_dt = self.clock.now()
             ist_now = now_dt.astimezone(ZoneInfo("Asia/Kolkata"))
             cur_date = ist_now.date()
@@ -457,6 +455,8 @@ class RuntimeScreenService(ScreenService):
                     except Exception:
                         pass
                     walk_date -= timedelta(days=1)
+            if as_of is None and self.mode == Mode.PAPER:
+                as_of = cur_date - timedelta(days=1)
 
         if as_of is None:
             raise SafetyViolation(
@@ -464,6 +464,106 @@ class RuntimeScreenService(ScreenService):
                 where="ScreenService.screen",
                 fix="Call screen only after at least one trading session has completed",
             )
+        return as_of
+
+    def _check_paper_guards(
+        self,
+        res: ScreenResult,
+        as_of: date,
+        passed_symbols: tuple[str, ...],
+        adjust: str,
+    ) -> None:
+        """Fail closed in paper mode on stale screen, failed verdict, or missing daily bars."""
+        age_cutoff = 7
+        if self.runtime.params is not None:
+            try:
+                val = self.runtime.params.get("screen.max_age_days")
+                if val is not None:
+                    age_cutoff = int(val)
+            except Exception:
+                pass
+        now_ist = self.clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
+        if (now_ist - as_of).days > age_cutoff:
+            msg = (
+                f"Screen result as-of {as_of} is {(now_ist - as_of).days} days old, "
+                f"exceeding screen.max_age_days ({age_cutoff} days)"
+            )
+            if self.on_screen_fail_fn is not None:
+                self.on_screen_fail_fn("screen_stale", msg)
+            raise SafetyViolation(
+                what=msg,
+                where="ScreenService.screen",
+                fix=(
+                    "Accumulate 1d data for a recent trading session "
+                    "or increase screen.max_age_days"
+                ),
+            )
+
+        if getattr(res, "verdict", "PASS") == "FAIL":
+            msg = f"Screen '{res.name}' failed: {res.fail_reason or 'verdict FAIL'}"
+            if self.on_screen_fail_fn is not None:
+                self.on_screen_fail_fn("screen_failed", msg)
+            raise SafetyViolation(
+                what=msg,
+                where="ScreenService.screen",
+                fix="Resolve screen data gaps or increase screen.max_skipped_pct",
+            )
+
+        held = self.held_symbols_fn() if self.held_symbols_fn is not None else set()
+        u_top_n = getattr(getattr(self.run_config, "universe", None), "top_n", None)
+        target_syms = list(passed_symbols[: int(u_top_n)]) if u_top_n else list(passed_symbols)
+        check_syms = sorted(set(held) | set(target_syms))
+        if not check_syms:
+            return
+
+        skipped_map = {str(s): r for s, r, _ in getattr(res, "skipped", ())}
+        ist = ZoneInfo("Asia/Kolkata")
+        day_start = datetime(as_of.year, as_of.month, as_of.day, 0, 0, tzinfo=ist).astimezone(UTC)
+        day_end = datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=ist).astimezone(
+            UTC
+        )
+        missing: list[str] = []
+        for sym in check_syms:
+            if sym in skipped_map:
+                missing.append(sym)
+                continue
+            bars_res = self.screen_runner.data_reader.get_bars(
+                sym, "1d", day_start, day_end, adjust=adjust
+            )
+            if isinstance(bars_res, ScreenRefusal) or not getattr(bars_res, "bars", ()):
+                missing.append(sym)
+                continue
+            has_as_of = any(
+                (
+                    b.end_ts.astimezone(ist).date()
+                    if b.end_ts.tzinfo is not None
+                    else b.end_ts.date()
+                )
+                == as_of
+                for b in bars_res.bars
+            )
+            if not has_as_of:
+                missing.append(sym)
+
+        if missing:
+            if self.on_missing_bars_fn is not None:
+                self.on_missing_bars_fn(missing, as_of)
+            raise SafetyViolation(
+                what=f"Missing daily bar for as_of={as_of}: {', '.join(missing)}",
+                where="ScreenService.screen",
+                fix="Run 'algodesk data accumulate --timeframe 1d' for missing symbols",
+            )
+
+    def screen(self, name: str, *, group: str | None = None) -> ScreenSelection:
+        """Run named screen as of the last completed session."""
+        if self.mode not in (Mode.BACKTEST, Mode.PAPER):
+            raise NotSupported(
+                what=f"Screen context call is not supported in {self.mode.value} mode",
+                where="ScreenService.screen",
+                fix="Screen context calls are only supported in backtest or paper mode",
+            )
+
+        as_of = self._resolve_as_of()
 
         # 1. Load screen definition
         cfg_screens_dir = self.runtime.root / "config" / "screens"
@@ -532,6 +632,14 @@ class RuntimeScreenService(ScreenService):
 
         passed_symbols = tuple(r.symbol for r in res.rows if r.passed)
         scores = {r.symbol: float(r.score) for r in res.rows if r.passed}
+
+        if self.mode == Mode.PAPER:
+            self._check_paper_guards(
+                res,
+                as_of,
+                passed_symbols,
+                adjust=getattr(screen_obj, "adjust", "splits"),
+            )
 
         # 4. Journal universe.frozen (name, as_of, hash, count)
         if self.journal is not None and hasattr(self.journal, "append"):

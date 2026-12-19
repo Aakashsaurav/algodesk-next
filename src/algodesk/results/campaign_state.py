@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from collections.abc import Mapping
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -268,3 +268,74 @@ def check_held_corp_actions(
                     }
                 )
     return hits
+
+
+def check_held_actions_freshness(
+    data_dir: Path | str,
+    ledger: Any,
+    now_utc: datetime,
+    ttl_hours: int,
+) -> list[dict[str, Any]]:
+    """Return held instruments whose corporate actions are missing or older than ttl_hours."""
+    from algodesk.api.market import parse_id
+    from algodesk.data.actions_store import ActionsStore
+
+    if ledger is None:
+        return []
+    positions = getattr(ledger, "positions", None)
+    if not positions:
+        return []
+
+    base_dir = Path(data_dir)
+    store = ActionsStore(base_dir)
+    seen_insts: set[str] = set()
+    stale: list[dict[str, Any]] = []
+
+    for pos in positions.values():
+        if getattr(pos, "qty", 0) == 0:
+            continue
+        inst_str = str(pos.instrument)
+        if inst_str in seen_insts:
+            continue
+        seen_insts.add(inst_str)
+        try:
+            parts = parse_id(inst_str)
+        except Exception:
+            continue
+
+        records = store.read(parts.exchange, parts.symbol)
+        latest_dt: datetime | None = None
+        for rec in records:
+            if rec.fetched_at:
+                try:
+                    dt = datetime.fromisoformat(rec.fetched_at)
+                    dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+                    if latest_dt is None or dt > latest_dt:
+                        latest_dt = dt
+                except Exception:
+                    pass
+        if latest_dt is None:
+            pq_path = (
+                base_dir
+                / "actions"
+                / f"exchange={parts.exchange.upper()}"
+                / f"symbol={parts.symbol.upper()}"
+                / "actions.parquet"
+            )
+            if pq_path.is_file():
+                latest_dt = datetime.fromtimestamp(pq_path.stat().st_mtime, tz=UTC)
+
+        is_stale = latest_dt is None or (now_utc - latest_dt).total_seconds() / 3600.0 >= float(
+            ttl_hours
+        )
+        if is_stale:
+            stale.append(
+                {
+                    "instrument": inst_str,
+                    "exchange": parts.exchange,
+                    "symbol": parts.symbol,
+                    "reason": "actions unknown",
+                    "ttl_hours": ttl_hours,
+                }
+            )
+    return stale

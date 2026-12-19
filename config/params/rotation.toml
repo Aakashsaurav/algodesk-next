@@ -1,0 +1,40 @@
+# Screen rotation and campaign execution parameters
+
+[[param]]
+name = "rotation.open_trigger_time"
+type = "str"
+default = "09:16"
+scope = "global"
+tighten = "none"
+description = "IST time (HH:MM) after first quote when screen_rotation triggers paper open decision"
+owner = "strategies"
+
+[[param]]
+name = "rotation.latest_buy_time"
+type = "str"
+default = "10:30"
+scope = "global"
+tighten = "none"
+description = "IST time (HH:MM) after which unplaced replacement buys are deferred to next morning"
+owner = "strategies"
+
+[[param]]
+name = "rotation.buy_retry_seconds"
+type = "int"
+default = 30
+min = 1
+max = 300
+unit = "seconds"
+scope = "global"
+tighten = "none"
+description = "Timer interval in seconds to check and emit replacement buys after sells fill"
+owner = "strategies"
+
+[[param]]
+name = "campaign.latest_rebalance_start"
+type = "str"
+default = "10:30"
+scope = "global"
+tighten = "none"
+description = "IST time (HH:MM) after which a late-starting session on a rebalance day defers rebalance one day"
+owner = "engine"

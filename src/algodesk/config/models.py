@@ -117,6 +117,8 @@ class UniverseConfig(BaseModel):
     symbols: list[str] | None = None
     group: str | None = None
     membership: Literal["at_start", "union"] = "at_start"
+    include_holdings: bool = False
+    top_n: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _validate_universe(self) -> UniverseConfig:

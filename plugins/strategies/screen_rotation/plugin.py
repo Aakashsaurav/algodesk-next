@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from algodesk.api import (
     CheckResult,
+    DataError,
     DoctorCheck,
     InstrumentId,
     OrderSpec,
@@ -20,6 +21,7 @@ from algodesk.api import (
     PluginManifest,
     Product,
     RiskDecision,
+    SafetyViolation,
     Severity,
     Side,
     Validity,
@@ -54,6 +56,10 @@ class ScreenRotationStrategy(PluginBase):
         self._pending_orders: set[InstrumentId] = set()
         self._pending_sells: set[str] = set()
         self._pending_buy_target: tuple[str, ...] = ()
+        self._is_paper_mode: bool = str(getattr(self.ctx, "mode", "")).lower() == "paper"
+        self._session_start_ist: datetime | None = None
+        self._deferred_rebalance: bool = False
+        self._buys_deferred: bool = False
         self.rebalances: list[dict[str, Any]] = []
 
     def doctor_checks(self) -> Sequence[DoctorCheck]:
@@ -87,9 +93,13 @@ class ScreenRotationStrategy(PluginBase):
         self._pending_orders.clear()
         self._pending_sells.clear()
         self._pending_buy_target = ()
+        if getattr(ctx, "clock", None) is not None:
+            self._session_start_ist = ctx.clock.now().astimezone(IST)
 
     def on_bar(self, ctx: StrategyContext, bar: Bar) -> Sequence[Intent]:
         """Process bar completion and trigger rebalances at scheduled intervals."""
+        if self._is_paper_mode:
+            return ()
         if not getattr(bar, "complete", True):
             return ()
         if bar.timeframe != self._cfg.timeframe:
@@ -209,7 +219,7 @@ class ScreenRotationStrategy(PluginBase):
     def _generate_buys(
         self,
         ctx: StrategyContext,
-        bar: Bar,
+        bar: Bar | None,
         symbols_to_buy: Sequence[str],
         bar_date: date,
     ) -> list[Intent]:
@@ -268,7 +278,7 @@ class ScreenRotationStrategy(PluginBase):
             last_close = (
                 float(last_bars[-1].close)
                 if last_bars
-                else (float(bar.close) if str(bar.instrument) == sym else 0.0)
+                else (float(bar.close) if bar is not None and str(bar.instrument) == sym else 0.0)
             )
             if last_close <= 0.0:
                 continue
@@ -298,8 +308,8 @@ class ScreenRotationStrategy(PluginBase):
         """Ticks ignored in daily rotation."""
         return ()
 
-    def on_fill(self, ctx: StrategyContext, fill: Fill) -> None:
-        """Update executed fills and clear pending order flags."""
+    def on_fill(self, ctx: StrategyContext, fill: Fill) -> Sequence[Intent]:
+        """Update executed fills, clear pending flags, and emit paper replacement buys."""
         inst_str = str(fill.instrument)
         self._pending_orders.discard(fill.instrument)
         self._pending_sells.discard(inst_str)
@@ -312,6 +322,15 @@ class ScreenRotationStrategy(PluginBase):
             elif fill.side == Side.BUY:
                 if inst_str not in cur_reb["executed_bought"]:
                     cur_reb["executed_bought"].append(inst_str)
+
+        if (
+            self._is_paper_mode
+            and fill.side == Side.SELL
+            and not self._pending_sells
+            and self._pending_buy_target
+        ):
+            return self._try_emit_pending_buys(ctx)
+        return ()
 
     def on_reject(
         self,
@@ -334,9 +353,146 @@ class ScreenRotationStrategy(PluginBase):
             if rej_entry not in cur_reb["rejected"]:
                 cur_reb["rejected"].append(rej_entry)
 
-    def on_timer(self, ctx: StrategyContext, name: str) -> Sequence[Intent]:
-        """Timers ignored in daily rotation."""
+    @staticmethod
+    def _parse_hhmm(ctx: StrategyContext, key: str, default: str) -> time:
+        raw = default
+        if ctx.params:
+            val = ctx.params.get(key)
+            if val is not None:
+                raw = str(getattr(val, "value", val))
+        hh, mm = map(int, raw.strip().split(":"))
+        return time(hh, mm)
+
+    def _try_emit_pending_buys(self, ctx: StrategyContext) -> Sequence[Intent]:
+        """Emit pending replacement buys if before rotation.latest_buy_time; else defer."""
+        if not self._pending_buy_target or self._pending_sells:
+            return ()
+        now_ist = ctx.clock.now().astimezone(IST)
+        latest_buy = self._parse_hhmm(ctx, "rotation.latest_buy_time", "10:30")
+        if now_ist.time() <= latest_buy:
+            buys = list(self._pending_buy_target)
+            self._pending_buy_target = ()
+            self._buys_deferred = False
+            return tuple(self._generate_buys(ctx, None, buys, now_ist.date()))
+        self._buys_deferred = True
         return ()
+
+    def _execute_paper_rebalance(self, ctx: StrategyContext, today_ist: date) -> Sequence[Intent]:
+        """Run screen and emit sells (or immediate buys if no sells) for paper mode."""
+        try:
+            selection = ctx.screen(self._cfg.screen, group=self._cfg.group)
+        except (SafetyViolation, DataError):
+            self._deferred_rebalance = True
+            return ()
+
+        self._rebalance_count += 1
+        self._last_selection = tuple(selection.symbols)
+        prev_target = set(self._current_target)
+        sorted_syms = sorted(
+            selection.symbols,
+            key=lambda s: (-selection.scores.get(s, 0.0), str(s)),
+        )
+        target = tuple(sorted_syms[: self._cfg.top_n])
+
+        candidate_syms = set(prev_target)
+        if ctx.instruments:
+            candidate_syms.update(str(k) for k in ctx.instruments.keys())
+        if hasattr(ctx.portfolio, "positions") and ctx.portfolio.positions:
+            for p_key, p_val in ctx.portfolio.positions.items():
+                if hasattr(p_val, "instrument"):
+                    candidate_syms.add(str(p_val.instrument))
+                elif isinstance(p_key, str):
+                    candidate_syms.add(p_key.split(":")[0])
+
+        held_syms = {
+            sym
+            for sym in sorted(candidate_syms)
+            if (pos := (ctx.position(sym) if ctx.position is not None else None)) is not None
+            and pos.qty > 0
+        }
+        sold_symbols: list[str] = []
+        sell_intents: list[Intent] = []
+        for sym in sorted(held_syms):
+            if sym not in target:
+                pos = ctx.position(sym) if ctx.position is not None else None
+                if pos is not None and pos.qty > 0:
+                    sell_intents.append(
+                        PlaceOrder(
+                            spec=OrderSpec(
+                                instrument=InstrumentId(sym),
+                                side=Side.SELL,
+                                qty=pos.qty,
+                                type=OrderType.MARKET,
+                                product=Product.CNC,
+                                validity=Validity.DAY,
+                            ),
+                            intent_id=f"rot_{today_ist}_{sym}_SELL",
+                        )
+                    )
+                    sold_symbols.append(sym)
+
+        new_buy_symbols = [s for s in target if s not in held_syms]
+        scores_parts = [f"{s}:{selection.scores.get(s, 0.0):.2f}" for s in target]
+        self.rebalances.append(
+            {
+                "rebalance_date": str(today_ist),
+                "screen_result_hash": str(selection.result_hash),
+                "selected_symbols": ";".join(scores_parts),
+                "intended_sold": list(sold_symbols),
+                "intended_bought": list(new_buy_symbols),
+                "executed_sold": [],
+                "executed_bought": [],
+                "rejected": [],
+            }
+        )
+        self._current_target = target
+
+        if sold_symbols:
+            self._pending_sells = set(sold_symbols)
+            self._pending_buy_target = tuple(new_buy_symbols)
+            return tuple(sell_intents)
+
+        if new_buy_symbols:
+            self._pending_buy_target = tuple(new_buy_symbols)
+            return self._try_emit_pending_buys(ctx)
+
+        return ()
+
+    def on_timer(self, ctx: StrategyContext, name: str) -> Sequence[Intent]:
+        """Handle paper open trigger and 30s replacement buy check timers."""
+        if not self._is_paper_mode:
+            return ()
+        if name == "rotation_buy_check":
+            return self._try_emit_pending_buys(ctx)
+        if name != "rotation_open_trigger":
+            return ()
+
+        now_ist = ctx.clock.now().astimezone(IST)
+        today_ist = now_ist.date()
+        if self._last_session_date == today_ist:
+            return ()
+
+        would_be_rebalance = (
+            self._deferred_rebalance
+            or self._sessions_seen == 0
+            or (self._sessions_seen % self._cfg.rebalance_every == 0)
+        )
+        latest_start = self._parse_hhmm(ctx, "campaign.latest_rebalance_start", "10:30")
+        sess_start = self._session_start_ist or now_ist
+        self._last_session_date = today_ist
+        self._sessions_seen += 1
+
+        if sess_start.time() > latest_start and would_be_rebalance:
+            self._deferred_rebalance = True
+            return ()
+
+        if not would_be_rebalance:
+            if self._pending_buy_target and not self._pending_sells:
+                return self._try_emit_pending_buys(ctx)
+            return ()
+
+        self._deferred_rebalance = False
+        return self._execute_paper_rebalance(ctx, today_ist)
 
     def on_stop(self, ctx: StrategyContext) -> None:
         """Cleanup on stop."""
@@ -354,6 +510,8 @@ class ScreenRotationStrategy(PluginBase):
             "last_session_date": str(self._last_session_date) if self._last_session_date else None,
             "pending_sells": list(self._pending_sells),
             "pending_buy_target": list(self._pending_buy_target),
+            "deferred_rebalance": self._deferred_rebalance,
+            "buys_deferred": self._buys_deferred,
             "rebalances": self.rebalances,
         }
 
@@ -383,5 +541,7 @@ class ScreenRotationStrategy(PluginBase):
         self._pending_buy_target = (
             tuple(str(x) for x in raw_buys) if isinstance(raw_buys, (list, tuple)) else ()
         )
+        self._deferred_rebalance = bool(state.get("deferred_rebalance", False))
+        self._buys_deferred = bool(state.get("buys_deferred", False))
         raw_reb = state.get("rebalances", [])
         self.rebalances = list(raw_reb) if isinstance(raw_reb, list) else []

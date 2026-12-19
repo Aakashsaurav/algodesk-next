@@ -431,6 +431,13 @@ class SessionRunner:
         self._campaign_plan_hash: str | None = None
         self._campaign_state_ok: bool = True
         self._corp_action_holds: list[dict[str, Any]] = []
+        self._frozen_universe_event: dict[str, Any] | None = None
+        self._screen_skip_info: dict[str, Any] | None = None
+        self._first_quote_seen: bool = False
+        self._open_trigger_fired: bool = False
+        self._open_trigger_due: bool = False
+        self._open_trigger_dt: datetime | None = None
+        self._missing_bar_holds: list[dict[str, Any]] = []
         self._active_feed_task: asyncio.Task[Any] | None = None
         self._active_feed_stream: Any = None
         self._bars_closed: int = 0
@@ -616,6 +623,20 @@ class SessionRunner:
                     "run.start",
                     {"run_id": self.run_id, "mode": self.mode_name, "run_name": self.run_name},
                 )
+                if self._frozen_universe_event is not None:
+                    journal.append("universe.frozen", self._frozen_universe_event)
+                    self._frozen_universe_event = None
+                if self._screen_skip_info is not None:
+                    journal.append("screen.rebalance_skipped", self._screen_skip_info)
+                    notify_b: NotifyBridge | None = components.get("notify")
+                    if notify_b is not None:
+                        try:
+                            notify_b.notify_error(
+                                f"Rebalance skipped: {self._screen_skip_info.get('reason')}",
+                                source="screen.rebalance_skipped",
+                            )
+                        except Exception:
+                            pass
                 if (
                     self.mode in (Mode.PAPER, Mode.LIVE)
                     and not self._is_replay
@@ -1530,17 +1551,73 @@ class SessionRunner:
         assert self.run_config is not None
 
         screen_svc: Any = None
-        if self.mode == Mode.BACKTEST:
+        if self.mode in (Mode.BACKTEST, Mode.PAPER):
             from algodesk.ops.screens import RuntimeScreenService, build_screen_runner
+            from algodesk.risk.state import ResetRule, Scope, TripAction, TripPolicy
 
             cal = getattr(self, "_calendar", None)
             if cal is None and hasattr(self, "_data_service"):
                 cal = getattr(self._data_service, "_calendar", None)
+            if cal is None and self.run_config and self.run_config.calendars:
+                try:
+                    c_ref = self.run_config.calendars[0]
+                    c_cfg = dict(getattr(c_ref, "config", {}) or {})
+                    extra_cfg = getattr(c_ref, "model_extra", None)
+                    if not c_cfg and isinstance(extra_cfg, Mapping):
+                        c_cfg = dict(extra_cfg)
+                    cal = self.runtime.plugins.create(
+                        PluginKind.CALENDAR,
+                        c_ref.plugin,
+                        config=c_cfg,
+                        ctx=build_context(Mode.RESEARCH, run_id="engine_screen_svc_cal"),
+                    )
+                except Exception:
+                    cal = None
             screen_runner = build_screen_runner(
                 self.runtime,
                 data_service=self._data_service,
                 calendar=cal,
             )
+
+            def _held_syms() -> set[str]:
+                return {
+                    str(pos.instrument)
+                    for pos in ledger.positions.values()
+                    if getattr(pos, "qty", 0) != 0
+                }
+
+            def _on_missing_bars(missing: list[str], as_of_d: date) -> None:
+                rs = getattr(risk_engine, "_state", None) or getattr(risk_engine, "state", None)
+                pol = TripPolicy(
+                    scope=Scope.INSTRUMENT,
+                    action=TripAction.BLOCK_ENTRIES,
+                    reset=ResetRule.MANUAL,
+                )
+                for sym in missing:
+                    if rs is not None:
+                        rs.add_block(
+                            policy=pol,
+                            rule="screen.missing_daily_bar",
+                            reason=f"Missing daily bar for {sym} as-of {as_of_d}",
+                            values={"instrument": sym, "as_of": str(as_of_d)},
+                            target=sym,
+                            now=clock.now(),
+                        )
+                    self._missing_bar_holds.append({"instrument": sym, "as_of": str(as_of_d)})
+                msg = f"Missing daily bar(s) as-of {as_of_d}: {', '.join(missing)}"
+                journal.append(
+                    "screen.missing_daily_bar",
+                    {"as_of": str(as_of_d), "instruments": list(missing)},
+                )
+                notify.notify_error(msg, source="screen.missing_daily_bar")
+
+            def _on_screen_fail(kind: str, reason: str) -> None:
+                self._screen_skip_info = {"kind": kind, "reason": reason}
+                journal.append("screen.rebalance_skipped", self._screen_skip_info)
+                notify.notify_error(
+                    f"Rebalance skipped: {reason}", source="screen.rebalance_skipped"
+                )
+
             screen_svc = RuntimeScreenService(
                 runtime=self.runtime,
                 screen_runner=screen_runner,
@@ -1550,7 +1627,14 @@ class SessionRunner:
                 journal=journal,
                 manifest_callback=lambda h: self._screen_result_hashes.append(h),
                 last_completed_session_fn=lambda: self._last_completed_session,
+                run_config=self.run_config,
+                held_symbols_fn=_held_syms,
+                on_missing_bars_fn=_on_missing_bars,
+                on_screen_fail_fn=_on_screen_fail,
             )
+
+            if self.mode == Mode.PAPER and self._data_service is not None:
+                self._seed_paper_daily_bars(buf, instruments, clock)
 
         from algodesk.risk.guards import OutagePolicyManager
 
@@ -2091,8 +2175,45 @@ class SessionRunner:
                 else:
                     screen_syms = ["RELIANCE", "TCS", "INFY"]
 
-                screen_runner = build_screen_runner(self.runtime)
-                as_of_session = screen_runner.resolve_as_of(None)
+                cal_u = getattr(self, "_calendar", None) or getattr(
+                    getattr(self, "_data_service", None), "_calendar", None
+                )
+                if cal_u is None and self.run_config and self.run_config.calendars:
+                    try:
+                        c_ref = self.run_config.calendars[0]
+                        c_cfg = dict(getattr(c_ref, "config", {}) or {})
+                        extra_cfg = getattr(c_ref, "model_extra", None)
+                        if not c_cfg and isinstance(extra_cfg, Mapping):
+                            c_cfg = dict(extra_cfg)
+                        cal_u = self.runtime.plugins.create(
+                            PluginKind.CALENDAR,
+                            c_ref.plugin,
+                            config=c_cfg,
+                            ctx=build_context(Mode.RESEARCH, run_id="engine_screen_cal"),
+                        )
+                    except Exception:
+                        cal_u = None
+                screen_runner = build_screen_runner(
+                    self.runtime,
+                    data_service=getattr(self, "_data_service", None),
+                    calendar=cal_u,
+                )
+                if self.mode == Mode.PAPER and cal_u is not None:
+                    now_ist_d = self.clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
+                    as_of_session = None
+                    walk_d = now_ist_d - timedelta(days=1)
+                    for _ in range(30):
+                        try:
+                            if cal_u.is_trading_day(walk_d):
+                                as_of_session = walk_d
+                                break
+                        except Exception:
+                            pass
+                        walk_d -= timedelta(days=1)
+                    if as_of_session is None:
+                        as_of_session = screen_runner.resolve_as_of(None)
+                else:
+                    as_of_session = screen_runner.resolve_as_of(None)
                 res = screen_runner.run(
                     screen=screen_obj,
                     symbols=screen_syms,
@@ -2112,31 +2233,59 @@ class SessionRunner:
             if age_cutoff_days is None:
                 age_cutoff_days = 7
 
+            include_holdings = bool(getattr(u_cfg, "include_holdings", False))
+            held_syms = self._peek_campaign_held_symbols() if include_holdings else set()
+            skip_reason: str | None = None
+
             if as_of_session is not None:
                 now_ist = self.clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
                 age_days = (now_ist - as_of_session).days
                 if age_days > age_cutoff_days:
+                    msg = (
+                        f"Screen result as-of {as_of_session} is {age_days} days old, "
+                        f"exceeding screen.max_age_days ({age_cutoff_days} days)"
+                    )
+                    if include_holdings and self.mode == Mode.PAPER:
+                        skip_reason = msg
+                    else:
+                        raise ConfigError(
+                            what=msg,
+                            where="engine.runner._resolve_universe",
+                            fix=(
+                                "Run screen for a more recent trading session "
+                                "or increase screen.max_age_days"
+                            ),
+                        )
+
+            if skip_reason is None and getattr(res, "verdict", "PASS") == "FAIL":
+                fail_r = getattr(res, "fail_reason", "unknown")
+                msg = f"Screen '{screen_name}' execution failed: {fail_r}"
+                if include_holdings and self.mode == Mode.PAPER:
+                    skip_reason = msg
+                else:
                     raise ConfigError(
-                        what=(
-                            f"Screen result as-of {as_of_session} is {age_days} days old, "
-                            f"exceeding screen.max_age_days ({age_cutoff_days} days)"
-                        ),
+                        what=msg,
                         where="engine.runner._resolve_universe",
-                        fix=(
-                            "Run screen for a more recent trading session "
-                            "or increase screen.max_age_days"
-                        ),
+                        fix="Resolve screen data gaps or increase screen.max_skipped_pct",
                     )
 
-            if getattr(res, "verdict", "PASS") == "FAIL":
-                fail_r = getattr(res, "fail_reason", "unknown")
-                raise ConfigError(
-                    what=f"Screen '{screen_name}' execution failed: {fail_r}",
-                    where="engine.runner._resolve_universe",
-                    fix="Resolve screen data gaps or increase screen.max_skipped_pct",
-                )
-
-            symbols = [r.symbol for r in res.rows if r.passed]
+            if skip_reason is not None:
+                self._screen_skip_info = {
+                    "kind": "universe_screen_skip",
+                    "reason": skip_reason,
+                    "as_of": str(as_of_session) if as_of_session else None,
+                }
+                symbols = sorted(held_syms)
+            else:
+                passed_rows = [r for r in res.rows if r.passed]
+                top_n = getattr(u_cfg, "top_n", None)
+                if top_n is not None:
+                    passed_rows = sorted(
+                        passed_rows,
+                        key=lambda r: (-float(getattr(r, "score", 0.0)), str(r.symbol)),
+                    )[: int(top_n)]
+                target_syms = [r.symbol for r in passed_rows]
+                symbols = sorted(set(target_syms) | held_syms) if include_holdings else target_syms
 
         from algodesk.data.aliases import resolve_alias
         from algodesk.data.zerodha_map import apply_zerodha_map_to_instrument, load_zerodha_map
@@ -2190,18 +2339,16 @@ class SessionRunner:
 
         sorted_keys = sorted(str(k) for k in inst_map.keys())
         content_hash = hashlib.sha256("\n".join(sorted_keys).encode("utf-8")).hexdigest()[:16]
+        frozen_payload = {
+            "screen": getattr(u_cfg, "screen", None),
+            "group": getattr(u_cfg, "group", None),
+            "hash": content_hash,
+            "instruments": sorted_keys,
+        }
         j_writer = getattr(self, "journal", None) or getattr(self.runtime, "journal", None)
         if j_writer is not None:
             try:
-                j_writer.append(
-                    "universe.frozen",
-                    {
-                        "screen": getattr(u_cfg, "screen", None),
-                        "group": getattr(u_cfg, "group", None),
-                        "hash": content_hash,
-                        "instruments": sorted_keys,
-                    },
-                )
+                j_writer.append("universe.frozen", frozen_payload)
                 for inst_s, stored_t, map_t in tick_diffs:
                     j_writer.append(
                         "instruments.tick_diff",
@@ -2212,9 +2359,75 @@ class SessionRunner:
                         },
                     )
             except Exception:
-                pass
+                if self.mode == Mode.PAPER and getattr(u_cfg, "screen", None):
+                    self._frozen_universe_event = frozen_payload
+        elif self.mode == Mode.PAPER and getattr(u_cfg, "screen", None):
+            self._frozen_universe_event = frozen_payload
 
         return inst_map
+
+    def _peek_campaign_held_symbols(self) -> set[str]:
+        """Peek held instruments (qty != 0) from campaign snapshot or replay state_in."""
+        from algodesk.results.campaign_state import CampaignStateStore
+
+        snap_path: Path | None = None
+        if self._is_replay and self.replay_session:
+            p = self.runtime.paths.results / self.replay_session / "state_in.json"
+            if p.is_file():
+                snap_path = p
+        elif self.run_config and self.run_config.campaign is not None:
+            store = CampaignStateStore(self.runtime.root, self.run_config.campaign.name)
+            snap_path = store.latest_snapshot_path()
+
+        if snap_path is None:
+            return set()
+        try:
+            data = json.loads(snap_path.read_text(encoding="utf-8"))
+            positions = data.get("ledger", {}).get("positions", [])
+            if isinstance(positions, list):
+                return {
+                    str(p["instrument"])
+                    for p in positions
+                    if isinstance(p, dict) and int(p.get("qty", 0)) != 0 and p.get("instrument")
+                }
+        except Exception:
+            pass
+        return set()
+
+    def _seed_paper_daily_bars(
+        self, buf: BarBuffer, instruments: Mapping[InstrumentId, Instrument], clock: Clock
+    ) -> None:
+        """Seed BarBuffer with the latest cached 1d bar per instrument for paper sizing."""
+        from algodesk.api.market import SeriesKey
+
+        now_dt = clock.now()
+        start_dt = now_dt - timedelta(days=30)
+        ds = self._data_service
+        src = getattr(ds, "_default_source", "upstox") or "upstox"
+        for inst_id in instruments:
+            try:
+                key = SeriesKey(
+                    instrument=inst_id,
+                    kind="bars",
+                    timeframe="1d",
+                    adjustment="raw",
+                    source=src,
+                )
+                sl = ds.get(
+                    series=key,
+                    start=start_dt,
+                    end=now_dt,
+                    download="raw",
+                    adjust="splits",
+                    fill_only=False,
+                    source=src,
+                    cache_only=True,
+                )
+                bars = getattr(sl, "bars", ()) or ()
+                if bars:
+                    buf.append(bars[-1])
+            except Exception:
+                continue
 
     async def _drain_pending_bar_tasks(self, c: dict[str, Any]) -> None:
         while self._pending_bar_tasks:
@@ -2519,6 +2732,7 @@ class SessionRunner:
                     d_ledger.mark(ev)
                 d_venue.on_quote(ev)
                 self._latest_quotes[ev.instrument] = ev
+                self._first_quote_seen = True
                 if d_venue_q is None or not d_venue_q.empty():
                     await self._drain_venue_events(c)
                 if self._pending_bar_tasks:
@@ -2646,6 +2860,7 @@ class SessionRunner:
                         ltp=ev.ltp,
                         volume=ev.volume,
                     )
+                self._first_quote_seen = True
                 await self._drain_pending_bar_tasks(c)
             elif isinstance(ev, FeedStatus):
                 notify.notify_feed_status(ev)
@@ -2681,6 +2896,25 @@ class SessionRunner:
                 d_sched.fire_due()
             if self._pending_bar_tasks:
                 await self._drain_pending_bar_tasks(c)
+            if (
+                self.mode == Mode.PAPER
+                and not self._is_replay
+                and not self._open_trigger_fired
+                and self._first_quote_seen
+                and self._open_trigger_dt is not None
+                and (self._open_trigger_due or clock.now() >= self._open_trigger_dt)
+            ):
+                self._open_trigger_fired = True
+                journal.append(
+                    "timer.strategy",
+                    {
+                        "name": "rotation_open_trigger",
+                        "seq": self._tick_seq,
+                        "ts": clock.now().isoformat(),
+                    },
+                )
+                await d_strat_rt.dispatch_timer("rotation_open_trigger")
+                await self._drain_venue_events(c)
 
             # 5. Check OMS timeouts and unfilled MARKET orders (paper/live only)
             if not is_bt_mode or getattr(d_venue_inner, "_resting_orders", None):
@@ -3527,6 +3761,13 @@ class SessionRunner:
                         )
                 except Exception:
                     pass
+
+            if self.mode == Mode.PAPER and self.run_config and self.run_config.strategies:
+                has_rot = any(s.plugin == "screen_rotation" for s in self.run_config.strategies)
+                if has_rot:
+                    self._schedule_paper_rotation_timers(
+                        now_ist, clock, scheduler, journal, strat_rt, c, _dispatch_async
+                    )
 
         if not replay_has_events and self.mode != Mode.BACKTEST:
             # Market-aware close timers
@@ -4530,6 +4771,18 @@ class SessionRunner:
         if self._corp_action_holds:
             metrics["corp_action_hold_flagged"] = True
             metrics["corp_action_holds"] = list(self._corp_action_holds)
+        if self._screen_skip_info:
+            metrics["rebalance_skipped"] = True
+            metrics["rebalance_skip_info"] = dict(self._screen_skip_info)
+        if self._missing_bar_holds:
+            metrics["missing_daily_bar_holds"] = list(self._missing_bar_holds)
+        strat_rt_m = c.get("strat_rt")
+        if strat_rt_m is not None and hasattr(strat_rt_m, "_strategies"):
+            for s_obj in strat_rt_m._strategies.values():
+                if getattr(s_obj, "_deferred_rebalance", False):
+                    metrics["rebalance_deferred"] = True
+                if getattr(s_obj, "_buys_deferred", False):
+                    metrics["buys_deferred"] = True
 
         # 5. Write results
         writer = ResultsWriter(self.run_id, results_dir=self.runtime.paths.results)
@@ -4878,6 +5131,12 @@ class SessionRunner:
         ledger = c.get("ledger")
         if ledger is not None and isinstance(state_in.get("ledger"), Mapping):
             ledger.restore_state(state_in["ledger"], reset_day_baseline=True)
+            venue = c.get("venue")
+            inner_venue = getattr(venue, "_venue", venue) if venue is not None else None
+            if inner_venue is not None and hasattr(inner_venue, "_positions"):
+                for (inst_id, prod), pos in ledger.positions.items():
+                    if getattr(pos, "qty", 0) != 0:
+                        inner_venue._positions[(inst_id, prod)] = pos.qty
         strat_rt = c.get("strat_rt")
         if strat_rt is not None and isinstance(state_in.get("strategy"), Mapping):
             strat_rt.restore(state_in["strategy"])
@@ -4966,15 +5225,104 @@ class SessionRunner:
             control_state=control_state,
             clock=clock,
         )
-        journal.append(
-            "state.snapshot",
-            {
-                "campaign": camp_name,
-                "date": ist_date,
-                "path": str(snap_path),
-                "snapshot_hash": snap_payload["snapshot_hash"],
-            },
-        )
+        if getattr(journal, "_current_run_id", None) is not None:
+            journal.append(
+                "state.snapshot",
+                {
+                    "campaign": camp_name,
+                    "date": ist_date,
+                    "path": str(snap_path),
+                    "snapshot_hash": snap_payload["snapshot_hash"],
+                },
+            )
+
+    def _schedule_paper_rotation_timers(
+        self,
+        now_ist: datetime,
+        clock: Clock,
+        scheduler: Scheduler,
+        journal: Journal,
+        strat_rt: StrategyRuntime,
+        c: dict[str, Any],
+        dispatch_async: Callable[[Any], None],
+    ) -> None:
+        """Schedule paper open_trigger_time and 30s buy-check timers for screen_rotation."""
+        open_str = "09:16"
+        latest_buy_str = "10:30"
+        retry_sec = 30
+        if self.runtime.params is not None:
+            try:
+                v = self.runtime.params.get("rotation.open_trigger_time")
+                if v is not None:
+                    open_str = str(v)
+            except Exception:
+                pass
+            try:
+                v = self.runtime.params.get("rotation.latest_buy_time")
+                if v is not None:
+                    latest_buy_str = str(v)
+            except Exception:
+                pass
+            try:
+                v = self.runtime.params.get("rotation.buy_retry_seconds")
+                if v is not None:
+                    retry_sec = max(1, int(v))
+            except Exception:
+                pass
+
+        try:
+            oh, om = map(int, open_str.strip().split(":"))
+            open_dt = datetime(
+                now_ist.year, now_ist.month, now_ist.day, oh, om, tzinfo=IST
+            ).astimezone(UTC)
+            lh, lm = map(int, latest_buy_str.strip().split(":"))
+            latest_buy_dt = datetime(
+                now_ist.year, now_ist.month, now_ist.day, lh, lm, tzinfo=IST
+            ).astimezone(UTC)
+        except Exception:
+            return
+
+        self._open_trigger_dt = open_dt
+        if clock.now() >= open_dt:
+            self._open_trigger_due = True
+        else:
+
+            def _mark_open_due() -> None:
+                self._open_trigger_due = True
+
+            scheduler.schedule_at("rotation_open_trigger", due=open_dt, callback=_mark_open_due)
+
+        async def _fire_buy_check() -> None:
+            if not self._open_trigger_fired:
+                return
+            has_pending = any(
+                bool(getattr(s, "_pending_buy_target", ()))
+                for s in getattr(strat_rt, "_strategies", {}).values()
+            )
+            if not has_pending:
+                return
+            journal.append(
+                "timer.strategy",
+                {
+                    "name": "rotation_buy_check",
+                    "seq": self._tick_seq,
+                    "ts": clock.now().isoformat(),
+                },
+            )
+            await strat_rt.dispatch_timer("rotation_buy_check")
+            await self._drain_venue_events(c)
+
+        cur_check = max(open_dt, clock.now()) + timedelta(seconds=retry_sec)
+        end_check = latest_buy_dt + timedelta(seconds=retry_sec)
+        idx = 0
+        while cur_check <= end_check:
+            idx += 1
+            scheduler.schedule_at(
+                f"rotation_buy_check_{idx}",
+                due=cur_check,
+                callback=lambda: dispatch_async(_fire_buy_check()),
+            )
+            cur_check += timedelta(seconds=retry_sec)
 
     def _check_corp_actions_at_start(
         self, c: dict[str, Any], clock: Clock, journal: Journal
@@ -4982,12 +5330,28 @@ class SessionRunner:
         """Check held instruments for corporate actions on today's IST date (read-only)."""
         if self._is_replay or self.mode == Mode.BACKTEST:
             return
-        from algodesk.results.campaign_state import check_held_corp_actions
+        from algodesk.results.campaign_state import (
+            check_held_actions_freshness,
+            check_held_corp_actions,
+        )
         from algodesk.risk.state import ResetRule, Scope, TripAction, TripPolicy
 
         ledger = c.get("ledger")
         ist_date = clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
         hits = check_held_corp_actions(self.runtime.paths.data, ledger, ist_date)
+        if self.run_config is not None and self.run_config.campaign is not None:
+            ttl_val = (
+                self.runtime.params.get("data.actions_ttl_hours")
+                if self.runtime.params is not None
+                else None
+            )
+            if ttl_val is not None:
+                stale_hits = check_held_actions_freshness(
+                    self.runtime.paths.data, ledger, clock.now(), int(ttl_val)
+                )
+                for sh in stale_hits:
+                    if not any(h.get("instrument") == sh["instrument"] for h in hits):
+                        hits.append(sh)
         if not hits:
             return
 
@@ -5000,10 +5364,14 @@ class SessionRunner:
         )
         for hit in hits:
             inst_str = str(hit["instrument"])
-            msg = (
-                f"Corporate action hold-block on {inst_str}: "
-                f"{hit['type']} ({hit['status']}) on ex-date {hit['ex_date']}"
-            )
+            if hit.get("reason") == "actions unknown":
+                msg = f"Corporate action hold-block on {inst_str}: actions unknown"
+            else:
+                msg = (
+                    f"Corporate action hold-block on {inst_str}: "
+                    f"{hit.get('type', 'action')} ({hit.get('status', 'unknown')}) "
+                    f"on ex-date {hit.get('ex_date', ist_date)}"
+                )
             if rs is not None:
                 rs.add_block(
                     policy=policy,

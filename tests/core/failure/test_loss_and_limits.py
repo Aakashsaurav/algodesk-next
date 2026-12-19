@@ -626,7 +626,12 @@ def test_late_fill_after_cancel_applied(tmp_project: Path, monkeypatch: pytest.M
             ltp=3500.0,
             volume=100,
         )
-        await asyncio.sleep(0.02)
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if len(oms.orders) == 1:
+                _ref = next(iter(oms.orders.keys()))
+                if oms.orders[_ref].state == OrderState.CANCEL_REQUESTED:
+                    break
         # Order is now CANCEL_REQUESTED; inject late fill via venue event queue
         assert len(oms.orders) == 1
         ref = next(iter(oms.orders.keys()))

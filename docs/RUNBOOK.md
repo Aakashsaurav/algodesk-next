@@ -354,5 +354,17 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - Recordings with `seq` on `feed.disconnected`, `feed.connected`, `feed.gap`, `system.suspended`, and `guard.state` replay those transitions at the exact recorded `seq` with wall-clock guard evaluation switched off.
   - Legacy recordings without `seq` on halt/guard events (including sessions recorded before M8-2) keep legacy replay behaviour.
 
+## Campaign morning flow and deferred days (`campaign_rotation`, M8-3)
+- **Campaign morning flow (`runner morning --run campaign_rotation`)**:
+  - Only runs for configs with a `[campaign]` section (other runs skip these steps).
+  - After readiness passes: on rebalance days (day 1, `sessions_seen % rebalance_every == 0`, or when a deferred rebalance/buy is pending), runs `1d` `data accumulate` for the strategy's screen group (`nifty50`), retrying on the readiness poll schedule until `runner.latest_start`.
+  - For held instruments from the latest campaign snapshot, refreshes corporate actions via `nse_actions` (no OAuth needed). If a held instrument's actions are missing or older than `data.actions_ttl_hours`, the M8-2 `corp_action.hold_block` applies at session start with reason `"actions unknown"` (exits remain allowed).
+  - At start, `SessionRunner` freezes the universe to `holdings | top_n` (only 5 targets + current holdings).
+- **What to do when a day is deferred or skipped**:
+  - **Late start (`> campaign.latest_rebalance_start`, Proposed `10:30` IST)**: the whole rebalance defers one day (`rebalance_deferred = true` in `metrics.json` and strategy state); no action needed — the next morning's `runner morning` will accumulate `1d` bars and run the rebalance at `09:16` IST.
+  - **Unplaced replacement buys (`> rotation.latest_buy_time`, Proposed `10:30` IST)**: remaining buys defer to the next morning (`buys_deferred = true`); verify sell fills in `trades.csv` and let the next session place them at `09:16` IST.
+  - **Stale screen / missing daily bar (`rebalance_skipped`)**: run `uv run algodesk data accumulate --group nifty50 --source upstox --timeframe 1d` (and `uv run algodesk campaign ack-action <INSTRUMENT> --reason "..."` if an entry hold-block was added) before the next session.
+
+
 
 

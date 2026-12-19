@@ -221,4 +221,32 @@ def test_all_repo_config_runs_pass_lifecycle_check(tmp_path: Path) -> None:
                 lc = [c for c in checks if c.id == "strategy.lifecycle"]
                 assert len(lc) == 1, f"{rf.name} missing strategy.lifecycle check"
                 res = lc[0].run()
-                assert res.ok is True, f"{rf.name} failed strategy.lifecycle: {res.message}"
+                if rf.name == "campaign_rotation.toml":
+                    # screen_rotation is draft until owner promotes; verify refusal has promote cmd
+                    assert res.ok is False
+                    assert "strategy promote" in str(res.fix)
+                    from algodesk.api.kinds import PluginKind
+                    from algodesk.results.lifecycle import LifecycleState, LifecycleStore
+
+                    sr_hash = str(rt.plugins.info(PluginKind.STRATEGY, "screen_rotation").code_hash)
+                    store = LifecycleStore(root / "data" / "state" / "strategies.db")
+                    store.record_transition(
+                        plugin_name="screen_rotation",
+                        to_state=LifecycleState.BACKTESTED,
+                        plugin_code_hash=sr_hash,
+                        note="ok",
+                        evidence={"run_id": "bt1"},
+                    )
+                    store.record_transition(
+                        plugin_name="screen_rotation",
+                        to_state=LifecycleState.PAPER,
+                        plugin_code_hash=sr_hash,
+                        note="ok",
+                        evidence={"plan": "config/campaigns/rotation_nifty50_c1.toml"},
+                    )
+                    res_after = lc[0].run()
+                    assert res_after.ok is True, (
+                        f"{rf.name} failed after promote: {res_after.message}"
+                    )
+                else:
+                    assert res.ok is True, f"{rf.name} failed strategy.lifecycle: {res.message}"
