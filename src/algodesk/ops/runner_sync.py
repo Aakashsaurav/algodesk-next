@@ -29,6 +29,8 @@ MANIFEST_ALLOWLIST: tuple[str, ...] = (
     "results/<run_id>/**",
     "data/ticks/**",
     "data/backup/**",
+    "data/campaigns/<name>/campaign.json",
+    "data/campaigns/<name>/days/**",
 )
 _FINISHED_RUN_MARKERS: tuple[str, ...] = ("manifest.json", "metrics.json", "SUMMARY.md")
 _BACKUP_DB_NAMES: tuple[str, ...] = ("journal.db", "data_manifest.db", "results_index.db")
@@ -83,6 +85,15 @@ def is_allowed_manifest_relpath(rel_path: str) -> bool:
         return len(parts) >= 3
     if len(parts) >= 3 and parts[0] == "data" and parts[1] in ("ticks", "backup"):
         return True
+    if parts[0] == "data" and len(parts) >= 4 and parts[1] == "campaigns":
+        camp_name = parts[2]
+        if not camp_name or camp_name in (".", ".."):
+            return False
+        if len(parts) == 4 and parts[3] == "campaign.json":
+            return True
+        if len(parts) >= 5 and parts[3] == "days":
+            return True
+        return False
     return False
 
 
@@ -193,6 +204,39 @@ def build_runner_manifest(root: Path, *, since: date | None = None) -> dict[str,
 
     for sub in ("ticks", "backup"):
         candidates.extend(_walk_safe_files(root_res, root_res / "data" / sub))
+
+    campaigns_dir = root_res / "data" / "campaigns"
+    if campaigns_dir.is_symlink():
+        raise DataError(
+            what="Symlink directory refused in manifest: data/campaigns",
+            where="ops.runner_sync.build_runner_manifest",
+            fix="Replace data/campaigns symlink with a regular directory",
+        )
+    if campaigns_dir.is_dir():
+        for camp_entry in sorted(campaigns_dir.iterdir()):
+            if camp_entry.is_symlink():
+                raise DataError(
+                    what=f"Symlink refused in manifest: data/campaigns/{camp_entry.name}",
+                    where="ops.runner_sync.build_runner_manifest",
+                    fix="Remove symlinks from data/campaigns/",
+                )
+            if not camp_entry.is_dir():
+                continue
+            meta_file = camp_entry / "campaign.json"
+            if meta_file.is_symlink():
+                raise DataError(
+                    what=(
+                        f"Symlink file refused in manifest: "
+                        f"data/campaigns/{camp_entry.name}/campaign.json"
+                    ),
+                    where="ops.runner_sync.build_runner_manifest",
+                    fix="Replace symlink with a regular campaign.json file",
+                )
+            if meta_file.is_file():
+                rel = meta_file.relative_to(root_res).as_posix()
+                validate_safe_project_path(root_res, rel)
+                candidates.append(meta_file)
+            candidates.extend(_walk_safe_files(root_res, camp_entry / "days"))
 
     entries: list[dict[str, Any]] = []
     for path in sorted(candidates, key=lambda p: p.relative_to(root_res).as_posix()):
@@ -317,6 +361,7 @@ _WHAT_PREFIXES: dict[str, str] = {
     "ticks": "data/ticks/",
     "results": "results/",
     "backup": "data/backup/",
+    "campaigns": "data/campaigns/",
 }
 
 
@@ -365,19 +410,21 @@ class MergeSummary:
     results_skipped: tuple[str, ...]
     backups_left_in_inbox: int
     dry_run: bool
+    campaigns_copied: tuple[str, ...] = ()
+    campaigns_skipped: tuple[str, ...] = ()
 
 
 def parse_what_filter(what: str | None) -> tuple[str, ...]:
     """Parse and validate --what comma-separated categories."""
     if not what:
-        return ("ticks", "results", "backup")
+        return ("ticks", "results", "backup", "campaigns")
     items = [item.strip().lower() for item in what.split(",") if item.strip()]
     invalid = [item for item in items if item not in _WHAT_PREFIXES]
     if not items or invalid:
         raise DataError(
             what=f"Invalid --what value(s): {invalid or what!r}",
             where="ops.runner_sync.parse_what_filter",
-            fix="Use comma-separated values from: ticks, results, backup",
+            fix="Use comma-separated values from: ticks, results, backup, campaigns",
         )
     return tuple(dict.fromkeys(items))
 
@@ -422,7 +469,8 @@ def _validate_and_filter_manifest(
                 where="ops.runner_sync._validate_and_filter_manifest",
                 fix=(
                     "Remote manifest may only contain "
-                    "results/<run_id>/**, data/ticks/**, data/backup/**"
+                    "results/<run_id>/**, data/ticks/**, data/backup/**, "
+                    "data/campaigns/<name>/campaign.json, data/campaigns/<name>/days/**"
                 ),
             )
         validate_safe_project_path(inbox_host_dir, rel)
@@ -805,6 +853,8 @@ def merge_runner_inbox(
     tick_results: list[TickMergeResult] = []
     results_copied: list[str] = []
     results_skipped: list[str] = []
+    campaigns_copied: list[str] = []
+    campaigns_skipped: list[str] = []
     backups_count = 0
 
     try:
@@ -845,6 +895,21 @@ def merge_runner_inbox(
             backup_inbox = host_dir / "data" / "backup"
             if backup_inbox.is_dir():
                 backups_count += sum(1 for p in backup_inbox.rglob("*") if p.is_file())
+
+            camp_inbox = host_dir / "data" / "campaigns"
+            if camp_inbox.is_dir() and not camp_inbox.is_symlink():
+                for src_file in sorted(_walk_safe_files(host_dir, camp_inbox)):
+                    rel = src_file.relative_to(host_dir).as_posix()
+                    if not is_allowed_manifest_relpath(rel):
+                        continue
+                    dst_file = validate_safe_project_path(root, rel)
+                    if dst_file.exists():
+                        campaigns_skipped.append(rel)
+                        continue
+                    if not dry_run:
+                        dst_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_file, dst_file)
+                    campaigns_copied.append(rel)
     finally:
         if manifest is not None:
             manifest.close()
@@ -855,4 +920,6 @@ def merge_runner_inbox(
         results_skipped=tuple(results_skipped),
         backups_left_in_inbox=backups_count,
         dry_run=dry_run,
+        campaigns_copied=tuple(campaigns_copied),
+        campaigns_skipped=tuple(campaigns_skipped),
     )

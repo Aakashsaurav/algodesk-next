@@ -5014,13 +5014,22 @@ class SessionRunner:
 
         self._write_campaign_state_snapshot(c, clock, journal, res_hash)
 
+        camp_summary = self._record_campaign_day_and_summary(
+            c, clock, journal, notify, metrics, rebalances
+        )
         if notify is not None:
-            tg_lines = [
-                ln
-                for ln in session_md_text.splitlines()
-                if not ln.startswith("Timer Latency (p95):")
-            ]
-            notify.notify_daily_summary("\n".join(tg_lines) + "\n")
+            if camp_summary is not None:
+                try:
+                    notify.notify_daily_summary(camp_summary)
+                except Exception as exc:
+                    logger.debug("Campaign daily summary notification failed safely: %s", exc)
+            else:
+                tg_lines = [
+                    ln
+                    for ln in session_md_text.splitlines()
+                    if not ln.startswith("Timer Latency (p95):")
+                ]
+                notify.notify_daily_summary("\n".join(tg_lines) + "\n")
 
         if journal is not None and hasattr(journal, "flush"):
             try:
@@ -5235,6 +5244,154 @@ class SessionRunner:
                     "snapshot_hash": snap_payload["snapshot_hash"],
                 },
             )
+
+    def _record_campaign_day_and_summary(
+        self,
+        c: dict[str, Any],
+        clock: Clock,
+        journal: Journal,
+        notify: NotifyBridge | None,
+        metrics: Mapping[str, Any],
+        rebalances: list[Any],
+    ) -> str | None:
+        """Write campaign day record and build <=8-line daily summary for campaign runs only."""
+        if (
+            not self.run_config
+            or self.run_config.campaign is None
+            or self._is_replay
+            or self.mode == Mode.BACKTEST
+            or self.dry_run
+        ):
+            return None
+
+        from algodesk.results.campaign_registry import CampaignRegistry, next_session_covered
+        from algodesk.results.campaign_report import format_daily_campaign_summary
+
+        camp_name = self.run_config.campaign.name
+        ist_date_obj = clock.now().astimezone(ZoneInfo("Asia/Kolkata")).date()
+        ist_date = ist_date_obj.isoformat()
+
+        def _param_val(key: str, default: Any) -> Any:
+            p = getattr(self.runtime, "params", None)
+            if p is None:
+                return default
+            try:
+                v = p.get(key)
+                return getattr(v, "value", v) if v is not None else default
+            except Exception:
+                return default
+
+        min_cov = float(_param_val("campaign.min_coverage_pct", 95.0))
+        max_lines = int(_param_val("campaign.daily_summary_max_lines", 8))
+
+        ledger = c.get("ledger")
+        snap = ledger.snapshot() if ledger is not None else None
+        equity = float(snap.equity) if snap is not None else None
+        open_pos = (
+            sum(1 for pos in ledger.positions.values() if getattr(pos, "qty", 0) != 0)
+            if ledger is not None and hasattr(ledger, "positions")
+            else 0
+        )
+
+        mon = c.get("monitor")
+        mon_state = mon.export_state() if mon is not None and hasattr(mon, "export_state") else {}
+        rs = c.get("risk_state") or getattr(mon, "risk_state", None)
+        active_blocks = (
+            rs.active_blocks() if rs is not None and hasattr(rs, "active_blocks") else []
+        )
+        block_entries_tripped = any(
+            getattr(b, "action", "") == "block_entries"
+            or (isinstance(b, Mapping) and b.get("action") == "block_entries")
+            for b in active_blocks
+        ) or bool(mon_state.get("block_entries_tripped", False))
+        killed = bool(getattr(self, "_killed", False))
+        hard_breaches = int(metrics.get("hard_limit_breaches", 0) or 0)
+        unhandled_exc = int(metrics.get("unhandled_exceptions", 0) or 0)
+        rejects = int(metrics.get("rejects", 0) or 0)
+        blocks_count = len(active_blocks)
+        corp_flag = bool(metrics.get("corp_action_hold_blocked", False))
+        coverage_pct = float(metrics.get("session_coverage_pct", 100.0))
+
+        reb_done = len(rebalances) > 0
+        reb_deferred = bool(metrics.get("rebalance_deferred", False))
+        reb_status = "done" if reb_done else ("deferred" if reb_deferred else "none")
+        next_reb_date: str | None = None
+
+        cal = c.get("calendar")
+        cal_ok, next_dt, cal_detail = (True, None, "")
+        if cal is not None:
+            cal_ok, next_dt, cal_detail = next_session_covered(cal, ist_date_obj)
+
+        day_num = 0
+        paused_note: str | None = None
+        reg = CampaignRegistry(self.runtime.root, camp_name)
+        if reg.exists():
+            rec = reg.write_day_record(
+                ist_date=ist_date,
+                run_id=self.run_id,
+                coverage_pct=coverage_pct,
+                min_coverage_pct=min_cov,
+                unhandled_exceptions=unhandled_exc,
+                rebalance_done=reb_done,
+                rebalance_deferred=reb_deferred,
+                corp_action_hold_flag=corp_flag,
+                block_entries_tripped=block_entries_tripped,
+                killed=killed,
+                hard_limit_breaches=hard_breaches,
+                unreviewed_blocks=blocks_count if block_entries_tripped else 0,
+                equity=equity,
+                open_positions=open_pos,
+                rejects=rejects,
+                blocks=blocks_count,
+                state_chain_ok=self._campaign_state_ok,
+                next_rebalance_date=next_reb_date,
+                now_utc=clock.now(),
+            )
+            day_num = int(rec.get("day_number", 0))
+            if rec.get("review_required"):
+                paused_note = "review_required"
+                if journal is not None and getattr(journal, "_current_run_id", None) is not None:
+                    journal.append(
+                        "campaign.pause",
+                        {"campaign": camp_name, "date": ist_date, "status": "review_required"},
+                    )
+            if not cal_ok:
+                msg = (
+                    f"Calendar cannot cover next session after {ist_date} "
+                    f"({next_dt}: {cal_detail}). Load updated lists and resume."
+                )
+                reg.pause(msg, calendar_edge=True, now_utc=clock.now())
+                paused_note = "paused (calendar_edge)"
+                if journal is not None and getattr(journal, "_current_run_id", None) is not None:
+                    journal.append(
+                        "campaign.pause",
+                        {
+                            "campaign": camp_name,
+                            "date": ist_date,
+                            "status": "paused",
+                            "reason": "calendar_edge",
+                        },
+                    )
+                if notify is not None:
+                    try:
+                        notify.notify_error(msg, source="campaign.calendar_edge")
+                    except Exception:
+                        pass
+
+        return format_daily_campaign_summary(
+            campaign_name=camp_name,
+            ist_date=ist_date,
+            day_number=day_num,
+            equity=equity,
+            open_positions=open_pos,
+            rebalance_status=reb_status,
+            rejects=rejects,
+            blocks=blocks_count,
+            state_chain_ok=self._campaign_state_ok,
+            next_rebalance_date=next_reb_date,
+            max_lines=max_lines,
+            paused_note=paused_note,
+        )
 
     def _schedule_paper_rotation_timers(
         self,

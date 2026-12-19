@@ -3,6 +3,7 @@
 name = "rotation_nifty50_c1"
 strategy = "screen_rotation"
 run = "campaign_rotation"
+backtest_run = "rotation_5d_bt"
 risk_profile = "swing"
 start_after = "2026-12-21"
 min_sessions = 20

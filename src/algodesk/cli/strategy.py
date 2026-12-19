@@ -228,7 +228,18 @@ def strategy_evidence_cmd(
         typer.echo(f"  Missing: {', '.join(paper_missing) if paper_missing else 'none'}")
 
         typer.echo("\n[paper -> live_candidate]")
-        typer.echo("  Missing: campaign report not available until M8-4")
+        from algodesk.results.campaign_report import evaluate_live_candidate_evidence
+
+        lc_camp_name: str | None = None
+        if eff.evidence and eff.evidence.get("plan_name"):
+            lc_camp_name = str(eff.evidence["plan_name"])
+        lc_res, _ = evaluate_live_candidate_evidence(
+            results_dir=rt.paths.results,
+            campaign_name=lc_camp_name,
+            expected_plan_hash=(eff.evidence.get("plan_hash") if eff.evidence else None),
+        )
+        typer.echo(f"  Present: {json.dumps(lc_res.present, sort_keys=True)}")
+        typer.echo(f"  Missing: {', '.join(lc_res.missing) if lc_res.missing else 'none'}")
 
         typer.echo("\n[-> live]")
         typer.echo("  Missing: M9 gates, PRD 8.5")
@@ -243,6 +254,16 @@ def strategy_promote_cmd(
     note: Annotated[str, typer.Option("--note", help="Promotion note/rationale")],
     run_id: Annotated[str | None, typer.Option("--run", help="Backtest run ID")] = None,
     plan: Annotated[Path | None, typer.Option("--plan", help="Campaign plan TOML")] = None,
+    campaign: Annotated[
+        str | None, typer.Option("--campaign", help="Campaign name for --to live_candidate")
+    ] = None,
+    accept_campaign_failures: Annotated[
+        str | None,
+        typer.Option(
+            "--accept-campaign-failures",
+            help="Written reason accepting failed campaign report criteria",
+        ),
+    ] = None,
     ack_low_trades: Annotated[
         str | None, typer.Option("--ack-low-trades", help="Acknowledge low trade count")
     ] = None,
@@ -403,11 +424,43 @@ def strategy_promote_cmd(
                 "run": p_res.plan.run,
             }
         else:  # live_candidate
-            raise SafetyViolation(
-                what="campaign report not available until M8-4",
-                where="cli.strategy.promote",
-                fix='Wait for M8-4 or use --override "<reason>" if authorized',
+            from algodesk.results.campaign_report import evaluate_live_candidate_evidence
+
+            if eff.stored_state != LifecycleState.PAPER or eff.needs_repromotion:
+                raise SafetyViolation(
+                    what=(
+                        f"Strategy '{name}' must be current 'paper' before promoting "
+                        f"to 'live_candidate' (current: '{eff.effective_label}')"
+                    ),
+                    where="cli.strategy.promote",
+                    fix=(
+                        f"Promote to paper first: algodesk strategy promote {name} "
+                        '--to paper --plan config/campaigns/<plan>.toml --note "..."'
+                    ),
+                )
+            expected_hash = (
+                str(eff.evidence["plan_hash"])
+                if eff.evidence and eff.evidence.get("plan_hash")
+                else None
             )
+            lc_res, ev_payload = evaluate_live_candidate_evidence(
+                results_dir=rt.paths.results,
+                campaign_name=campaign,
+                expected_plan_hash=expected_hash,
+                accept_failures=accept_campaign_failures,
+            )
+            if not lc_res.ok:
+                raise SafetyViolation(
+                    what=(
+                        f"Campaign evidence failed for '{name}' -> live_candidate: "
+                        f"{'; '.join(lc_res.missing)}"
+                    ),
+                    where="cli.strategy.promote",
+                    fix=(
+                        "Run 'algodesk campaign report <NAME> --final' and ensure criteria pass, "
+                        'or pass --accept-campaign-failures "<reason>"'
+                    ),
+                )
 
         rec = store.record_transition(
             plugin_name=name,

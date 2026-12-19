@@ -8,3 +8,36 @@ scope = "global"
 tighten = "none"
 description = "Comma-separated strategy plugin names restricted to machinery tests (cannot be promoted)"
 owner = "results"
+
+[[param]]
+name = "campaign.min_coverage_pct"
+type = "float"
+default = 95.0
+min = 0.0
+max = 100.0
+scope = "global"
+tighten = "none"
+description = "Minimum session coverage percentage required for a campaign day to be counted"
+owner = "results"
+
+[[param]]
+name = "campaign.calendar_lookahead_sessions"
+type = "int"
+default = 10
+min = 1
+max = 250
+scope = "global"
+tighten = "none"
+description = "Upcoming trading sessions checked at campaign start for calendar coverage warning"
+owner = "results"
+
+[[param]]
+name = "campaign.daily_summary_max_lines"
+type = "int"
+default = 8
+min = 1
+max = 20
+scope = "global"
+tighten = "none"
+description = "Maximum number of lines in the daily Telegram campaign summary"
+owner = "results"

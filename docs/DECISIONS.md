@@ -753,3 +753,16 @@ ADR-072 not used (numbering gap).
 
 
 
+
+## ADR-132: Campaign Layer, Day Counting, Sync Allow-List, Drift Report, and Promotion Evidence (M8-4)
+- **Status:** Accepted (2026-12-19)
+- **Context:** Campaigns span multiple weeks across machines (the server executes the campaign and stores `data/campaigns/<name>/`; the Mac runs replays and reports). M8-1..M8-3 delivered the plan schema, lifecycle store, state snapshots, and `screen_rotation` paper mode, leaving `campaign start|status|pause|resume|report`, day counting, calendar-edge pausing, daily summaries, sync allow-list extension, drift reporting, and `strategy promote --to live_candidate` open.
+- **Decision:**
+  1. Add `CampaignRegistry` (`src/algodesk/results/campaign_registry.py`) managing `data/campaigns/<name>/campaign.json` (immutable plan hash, start date, machine label, status, pause history) and `data/campaigns/<name>/days/<IST date>.json`. No `start_after` wait (v1.1). A day counts when `unhandled_exceptions == 0`, coverage >= `campaign.min_coverage_pct` (95.0%), and the campaign is not paused or `review_required`.
+  2. Pause rules: `block_entries` monitor trips, kills, and hard-limit breaches set `review_required` until `campaign resume --note "..."`. Corporate-action hold-blocks flag the day without pausing. Calendar gaps past the end of loaded lists pause the campaign (`calendar_edge=true`), record missed days, and send a best-effort alert.
+  3. Add optional `backtest_run` field to `CampaignPlan` (`rotation_5d_bt` in `config/campaigns/rotation_nifty50_c1.toml`).
+  4. Send a best-effort <=`campaign.daily_summary_max_lines` (8) line Telegram daily summary for campaign runs only (never secrets, tokens, chat IDs, or order IDs).
+  5. Extend `runner manifest`, `runner pull`, and `runner merge` allow-list (`src/algodesk/ops/runner_sync.py`) with `data/campaigns/<name>/campaign.json` and `data/campaigns/<name>/days/**` only (never `state/**` or secrets), enforcing traversal and symlink refusals (ADR-119).
+  6. Add `campaign report NAME [--week YYYY-Www | --final] [--replay]` (`src/algodesk/results/campaign_report.py`) writing `SUMMARY.md` (<=150 words with all five mandatory caveats), `criteria.json`, `days.csv`, `drift.csv`, and `manifest.json`. Drift compares decisions and fills against the cache-only backtest template over the campaign window.
+  7. Wire `--final` report evidence into `strategy promote --to live_candidate --campaign NAME`, replacing the M8-4 stub. Failed criteria may only be accepted with a written reason (`--accept-campaign-failures`); `live_candidate` never implies live permission (M9 gates).
+- **Consequences:** Campaigns are auditable, resumable across calendar edges, and safely synced to the Mac for replays, drift reports, and promotion gating.

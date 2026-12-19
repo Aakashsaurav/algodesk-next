@@ -37,6 +37,7 @@ class CampaignPlan(BaseModel):
     strategy: str
     run: str
     risk_profile: str
+    backtest_run: str | None = None
     start_after: date | None = None
     min_sessions: int = Field(ge=1)
     min_trades: int = Field(ge=0)
@@ -52,9 +53,9 @@ class CampaignPlan(BaseModel):
             raise ValueError("must be a non-empty string")
         return clean
 
-    @field_validator("exception")
+    @field_validator("exception", "backtest_run")
     @classmethod
-    def _clean_exception(cls, v: str | None) -> str | None:
+    def _clean_optional_str(cls, v: str | None) -> str | None:
         if v is None:
             return None
         clean = v.strip()

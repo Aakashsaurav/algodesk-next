@@ -672,6 +672,106 @@ def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
             manifest.close()
 
 
+def _handle_morning_calendar_edge(
+    rt: Runtime,
+    run_config: Any,
+    campaign_name: str,
+    today_ist: date,
+    now_utc: datetime,
+    notify_fn: Callable[[str, str, str], None] | None,
+    echo_fn: Callable[[str], None],
+) -> None:
+    """Pause campaign and record missed day if calendar cannot cover today."""
+    try:
+        from algodesk.results.campaign_registry import (
+            CampaignRegistry,
+            is_calendar_covered_for_date,
+        )
+
+        reg = CampaignRegistry(rt.root, campaign_name)
+        if not reg.exists():
+            return
+        p_ctx = build_context(Mode.RESEARCH, run_id="runner_morning_cal_edge", params=rt.params)
+        cal = rt.plugins.create(
+            PluginKind.CALENDAR, "exchange", config={"exchange": "nse"}, ctx=p_ctx
+        )
+        covered, detail = is_calendar_covered_for_date(cal, today_ist)
+        if covered:
+            return
+        msg = (
+            f"Campaign '{campaign_name}' paused: calendar does not cover {today_ist.isoformat()} "
+            f"({detail}). Load updated lists and run "
+            f"'algodesk campaign resume {campaign_name} --note \"...\"'."
+        )
+        reg.pause(msg, calendar_edge=True, now_utc=now_utc)
+        min_cov = float(_read_param(rt, "campaign.min_coverage_pct", 95.0))
+        reg.write_day_record(
+            ist_date=today_ist,
+            min_coverage_pct=min_cov,
+            missed_reason=f"calendar_edge: {detail}",
+            now_utc=now_utc,
+        )
+        echo_fn(msg)
+        if notify_fn is not None:
+            notify_fn("Campaign calendar edge", msg, "CRITICAL")
+        else:
+            secrets = resolve_ops_secrets(rt, run_config)
+            _send_telegram_safe(rt, run_config, secrets, "Campaign calendar edge", msg, "CRITICAL")
+    except Exception as exc:
+        logger.debug("Campaign calendar-edge check skipped: %s", exc)
+
+
+def _check_campaign_paused(
+    rt: Runtime,
+    campaign_name: str,
+    resolved_run: str,
+    today_ist: date,
+    now_utc: datetime,
+    sessions_today: list[dict[str, str]],
+    restarts_used: int,
+    max_restarts: int,
+    alert_fn: Callable[[str, str, str], None],
+    echo_fn: Callable[[str], None],
+) -> MorningResult | None:
+    """If campaign is paused or review_required, record missed day and stop start."""
+    from algodesk.results.campaign_registry import (
+        CAMPAIGN_STATUS_PAUSED,
+        CAMPAIGN_STATUS_REVIEW_REQUIRED,
+        CampaignRegistry,
+    )
+
+    reg = CampaignRegistry(rt.root, campaign_name)
+    if not reg.exists():
+        return None
+    meta = reg.load()
+    status = str(meta.get("status") or "active")
+    if status not in (CAMPAIGN_STATUS_PAUSED, CAMPAIGN_STATUS_REVIEW_REQUIRED):
+        return None
+    reason = str(meta.get("pause_reason") or status)
+    min_cov = float(_read_param(rt, "campaign.min_coverage_pct", 95.0))
+    if reg.load_day_record(today_ist) is None:
+        reg.write_day_record(
+            ist_date=today_ist,
+            min_coverage_pct=min_cov,
+            missed_reason=f"{status}: {reason}",
+            now_utc=now_utc,
+        )
+    msg = f"Campaign '{campaign_name}' is {status} ({reason}); session not started."
+    alert_fn("Campaign paused", msg, "WARNING")
+    echo_fn(msg)
+    return MorningResult(
+        status="campaign_paused",
+        run_name=resolved_run,
+        sessions_today=sessions_today,
+        ready=False,
+        restarts_used=restarts_used,
+        max_restarts=max_restarts,
+        alerts_sent=1,
+        exit_code=0,
+        message=msg,
+    )
+
+
 def run_morning(
     rt: Runtime,
     *,
@@ -707,7 +807,12 @@ def run_morning(
         if calendar_fn is not None
         else collect_sessions_for_date(rt, eff.run, today_ist)
     )
+    camp_cfg = getattr(eff.run, "campaign", None)
     if not sessions_today:
+        if camp_cfg is not None:
+            _handle_morning_calendar_edge(
+                rt, eff.run, camp_cfg.name, today_ist, now_utc, notify_fn, echo_fn
+            )
         echo_fn("market closed today")
         return MorningResult(
             status="market_closed",
@@ -884,6 +989,20 @@ def run_morning(
     camp_accum_done = False
     camp_actions_done = False
     if camp_cfg is not None:
+        paused_res = _check_campaign_paused(
+            rt,
+            camp_cfg.name,
+            resolved_run,
+            today_ist,
+            now_utc,
+            sessions_today,
+            restarts_used,
+            max_restarts,
+            _alert,
+            echo_fn,
+        )
+        if paused_res is not None:
+            return paused_res
         camp_group, reb_every = _resolve_campaign_screen_group(rt, eff.run)
         camp_is_rebalance, camp_held = _peek_campaign_state(rt, camp_cfg.name, reb_every)
 

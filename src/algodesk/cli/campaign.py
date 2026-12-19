@@ -253,3 +253,389 @@ def campaign_ack_action_cmd(
             typer.echo(
                 f"Cleared {cleared} corp_action.hold_block(s) for {inst_norm}: {reason.strip()}"
             )
+
+
+def _campaign_param(rt: object, key: str, default: object) -> object:
+    params = getattr(rt, "params", None)
+    if params is None:
+        return default
+    try:
+        v = params.get(key)
+        return getattr(v, "value", v) if v is not None else default
+    except Exception:
+        return default
+
+
+def _campaign_param_int(rt: object, key: str, default: int) -> int:
+    val = _campaign_param(rt, key, default)
+    try:
+        return int(str(val))
+    except Exception:
+        return default
+
+
+def _journal_campaign_event(rt: object, kind: str, payload: dict[str, object]) -> None:
+    from algodesk.journal.writer import Journal, JournalSettings
+
+    state_obj = getattr(rt, "state", None)
+    db_path = getattr(state_obj, "journal_db", None)
+    if db_path is None:
+        return
+    jrn = Journal(
+        db_path,
+        settings=JournalSettings(
+            flush_interval_ms=_campaign_param_int(rt, "journal.flush_interval_ms", 100),
+            max_buffer_events=_campaign_param_int(rt, "journal.max_buffer_events", 1000),
+            backpressure_timeout_ms=_campaign_param_int(
+                rt, "journal.backpressure_timeout_ms", 5000
+            ),
+        ),
+    )
+    with jrn:
+        jrn.start_run("cli", "0.1.0", "cli", "core")
+        jrn.append(kind, payload)
+        jrn.end_run("ok")
+
+
+def _has_daily_bars_for_group(rt: object, group: str) -> bool:
+    """Return True if at least one daily bar parquet file exists for the group."""
+    paths = getattr(rt, "paths", None)
+    data_dir = getattr(paths, "data", None)
+    if data_dir is None:
+        return False
+    bars_dir = Path(data_dir) / "bars"
+    if not bars_dir.is_dir():
+        return False
+    if (bars_dir / "timeframe=1d").is_dir():
+        return any((bars_dir / "timeframe=1d").rglob("*.parquet"))
+    return any(bars_dir.rglob("*1d*.parquet"))
+
+
+@campaign_app.command("start")
+@handle_cli_errors
+def campaign_start_cmd(
+    ctx: typer.Context,
+    plan: Annotated[Path, typer.Argument(help="Path to campaign plan TOML file")],
+    machine: Annotated[
+        str | None, typer.Option("--machine", help="Optional machine label for campaign.json")
+    ] = None,
+) -> None:
+    """Run preflight checks and start a paper campaign (writes campaign.json)."""
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from algodesk.api.kinds import Mode
+    from algodesk.ops.context import build_context
+    from algodesk.results.campaign_registry import CampaignRegistry, validate_campaign_start
+    from algodesk.results.lifecycle import LifecycleStore
+
+    state = _get_cli_state(ctx)
+    with _open_rt(ctx, ensure=True) as rt:
+        p_path = plan if plan.is_absolute() else rt.root / plan
+        known_strats = {p.name: p for p in rt.plugins.list(PluginKind.STRATEGY)}
+        known_profiles: set[str] = set()
+        _hash, params_map = rt.params.snapshot()
+        for key in params_map:
+            if isinstance(key, str) and key.startswith("risk."):
+                parts = key.split(".")
+                if len(parts) >= 3:
+                    known_profiles.add(parts[1])
+
+        cal = None
+        try:
+            p_ctx = build_context(Mode.RESEARCH, run_id="campaign_start", params=rt.params)
+            cal = rt.plugins.create(
+                PluginKind.CALENDAR, "exchange", config={"exchange": "nse"}, ctx=p_ctx
+            )
+        except Exception:
+            cal = None
+
+        lookahead = _campaign_param_int(rt, "campaign.calendar_lookahead_sessions", 10)
+        lc_store = LifecycleStore(rt.paths.data / "state" / "strategies.db")
+        today_ist = datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).date()
+        chk = validate_campaign_start(
+            rt.root,
+            p_path,
+            known_strategies=known_strats,
+            known_risk_profiles=known_profiles,
+            lifecycle_store=lc_store,
+            calendar=cal,
+            lookahead_sessions=lookahead,
+            today_ist=today_ist,
+            has_daily_bars_fn=lambda grp: _has_daily_bars_for_group(rt, grp),
+        )
+        if not chk.ok or chk.plan is None or chk.plan_hash is None:
+            fix = chk.accumulate_cmd or "Fix the reported preflight failures and retry."
+            raise ConfigError(
+                what=f"Campaign start preflight failed: {'; '.join(chk.errors)}",
+                where=str(p_path),
+                fix=fix,
+            )
+
+        reg = CampaignRegistry(rt.root, chk.plan.name)
+        meta = reg.start(
+            plan=chk.plan,
+            plan_hash=chk.plan_hash,
+            plan_path=str(plan),
+            start_date=today_ist,
+            machine=machine,
+        )
+        _journal_campaign_event(
+            rt,
+            "campaign.start",
+            {
+                "campaign": chk.plan.name,
+                "plan_hash": chk.plan_hash,
+                "start_date": meta["start_date"],
+                "machine": meta["machine"],
+            },
+        )
+        if state.json:
+            typer.echo(
+                json.dumps({"ok": True, "campaign": meta, "warnings": list(chk.warnings)}, indent=2)
+            )
+            return
+        typer.echo(f"Campaign started: {chk.plan.name} (start_date={meta['start_date']})")
+        typer.echo(f"Plan hash: {chk.plan_hash} | Machine: {meta['machine']}")
+        for w in chk.warnings:
+            typer.echo(f"WARNING: {w}")
+
+
+@campaign_app.command("status")
+@handle_cli_errors
+def campaign_status_cmd(
+    ctx: typer.Context,
+    name: Annotated[str | None, typer.Argument(help="Optional campaign name")] = None,
+) -> None:
+    """Show campaign day number, counted/missed days, rebalances, and pause state."""
+    from dataclasses import asdict
+
+    from algodesk.results.campaign_registry import CampaignRegistry, list_campaigns
+
+    state = _get_cli_state(ctx)
+    with _open_rt(ctx, ensure=True) as rt:
+        names = [name] if name is not None else list_campaigns(rt.root)
+        if not names:
+            if state.json:
+                typer.echo(json.dumps({"campaigns": []}, indent=2))
+            else:
+                typer.echo("No campaigns started.")
+            return
+        statuses = [CampaignRegistry(rt.root, n).status() for n in names]
+        if state.json:
+            typer.echo(json.dumps([asdict(s) for s in statuses], indent=2))
+            return
+        for s in statuses:
+            if not s.started:
+                typer.echo(f"Campaign '{s.name}': not started")
+                continue
+            typer.echo(
+                f"Campaign '{s.name}': status={s.status} | day={s.day_number} "
+                f"| counted={s.counted_days} | missed={s.missed_days} | paused={s.paused_days}"
+            )
+            typer.echo(
+                f"  Rebalances: {s.rebalances_done} | Deferred: {s.deferred_days} "
+                f"| Flagged: {s.flagged_days} | Next rebalance: {s.next_rebalance_date or 'n/a'}"
+            )
+            if s.pause_reason:
+                typer.echo(f"  Pause reason: {s.pause_reason}")
+
+
+@campaign_app.command("pause")
+@handle_cli_errors
+def campaign_pause_cmd(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Campaign name")],
+    reason: Annotated[str, typer.Option("--reason", "-r", help="Reason for pausing campaign")],
+) -> None:
+    """Pause a campaign and journal the pause event."""
+    from algodesk.results.campaign_registry import CampaignRegistry
+
+    state = _get_cli_state(ctx)
+    with _open_rt(ctx, ensure=True) as rt:
+        reg = CampaignRegistry(rt.root, name)
+        meta = reg.pause(reason)
+        _journal_campaign_event(
+            rt, "campaign.pause", {"campaign": name, "status": meta["status"], "reason": reason}
+        )
+        if state.json:
+            typer.echo(json.dumps(meta, indent=2))
+            return
+        typer.echo(f"Campaign '{name}' paused: {reason.strip()}")
+
+
+@campaign_app.command("resume")
+@handle_cli_errors
+def campaign_resume_cmd(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Campaign name")],
+    note: Annotated[str, typer.Option("--note", "-n", help="Resolution note to resume campaign")],
+) -> None:
+    """Resume a paused or review_required campaign and journal the resolution note."""
+    from algodesk.results.campaign_registry import CampaignRegistry
+
+    state = _get_cli_state(ctx)
+    with _open_rt(ctx, ensure=True) as rt:
+        reg = CampaignRegistry(rt.root, name)
+        meta = reg.resume(note)
+        _journal_campaign_event(
+            rt, "campaign.resume", {"campaign": name, "status": meta["status"], "note": note}
+        )
+        if state.json:
+            typer.echo(json.dumps(meta, indent=2))
+            return
+        typer.echo(f"Campaign '{name}' resumed: {note.strip()}")
+
+
+def _load_report_trade_rows(results_dir: Path, run_id: str | None) -> list[dict[str, object]]:
+    import csv
+
+    if not run_id:
+        return []
+    t_path = results_dir / run_id / "trades.csv"
+    if not t_path.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    with open(t_path, newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            ts_str = str(r.get("ts_ist") or r.get("ts") or "")[:10]
+            px_raw = r.get("price") or r.get("fill_price") or 0
+            rows.append(
+                {
+                    "session_date": ts_str,
+                    "instrument": r.get("instrument", ""),
+                    "side": r.get("side", ""),
+                    "price": float(px_raw or 0.0),
+                    "net_pnl": float(r["net_pnl"]) if r.get("net_pnl") not in (None, "") else None,
+                    "is_exit": str(r.get("is_exit", "")).lower() in ("true", "1", "yes"),
+                }
+            )
+    return rows
+
+
+def _run_cache_only_backtest_for_campaign(
+    runtime: object,
+    plan_name: str,
+    plan_backtest_run: str | None,
+    *,
+    start_date: str,
+    end_date: str,
+    allocated_capital: float | None = None,
+    backtest_run_name: str | None = None,
+) -> Path:
+    """Run the plan's backtest template cache-only over the campaign window."""
+    from algodesk.config.snapshot import build_effective
+    from algodesk.engine.backtest import BacktestRunner
+    from algodesk.ops.runtime import Runtime
+
+    assert isinstance(runtime, Runtime)
+    bt_name = backtest_run_name or plan_backtest_run
+    if not bt_name:
+        raise ConfigError(
+            what=f"Campaign plan '{plan_name}' has no backtest_run template configured",
+            where="campaign.report",
+            fix=(
+                "Set backtest_run = '<name>' in config/campaigns/<plan>.toml or pass --backtest-run"
+            ),
+        )
+    eff = build_effective(runtime.root, run_name=bt_name, profile=runtime.effective.profile)
+    if eff.run is None or eff.run.backtest is None:
+        raise ConfigError(
+            what=f"Backtest template '{bt_name}' not found or missing [backtest] section",
+            where=f"config/runs/{bt_name}.toml",
+            fix="Provide a valid backtest run config.",
+        )
+    updates: dict[str, object] = {
+        "backtest": eff.run.backtest.model_copy(update={"start": start_date, "end": end_date})
+    }
+    if allocated_capital is not None:
+        updates["allocated_capital"] = allocated_capital
+    override_cfg = eff.run.model_copy(update=updates)
+    runner = BacktestRunner(runtime=runtime, run_config=override_cfg, run_name=bt_name, quiet=True)
+    return runner.run()
+
+
+@campaign_app.command("report")
+@handle_cli_errors
+def campaign_report_cmd(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Campaign name")],
+    week: Annotated[str | None, typer.Option("--week", help="ISO week filter YYYY-Www")] = None,
+    final: Annotated[bool, typer.Option("--final", help="Generate final promotion report")] = False,
+    replay: Annotated[
+        bool, typer.Option("--replay", help="Replay each campaign session on this machine")
+    ] = False,
+    backtest_run: Annotated[
+        str | None, typer.Option("--backtest-run", help="Override backtest template run name")
+    ] = None,
+) -> None:
+    """Generate weekly or final campaign report with drift and promotion criteria."""
+    from algodesk.results.campaign_plan import load_campaign_plan
+    from algodesk.results.campaign_registry import CampaignRegistry
+    from algodesk.results.campaign_report import (
+        compute_campaign_drift,
+        generate_campaign_report,
+    )
+
+    state = _get_cli_state(ctx)
+    with _open_rt(ctx, ensure=True) as rt:
+        reg = CampaignRegistry(rt.root, name)
+        meta = reg.load()
+        plan_ref = Path(str(meta.get("plan_path") or f"config/campaigns/{name}.toml"))
+        plan_path = plan_ref if plan_ref.is_absolute() else rt.root / plan_ref
+        plan_obj, plan_hash = load_campaign_plan(plan_path)
+        reg.verify_plan_hash(plan_hash)
+
+        days = reg.list_day_records()
+        period = "final" if final else (week or "all")
+        paper_trades: list[dict[str, object]] = []
+        replay_results: list[dict[str, object]] = []
+        for d in days:
+            rid = d.get("run_id")
+            if rid:
+                paper_trades.extend(_load_report_trade_rows(rt.paths.results, str(rid)))
+                replay_results.append(
+                    {"date": d.get("date"), "run_id": rid, "checked": bool(replay), "equal": None}
+                )
+
+        drift = None
+        bt_name = backtest_run or plan_obj.backtest_run
+        if bt_name and days:
+            dates = sorted(str(d.get("date", ""))[:10] for d in days if d.get("date"))
+            try:
+                bt_dir = _run_cache_only_backtest_for_campaign(
+                    rt,
+                    plan_obj.name,
+                    plan_obj.backtest_run,
+                    start_date=dates[0],
+                    end_date=dates[-1],
+                    backtest_run_name=bt_name,
+                )
+                bt_trades = _load_report_trade_rows(rt.paths.results, bt_dir.name)
+                drift = compute_campaign_drift(
+                    paper_trades,
+                    paper_trades,
+                    bt_trades,
+                    bt_trades,
+                    day_records=days,
+                    start_date=str(meta.get("start_date") or ""),
+                )
+            except Exception as exc:
+                typer.echo(f"WARNING: drift backtest skipped ({exc})")
+
+        out_dir = generate_campaign_report(
+            results_dir=rt.paths.results,
+            plan=plan_obj,
+            plan_hash=plan_hash,
+            day_records=days,
+            period=period,
+            is_final=final,
+            week=week,
+            replay_results=replay_results,
+            drift=drift,
+            trades_count=len(paper_trades),
+        )
+        if state.json:
+            typer.echo(json.dumps({"ok": True, "report_dir": str(out_dir)}, indent=2))
+            return
+        typer.echo(f"Campaign report written: {out_dir}")

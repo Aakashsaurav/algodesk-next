@@ -181,7 +181,8 @@ def test_strategy_evidence_shows_present_and_missing(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "Missing: none" in res.output
-    assert "campaign report not available until M8-4" in res.output
+    assert "not available until M8-4" not in res.output
+    assert "--campaign <NAME>" in res.output
     assert "M9 gates, PRD 8.5" in res.output
 
 
@@ -465,7 +466,8 @@ def test_strategy_promote_live_candidate_requires_override(
         ],
     )
     assert res_refuse.exit_code != 0
-    assert "campaign report not available until M8-4" in res_refuse.output
+    assert "not available until M8-4" not in res_refuse.output
+    assert "must be current 'paper'" in res_refuse.output
 
     # Wrong typed phrase -> fails
     res_wrong_phrase = runner.invoke(

@@ -384,3 +384,22 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 
 
 
+
+## Campaign commands and weekly routine (M8-4)
+- **Start a campaign (SERVER, after backtest evidence and `strategy promote --to paper`)**:
+  - `uv run algodesk campaign start config/campaigns/rotation_nifty50_c1.toml`
+  - Preflight verifies plan validity, strategy lifecycle is current `paper`, run file carries matching `[campaign].name`, state directory is empty, calendar lookahead (`campaign.calendar_lookahead_sessions`, warns if short), and daily bars exist for the screen group. Plan file is immutable afterwards (plan hash verified on every start/report).
+- **Daily status / pause / resume**:
+  - `uv run algodesk campaign status [NAME]`
+  - `uv run algodesk campaign pause NAME --reason "<why>"`
+  - `uv run algodesk campaign resume NAME --note "<resolution>"`
+  - Calendar edge (lists end before next session) pauses the campaign automatically with an alert; load updated lists and run `campaign resume --note "..."`.
+  - A `block_entries` trip, kill, or hard-limit breach sets `review_required` until resumed with `--note`. A corp-action hold-block flags the day without pausing.
+- **Weekly & final routine (MAC)**:
+  - Pull & merge allow-listed results, ticks, backups, and `data/campaigns/<name>/{campaign.json,days/**}`: `uv run algodesk runner pull && uv run algodesk runner merge`
+  - Weekly report: `uv run algodesk campaign report rotation_nifty50_c1 --week YYYY-Www [--replay]`
+  - Final report: `uv run algodesk campaign report rotation_nifty50_c1 --final [--replay]`
+  - Outputs under `results/campaign_<name>_<period>/`: `SUMMARY.md` (<=150 words, mandatory caveats), `criteria.json`, `days.csv`, `drift.csv`, `manifest.json`.
+- **Promote to `live_candidate`**:
+  - `uv run algodesk strategy promote screen_rotation --to live_candidate --campaign rotation_nifty50_c1 --note "<reason>"`
+  - Requires matching `--final` report plan hash and all passing criteria (or `--accept-campaign-failures "<reason>"`). Never implies live permission (M9 gates).
