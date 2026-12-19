@@ -176,6 +176,9 @@ ALLOWED_NON_PARAM_NAMES = {
     "state.mismatch": "Journal event type for campaign state verification failure",
     "corp_action.hold_block": "Journal event type and risk rule for corporate-action hold-block",
     "state_in.json": "Copied state-in snapshot JSON filename in session results folder",
+    "campaign.start": "Journal event type for campaign start",
+    "campaign.pause": "Journal event type for campaign pause",
+    "campaign.resume": "Journal event type for campaign resume",
 }
 
 KNOWN_RUNTIME_PREFIXES = (
