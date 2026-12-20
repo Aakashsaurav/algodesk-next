@@ -3955,24 +3955,49 @@ class SessionRunner:
                 except Exception as exc:
                     logger.warning("Failed scheduling run.stop_time '%s': %s", stop_time_str, exc)
 
-        # Stale feed monitoring during open market hours
+        # Stale feed monitoring during open market hours (session-scoped, after grace)
+        from algodesk.risk.session_window import is_guard_window_open
+
+        if universe_insts:
+            universe_instrument_ids = [str(inst.id) for inst in universe_insts]
+        else:
+            symbols = getattr(getattr(self.run_config, "universe", None), "symbols", None) or []
+            universe_instrument_ids = [str(s) for s in symbols]
+
         stale_val = (
             self.runtime.params.get("feed.stale_seconds")
             if self.runtime.params is not None
             else None
         )
         stale_sec = float(stale_val or 30.0)
+        grace_val = (
+            self.runtime.params.get("risk.monitor.session_grace_seconds")
+            if self.runtime.params is not None
+            else None
+        )
+        grace_sec = float(grace_val) if grace_val is not None else 60.0
 
         def _check_feed_staleness() -> None:
             if not any(session_mgr.state(mk) == MarketState.RUNNING for mk in universe_markets):
                 return
+            now_check = clock.now()
+            if not universe_instrument_ids or not any(
+                is_guard_window_open(
+                    inst_id,
+                    now_check,
+                    session_manager=session_mgr,
+                    grace_seconds=grace_sec,
+                )
+                for inst_id in universe_instrument_ids
+            ):
+                return
             last_ts = self._last_tick_recv_ts or self._first_tick_recv_ts
             if last_ts is None:
                 return
-            stale_dur = (clock.now() - last_ts).total_seconds()
+            stale_dur = (now_check - last_ts).total_seconds()
             if stale_dur >= stale_sec:
-                if (clock.now() - self._last_feed_gap_alert_time).total_seconds() >= stale_sec:
-                    self._last_feed_gap_alert_time = clock.now()
+                if (now_check - self._last_feed_gap_alert_time).total_seconds() >= stale_sec:
+                    self._last_feed_gap_alert_time = now_check
                     self._feed_gaps += 1
                     msg = f"Feed stale: no tick received for {stale_dur:.1f}s during market hours"
                     journal.append(
@@ -3981,13 +4006,13 @@ class SessionRunner:
                             "state": "gap",
                             "details": msg,
                             "seq": self._tick_seq,
-                            "ts": clock.now().isoformat(),
+                            "ts": now_check.isoformat(),
                         },
                     )
                     notify.notify_feed_status(
                         FeedStatus(
                             state="gap",
-                            ts=clock.now(),
+                            ts=now_check,
                             details=msg,
                         )
                     )

@@ -166,7 +166,7 @@ head -n 10 results/<run_id>/rebalances.csv
 
 ## Feed Outages
 
-On tick inactivity (`feed.stale_seconds`) or disconnect, the engine journals `feed.gap`/`feed.disconnected`, alerts Telegram, halts strategy bar dispatch (`_feed_halted = True`), resumes on reconnect, catches up overdue timers in order, and collapses repeating stats timers. Check `algodesk session report <run_id>` and `algodesk journal tail -n 20` (`feed.gap`, `feed.connected`, `strategy.stats`).
+On tick inactivity (`feed.stale_seconds`) while at least one instrument is inside its tradable exchange session and past `risk.monitor.session_grace_seconds` (ADR-136; silent pre-open, post-close, weekends, and holidays), or on disconnect, the engine journals `feed.gap`/`feed.disconnected`, alerts Telegram, halts strategy bar dispatch (`_feed_halted = True`), resumes on reconnect, catches up overdue timers in order, and collapses repeating stats timers. Check `algodesk session report <run_id>` and `algodesk journal tail -n 20` (`feed.gap`, `feed.connected`, `strategy.stats`).
 
 ## Health guards and outage policy
 
