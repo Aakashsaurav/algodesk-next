@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -469,6 +470,68 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
+_STRATEGY_CFG_RE = re.compile(r"StrategyConfig\([^)]*?\bplugin\s*=\s*['\"]([^'\"]+)['\"]")
+
+
+def _extract_strategies_from_text(text: str) -> list[str]:
+    """Extract strategy plugin names from serialized RunConfig text."""
+    return [m for m in _STRATEGY_CFG_RE.findall(text) if m]
+
+
+def _extract_run_strategies(
+    run_dir: Path,
+    manifest: Mapping[str, Any] | None,
+    metrics: Mapping[str, Any] | None,
+) -> list[str]:
+    """Return ordered unique strategy plugin names from effective config or manifest."""
+    found: list[str] = []
+
+    cfg_path = run_dir / "config.effective.txt"
+    if cfg_path.is_file():
+        try:
+            found.extend(_extract_strategies_from_text(cfg_path.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
+    if manifest is not None:
+        raw_strats = manifest.get("strategies")
+        if isinstance(raw_strats, list):
+            for item in raw_strats:
+                if isinstance(item, str) and item:
+                    found.append(item)
+                elif isinstance(item, Mapping):
+                    name = item.get("plugin") or item.get("name")
+                    if name:
+                        found.append(str(name))
+        sp = manifest.get("strategy_parameters")
+        if isinstance(sp, Mapping):
+            for val in sp.values():
+                if isinstance(val, str):
+                    found.extend(_extract_strategies_from_text(val))
+        if manifest.get("strategy"):
+            found.append(str(manifest["strategy"]))
+
+    if not found and metrics is not None and metrics.get("strategy"):
+        found.append(str(metrics["strategy"]))
+
+    return list(dict.fromkeys(found))
+
+
+def _lookup_index_run_type(index_db_path: Path, run_id: str) -> tuple[bool, str | None]:
+    """Return (found_in_index, run_type_lower) from results_index.db."""
+    if not index_db_path.is_file():
+        return False, None
+    with sqlite3.connect(index_db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT run_type FROM results_index WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+    if row is None:
+        return False, None
+    return True, str(row["run_type"]).lower()
+
+
 def _extract_run_strategy_hash(manifest: Mapping[str, Any], plugin_name: str) -> str | None:
     pv = manifest.get("plugin_versions")
     if isinstance(pv, Mapping):
@@ -479,6 +542,68 @@ def _extract_run_strategy_hash(manifest: Mapping[str, Any], plugin_name: str) ->
     if isinstance(sfh, str) and sfh and sfh != "strategy_0":
         return sfh
     return None
+
+
+def _check_backtest_metrics(
+    *,
+    run_id: str,
+    metrics: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
+    min_trades: int,
+    accept_fee_fallback: bool,
+    ack_low_trades: str | None,
+    present: dict[str, Any],
+    missing: list[str],
+) -> tuple[int, int, int]:
+    """Check OOS, trial/study, fee fallback, and closed round trips in metrics.json."""
+    oos = metrics.get("out_of_sample")
+    if isinstance(oos, Mapping) and len(oos) > 0:
+        present["out_of_sample"] = dict(oos)
+    else:
+        missing.append(f"out_of_sample block missing in {run_id}/metrics.json (set oos_from)")
+
+    trial_num = metrics.get("trial_number")
+    if trial_num is None:
+        trial_num = metrics.get("trial")
+    if trial_num is None and manifest is not None:
+        trial_num = manifest.get("trial_number")
+        if trial_num is None:
+            trial_num = manifest.get("trial")
+    if trial_num is not None:
+        present["trial_number"] = int(trial_num)
+    else:
+        missing.append(f"trial_number missing in {run_id} (set [backtest] study)")
+
+    study = metrics.get("study") or (manifest.get("study") if manifest is not None else None)
+    if study:
+        present["study"] = str(study)
+
+    fb_used = int(metrics.get("fees.fallback_used") or 0)
+    present["fees_fallback_used"] = fb_used
+    if fb_used > 0:
+        if not accept_fee_fallback:
+            missing.append(
+                f"fees.fallback_used={fb_used} in {run_id}/metrics.json "
+                "(pass --accept-fee-fallback)"
+            )
+        else:
+            present["accept_fee_fallback"] = True
+
+    trades = int(metrics.get("trades", 0))
+    rt_raw = metrics.get("closed_round_trips")
+    round_trips = int(rt_raw) if rt_raw is not None else trades
+    present["trades"] = trades
+    present["closed_round_trips"] = round_trips
+    present["min_trades"] = min_trades
+    if round_trips < min_trades:
+        if ack_low_trades is None or not ack_low_trades.strip():
+            missing.append(
+                f"closed_round_trips={round_trips} < report.min_trades={min_trades} "
+                '(pass --ack-low-trades "<reason>")'
+            )
+        else:
+            present["ack_low_trades"] = ack_low_trades
+    return trades, round_trips, fb_used
 
 
 def evaluate_backtest_evidence(
@@ -501,33 +626,42 @@ def evaluate_backtest_evidence(
         missing.append("--run <RUN_ID> (backtest run in results index)")
         return EvidenceCheckResult(present=present, missing=missing, warnings=warnings), {}
 
-    if not index_db_path.is_file():
-        missing.append(f"results_index.db not found at {index_db_path}")
-        return EvidenceCheckResult(present=present, missing=missing, warnings=warnings), {}
-
-    with sqlite3.connect(index_db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT run_id, run_type, strategy, verdict, trades "
-            "FROM results_index WHERE run_id = ?",
-            (run_id,),
-        ).fetchone()
-
-    if row is None:
-        missing.append(f"run '{run_id}' not found in results index")
-        return EvidenceCheckResult(present=present, missing=missing, warnings=warnings), {}
-
-    if str(row["run_type"]).lower() != "backtest":
-        missing.append(f"run '{run_id}' is '{row['run_type']}', expected 'backtest'")
-    if str(row["strategy"]) != plugin_name:
-        missing.append(
-            f"run '{run_id}' is for strategy '{row['strategy']}', expected '{plugin_name}'"
-        )
-
     run_dir = results_dir / run_id
+    in_index, idx_run_type = _lookup_index_run_type(index_db_path, run_id)
+    if not in_index and not run_dir.is_dir():
+        if not index_db_path.is_file():
+            missing.append(f"results_index.db not found at {index_db_path}")
+        else:
+            missing.append(f"run '{run_id}' not found in results index")
+        return EvidenceCheckResult(present=present, missing=missing, warnings=warnings), {}
+
     manifest = _read_json_dict(run_dir / "manifest.json")
     metrics = _read_json_dict(run_dir / "metrics.json")
     readiness = _read_json_dict(run_dir / "readiness.json")
+
+    mode_val = (
+        str(manifest.get("mode")).lower()
+        if manifest and manifest.get("mode")
+        else (str(metrics.get("mode")).lower() if metrics and metrics.get("mode") else None)
+    )
+    run_type = idx_run_type or mode_val
+    if run_type != "backtest":
+        missing.append(f"run '{run_id}' is '{run_type or 'unknown'}', expected 'backtest'")
+    elif mode_val is not None and mode_val != "backtest":
+        missing.append(f"run '{run_id}' mode is '{mode_val}', expected 'backtest'")
+    else:
+        present["run_id"] = run_id
+        present["run_type"] = "backtest"
+
+    strategies = _extract_run_strategies(run_dir, manifest, metrics)
+    if not strategies:
+        missing.append(
+            f"strategy list missing in {run_id}/manifest.json and {run_id}/config.effective.txt"
+        )
+    elif plugin_name not in strategies:
+        missing.append(f"run '{run_id}' strategies {strategies} do not include '{plugin_name}'")
+    else:
+        present["strategies"] = strategies
 
     if manifest is None:
         missing.append(f"{run_id}/manifest.json missing or invalid")
@@ -552,53 +686,23 @@ def evaluate_backtest_evidence(
         if isinstance(problems, list) and len(problems) == 0:
             present["readiness_passed"] = True
         else:
-            missing.append(
-                f"readiness check failed in {run_id}/readiness.json "
-                f"({len(problems) if isinstance(problems, list) else 'invalid'} problems)"
-            )
+            n_prob = len(problems) if isinstance(problems, list) else "invalid"
+            missing.append(f"readiness check failed in {run_id}/readiness.json ({n_prob} problems)")
 
     if metrics is None:
         missing.append(f"{run_id}/metrics.json missing or invalid")
         return EvidenceCheckResult(present=present, missing=missing, warnings=warnings), {}
 
-    oos = metrics.get("out_of_sample")
-    if isinstance(oos, Mapping) and len(oos) > 0:
-        present["out_of_sample"] = dict(oos)
-    else:
-        missing.append(f"out_of_sample block missing in {run_id}/metrics.json (set oos_from)")
-
-    trial_num = metrics.get("trial_number") or metrics.get("trial")
-    if trial_num is None and manifest is not None:
-        trial_num = manifest.get("trial_number") or manifest.get("trial")
-    if trial_num is not None:
-        present["trial_number"] = int(trial_num)
-    else:
-        missing.append(f"trial_number missing in {run_id} (set [backtest] study)")
-
-    fb_used = int(metrics.get("fees.fallback_used") or 0)
-    if fb_used > 0:
-        present["fees_fallback_used"] = fb_used
-        if not accept_fee_fallback:
-            missing.append(
-                f"fees.fallback_used={fb_used} in {run_id}/metrics.json "
-                "(pass --accept-fee-fallback)"
-            )
-        else:
-            present["accept_fee_fallback"] = True
-    else:
-        present["fees_fallback_used"] = 0
-
-    trades = int(metrics.get("trades", 0))
-    present["trades"] = trades
-    present["min_trades"] = min_trades
-    if trades < min_trades:
-        if ack_low_trades is None or not ack_low_trades.strip():
-            missing.append(
-                f"trades={trades} < report.min_trades={min_trades} "
-                '(pass --ack-low-trades "<reason>")'
-            )
-        else:
-            present["ack_low_trades"] = ack_low_trades
+    trades, round_trips, fb_used = _check_backtest_metrics(
+        run_id=run_id,
+        metrics=metrics,
+        manifest=manifest,
+        min_trades=min_trades,
+        accept_fee_fallback=accept_fee_fallback,
+        ack_low_trades=ack_low_trades,
+        present=present,
+        missing=missing,
+    )
 
     evidence_payload = {
         "run_id": run_id,
@@ -606,7 +710,9 @@ def evaluate_backtest_evidence(
         "readiness_passed": present.get("readiness_passed", False),
         "has_out_of_sample": "out_of_sample" in present,
         "trial_number": present.get("trial_number"),
+        "study": present.get("study"),
         "trades": trades,
+        "closed_round_trips": round_trips,
         "fees_fallback_used": fb_used,
         "accept_fee_fallback": bool(accept_fee_fallback),
         "ack_low_trades": ack_low_trades if ack_low_trades else None,
