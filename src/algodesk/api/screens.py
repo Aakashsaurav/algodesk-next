@@ -169,9 +169,11 @@ class SymbolFeatureView(Protocol):
         name: str,
         output: str | None = None,
         bars_ago: int = 0,
+        *,
+        lag: int | None = None,
         **params: Any,
     ) -> float | None:
-        """Get indicator output value at bars_ago offset."""
+        """Get indicator output value at bars_ago (or lag) offset."""
         ...
 
 
@@ -198,9 +200,11 @@ class FeatureView(Protocol):
         name: str,
         output: str | None = None,
         bars_ago: int = 0,
+        *,
+        lag: int | None = None,
         **params: Any,
     ) -> float | None:
-        """Return indicator output value for a symbol at bars_ago."""
+        """Return indicator output value for a symbol at bars_ago (or lag)."""
         ...
 
     def universe_table(self) -> Mapping[str, Mapping[str, float | None]]:

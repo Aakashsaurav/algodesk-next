@@ -73,11 +73,16 @@ class InMemorySymbolFeatureView(SymbolFeatureView):
         name: str,
         output: str | None = None,
         bars_ago: int = 0,
+        *,
+        lag: int | None = None,
         **params: Any,
     ) -> float | None:
-        if not self._bars or bars_ago < 0:
+        if lag is not None and lag < 0:
             return None
-        idx = len(self._bars) - 1 - bars_ago
+        effective_bars_ago = bars_ago + (lag if lag is not None else 0)
+        if not self._bars or bars_ago < 0 or effective_bars_ago < 0:
+            return None
+        idx = len(self._bars) - 1 - effective_bars_ago
         if idx < 0 or idx >= len(self._bars):
             return None
 
@@ -121,7 +126,10 @@ class InMemorySymbolFeatureView(SymbolFeatureView):
     def _compute_indicator_on_the_fly(self, name: str, params: dict[str, Any]) -> None:
         if self._indicator_resolver is None or not self._bars:
             return
-        ind = self._indicator_resolver.get_indicator(name, **params)
+        try:
+            ind = self._indicator_resolver.get_indicator(name, **params)
+        except Exception:
+            return
         inputs_needed = ("close",)
         spec = getattr(ind, "spec", None)
         if spec and getattr(spec, "inputs", None):
@@ -190,11 +198,13 @@ class InMemoryFeatureView(FeatureView):
         name: str,
         output: str | None = None,
         bars_ago: int = 0,
+        *,
+        lag: int | None = None,
         **params: Any,
     ) -> float | None:
         if symbol not in self._views:
             return None
-        return self._views[symbol].get_indicator(name, output, bars_ago, **params)
+        return self._views[symbol].get_indicator(name, output, bars_ago, lag=lag, **params)
 
     def universe_table(self) -> Mapping[str, Mapping[str, float | None]]:
         table: dict[str, dict[str, float | None]] = {}
@@ -252,6 +262,8 @@ def build_feature_view(
                 name = str(req.get("ind", "")).lower()
                 params = dict(req.get("params", {}))
                 params.pop("output", None)
+                params.pop("lag", None)
+                params.pop("bars_ago", None)
                 if not name:
                     continue
 

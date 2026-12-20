@@ -102,16 +102,26 @@ def _extract_required_indicators(screen: Any) -> list[dict[str, Any]]:
             for op in (req.left, req.right):
                 if isinstance(op, OperandModel) and op.is_indicator:
                     assert op.ind is not None
-                    required_inds.append({"ind": op.ind, "params": op.params})
+                    required_inds.append(
+                        {"ind": op.ind, "params": op.params, "bars_ago": op.bars_ago}
+                    )
         for grp in screen.group:
             for req in grp.require:
                 for op in (req.left, req.right):
                     if isinstance(op, OperandModel) and op.is_indicator:
                         assert op.ind is not None
-                        required_inds.append({"ind": op.ind, "params": op.params})
+                        required_inds.append(
+                            {"ind": op.ind, "params": op.params, "bars_ago": op.bars_ago}
+                        )
         if screen.rank and screen.rank.by.is_indicator:
             assert screen.rank.by.ind is not None
-            required_inds.append({"ind": screen.rank.by.ind, "params": screen.rank.by.params})
+            required_inds.append(
+                {
+                    "ind": screen.rank.by.ind,
+                    "params": screen.rank.by.params,
+                    "bars_ago": screen.rank.by.bars_ago,
+                }
+            )
     else:
         spec = getattr(screen, "spec", None)
         if spec and hasattr(spec, "required_indicators"):
@@ -130,19 +140,28 @@ def _compute_max_warmup(
             p_dict = p_dict()
         if isinstance(p_dict, dict) and "params" in p_dict and isinstance(p_dict["params"], dict):
             p_dict = {**p_dict, **p_dict["params"]}
+        raw_lag = (
+            ind_info.get("lag")
+            if ind_info.get("lag") is not None
+            else ind_info.get("bars_ago", p_dict.get("lag", p_dict.get("bars_ago", 0)))
+        )
+        lag_val = max(0, int(raw_lag or 0))
+        clean_p = {k: v for k, v in p_dict.items() if k not in ("lag", "bars_ago", "output")}
+        ind_warmup = 0
         ind_name = ind_info.get("ind")
         if resolver is not None and ind_name:
             try:
-                ind = resolver.get_indicator(ind_name, **p_dict)
+                ind = resolver.get_indicator(ind_name, **clean_p)
                 if hasattr(ind, "warmup"):
-                    max_warmup = max(max_warmup, int(ind.warmup))
+                    ind_warmup = max(ind_warmup, int(ind.warmup))
                 elif hasattr(ind, "spec") and hasattr(ind.spec, "warmup"):
-                    max_warmup = max(max_warmup, int(ind.spec.warmup))
+                    ind_warmup = max(ind_warmup, int(ind.spec.warmup))
             except Exception:
                 pass
-        for p_key in ("period", "timeperiod", "length", "slow", "signal", "window"):
+        for p_key in ("period", "timeperiod", "length", "slow", "signal", "window", "n"):
             if p_key in p_dict and isinstance(p_dict[p_key], (int, float)):
-                max_warmup = max(max_warmup, int(p_dict[p_key]))
+                ind_warmup = max(ind_warmup, int(p_dict[p_key]))
+        max_warmup = max(max_warmup, ind_warmup + lag_val)
     return max_warmup
 
 
@@ -445,12 +464,14 @@ class ScreenRunner:
                         )
                         skipped.append((sym, SkipReason.NO_DATA, detail))
                     elif max_warmup > 0 and len(bars_up_to_as_of) < max_warmup:
+                        missing = max_warmup - len(bars_up_to_as_of)
                         detail = _format_skip_detail(
                             sym,
                             SkipReason.INSUFFICIENT_HISTORY,
                             (
                                 f"Symbol {sym} has {len(bars_up_to_as_of)} bars, "
-                                f"fewer than required warm-up ({max_warmup} bars)"
+                                f"fewer than required warm-up ({max_warmup} bars), "
+                                f"missing {missing}"
                             ),
                             group=group,
                         )
@@ -482,12 +503,14 @@ class ScreenRunner:
                         )
                         skipped.append((sym, SkipReason.NO_DATA, detail))
                     elif max_warmup > 0 and len(bars_up_to) < max_warmup:
+                        missing = max_warmup - len(bars_up_to)
                         detail = _format_skip_detail(
                             sym,
                             SkipReason.INSUFFICIENT_HISTORY,
                             (
                                 f"Symbol {sym} has {len(bars_up_to)} bars, "
-                                f"fewer than required warm-up ({max_warmup} bars)"
+                                f"fewer than required warm-up ({max_warmup} bars), "
+                                f"missing {missing}"
                             ),
                             group=group,
                         )

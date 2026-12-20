@@ -128,6 +128,10 @@ head -n 10 results/<run_id>/rebalances.csv
 
 1. Run cache-only screen (redirect long output to file, never pipe to `head`):
    `uv run algodesk screen run sma_trend_test --group nifty50 --as-of 2026-11-12 --timing > _workbench/screen.log 2>&1`
+   `uv run algodesk screen run sepa_trend_py --group nifty500 --as-of DATE --timing > _workbench/sepa.log 2>&1`
+2. Read screen outputs under `results/<run_id>/`:
+   - `table.csv`: one row per evaluated symbol with `symbol`, `passed` (`True`/`False`), `score` (e.g. `roc_126_pct`), indicator values (`close`, `sma_50`, `sma_150`, `sma_200`, `sma_200_lag`, `low_52w`, `high_52w`, `roc_126`, `roc_126_pct`), and per-condition flags (`cond_1`..`cond_8`: 1.0 pass, 0.0 fail).
+   - `skipped.csv`: symbols not evaluated with `symbol`, `reason` (`no_data`, `insufficient_history`, `gap_in_window`, etc.), and `detail` (including exact `missing <count>` for insufficient history).
 2. Import index lists / history:
    - `algodesk groups import data/vendor/nifty50_current_nse.csv --name nifty50 [--accept-unmapped]`
    - `algodesk groups import-history data/vendor/nifty500_history_constituents.csv --name nifty500_history --index Nifty500 [--strict]`

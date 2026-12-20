@@ -1,0 +1,16 @@
+name = "sepa_trend_py"
+kind = "screen"
+version = "0.1.0"
+api_version = 1
+entry = "plugin:SepaTrendPyPlugin"
+config_schema = "config_schema:SepaTrendConfig"
+verified_on = 2026-12-18
+sources = [
+    "TradingView SEPA scripts (read 2026-12-18; secondary, Not verified against Minervini's own text)",
+    "TrendSpider SEPA template (read 2026-12-18; secondary, Not verified against Minervini's own text)",
+    "ChartMill SEPA trend template (read 2026-12-18; secondary, Not verified against Minervini's own text)",
+    "MQL5 SEPA article (read 2026-12-18; secondary, Not verified against Minervini's own text)",
+]
+
+[capabilities]
+default = true

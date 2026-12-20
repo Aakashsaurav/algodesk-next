@@ -18,17 +18,14 @@ Milestones M0–M7 build is complete (M7-1..M7-7: `runner` profile, Zerodha logi
 | M5 | Risk and control | Done |
 | M6 | Zerodha plugin and shadow | Done (M6-1..M6-6b, ADR-107..115) |
 | M7 | Remote, extended paper, live | Build complete, drills pending (M7-1..M7-7, ADR-116..127) |
-| M8 | Extended paper campaigns | In progress: M8-1..M8-4b (ADR-128..133) |
+| M8 | Extended paper campaigns | In progress: M8-1..M8-5 (ADR-128..134) |
 
 ## M4, M5 & M6 Evidence
 
-- **M4, M5 & M6**: Paper/replay equal `True`; M5 failure suite passes; Zerodha & shadow suite pass (`MockTransport`); 8 Dec probe 0 parse problems; 100x250 1d 18–20 s; 19 Nov calibration 1.86 bps; NSE guards 4 s, MCX 235 s (`Proposed`).
-- **M7-1..M7-2c**: `secrets/file`, `runner` profile/init/doctor, `SIGTERM`/`SIGHUP` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony`, Telegram HTML escaping, `operator_tool` allow-list (ADR-116..124).
-- **M7-5..M7-7**: Post-close heartbeat, `runner status` checks, report/compare fixes, `BatchMode`, backup timer, `RUNNER.md`, session-scoped guards, derivative mapping, `universe.sessions`, `feed.no_session` (ADR-125..127).
-- **M8-1..M8-2**: Lifecycle store (`strategies.db`), `strategy`/`campaign plan` CLI, `machinery_test` (ADR-128); M8-1b real-run evidence identity (ADR-133); replay halts/guards, snapshots, corp-action holds, 73 tests (ADR-129).
-- **M8-3**: `screen_rotation` paper/shadow (`rotation.open_trigger_time`, two-step `on_fill`), cache-only `ctx.screen`, morning prep, 75 tests (ADR-130).
-- **M8-4/M8-4b**: Campaign registry (`campaign.json`, `days/*.json`), `campaign start|status|pause|resume|report`, pauses, daily summary, sync allow-list, drift report, `live_candidate` promote, 78 tests; registered all `src/algodesk` journal kinds (`campaign.start|pause|resume`) + AST/CLI verify tests, 5 tests (ADR-132).
-- **M7-8**: Reboot resume (`OnBootSec=3min`), restart notice, Muhurat 2026 (`NSE/CMTR/76941`), 25 tests (ADR-131).
+- **M4, M5 & M6**: Paper/replay equal `True`; M5 failure suite, Zerodha & shadow (`MockTransport`) pass; 8 Dec probe 0 parse problems; 100x250 1d 18–20 s; 19 Nov calibration 1.86 bps; NSE guards 4 s, MCX 235 s (`Proposed`).
+- **M7-1..M7-8**: `secrets/file`, `runner` profile/init/doctor/morning/heartbeat/status, `SIGTERM`/`SIGHUP` parity, `instruments.tick_diff`, `universe.expiry`, `secrets_live.toml`, `LoginCeremony`, Telegram escaping, `operator_tool` allow-list, backup timer, `RUNNER.md`, session-scoped guards, derivative mapping, `universe.sessions`, `feed.no_session`, reboot resume, Muhurat 2026 (ADR-116..127, 131).
+- **M8-1..M8-4b**: Lifecycle store, `strategy`/`campaign` CLI, `machinery_test`, real-run evidence identity, replay halts/guards, snapshots, corp-action holds, `screen_rotation` paper/shadow, campaign registry, drift report, `live_candidate` promote, journal kinds AST/CLI tests (ADR-128..130, 132..133).
+- **M8-5**: `FeatureView.get_indicator(..., lag=k)`, `n + lag` warm-up + exact `missing` count, `sepa_trend_py` (8-condition SEPA, secondary sources), 49 new tests incl. 500-symbol timing (<60 s) (ADR-134).
 
 ## Known Limits
 
