@@ -68,7 +68,8 @@ def _print_manifest_versions(target_dir: Path) -> None:
 
 
 def _print_metrics_details(metrics: dict[str, Any]) -> None:
-    cov_pct = float(metrics.get("session_coverage_pct", 0.0))
+    cov_raw = metrics.get("session_coverage_pct")
+    cov_str = "n/a" if cov_raw is None else f"{float(cov_raw):.1f}%"
     win_rate = float(metrics.get("win_rate", 0.0))
     gross_win_rate = float(metrics.get("gross_win_rate", win_rate))
     closed_rt = int(metrics.get("closed_round_trips", 0))
@@ -94,7 +95,7 @@ def _print_metrics_details(metrics: dict[str, Any]) -> None:
     proj_vol = float(metrics.get("projected_full_day_mb", 0.0))
     j_growth = int(metrics.get("journal_growth_bytes", 0))
 
-    typer.echo(f"Session Coverage:     {cov_pct:.1f}%")
+    typer.echo(f"Session Coverage:     {cov_str}")
     typer.echo(f"Win Rate:             {win_rate:.1f}% (Gross: {gross_win_rate:.1f}%)")
     typer.echo(f"Closed Round Trips:   {closed_rt}")
     typer.echo(f"Feed Gaps:            {int(metrics.get('feed_gaps', 0))}")
@@ -270,6 +271,20 @@ def session_report_cmd(
         _print_manifest_versions(target_dir)
 
         mode_val = str(metrics.get("mode", "")).lower()
+        if mode_val not in ("backtest", "replay") and "_replay_" not in target_dir.name:
+            man_path = target_dir / "manifest.json"
+            if man_path.is_file():
+                try:
+                    from algodesk.results.writer import ResultsWriter
+
+                    man_dict = json.loads(man_path.read_text(encoding="utf-8"))
+                    w = ResultsWriter(run_id=target_dir.name, results_dir=target_dir.parent)
+                    metrics, _, _, _ = w._normalize_session_report_fields(
+                        dict(metrics), {}, man_dict, None
+                    )
+                except Exception:
+                    pass
+
         if mode_val == "replay" or "_replay_" in target_dir.name:
             typer.echo("Run Type:             replay")
         elif is_partial:

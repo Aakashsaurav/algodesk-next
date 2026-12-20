@@ -140,7 +140,7 @@ head -n 10 results/<run_id>/rebalances.csv
 
 - `algodesk results index rebuild`
 - `algodesk results list [--type backtest] [--study <name>] [--limit 20]` (auto-indexes new runs)
-- `algodesk results show <run_id>` | `algodesk results compare <run_a> <run_b>`
+- `algodesk results show <run_id>` | `algodesk results compare <run_a> <run_b>` (values truncated to <=80 chars with secrets scrubbed; reports `configuration text differs (new fields: ...)` when only new default config fields differ, and `equal: True (metrics and trades equal; hashes differ)` when outputs match despite differing hashes)
 - `algodesk results delete <run_id> --reason "<why>" [--dry-run] [--yes]` (moves to `results/.trash/`)
 
 ## Kill-Switch
@@ -403,6 +403,7 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - Pull & merge allow-listed results, ticks, backups, and `data/campaigns/<name>/{campaign.json,days/**}`: `uv run algodesk runner pull && uv run algodesk runner merge`
   - Weekly report: `uv run algodesk campaign report rotation_nifty50_c1 --week YYYY-Www [--replay]`
   - Final report: `uv run algodesk campaign report rotation_nifty50_c1 --final [--replay]`
+  - With `--replay`, each pulled session in the window is replayed in-process (restoring `state_in.json`, progress to `stderr` every `cli.progress_every` sessions) and compared against its paper run; `days.csv` (`replay_checked`, `replay_equal`, `replay_diff`) and `criteria.json` record outcomes, and un-replayable sessions (missing ticks or `state_in.json`) are marked not checked.
   - Outputs under `results/campaign_<name>_<period>/`: `SUMMARY.md` (<=150 words, mandatory caveats), `criteria.json`, `days.csv`, `drift.csv`, `manifest.json`.
 - **Promote to `live_candidate`**:
   - `uv run algodesk strategy promote screen_rotation --to live_candidate --campaign rotation_nifty50_c1 --note "<reason>"`

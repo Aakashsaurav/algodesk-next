@@ -601,6 +601,37 @@ def _write_csv(path: Path, fieldnames: Sequence[str], rows: Sequence[Mapping[str
             writer.writerow({k: r.get(k, "") for k in fieldnames})
 
 
+def _merge_replay_into_days(
+    selected_days: Sequence[Mapping[str, Any]],
+    replay_results: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    by_run: dict[str, Mapping[str, Any]] = {}
+    by_date: dict[str, Mapping[str, Any]] = {}
+    for r in replay_results:
+        if r.get("run_id"):
+            by_run[str(r["run_id"])] = r
+        if r.get("date"):
+            by_date[str(r["date"])[:10]] = r
+
+    merged: list[dict[str, Any]] = []
+    for d in selected_days:
+        row = dict(d)
+        rid = str(row.get("run_id") or "")
+        ds = str(row.get("date") or "")[:10]
+        rep = by_run.get(rid) or by_date.get(ds)
+        if rep is not None:
+            checked = bool(rep.get("checked", False))
+            row["replay_checked"] = checked
+            row["replay_equal"] = rep.get("equal") if checked else ""
+            row["replay_diff"] = rep.get("difference") or ""
+        else:
+            row.setdefault("replay_checked", "")
+            row.setdefault("replay_equal", "")
+            row.setdefault("replay_diff", "")
+        merged.append(row)
+    return merged
+
+
 def generate_campaign_report(
     *,
     results_dir: Path,
@@ -677,8 +708,12 @@ def generate_campaign_report(
         "blocks",
         "state_chain_ok",
         "next_rebalance_date",
+        "replay_checked",
+        "replay_equal",
+        "replay_diff",
     )
-    _write_csv(out_dir / "days.csv", day_fields, selected_days)
+    day_rows = _merge_replay_into_days(selected_days, replay_results)
+    _write_csv(out_dir / "days.csv", day_fields, day_rows)
 
     drift_fields = (
         "kind",

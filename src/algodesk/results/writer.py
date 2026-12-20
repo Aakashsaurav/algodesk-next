@@ -282,13 +282,13 @@ class ResultsWriter:
         self,
         manifest_dict: Mapping[str, Any],
         run_start_utc: datetime,
-    ) -> list[datetime]:
+    ) -> tuple[list[datetime], list[tuple[datetime, datetime]], bool]:
         """Read recorded dataset ticks >= run_start_utc and inside market session windows."""
         from zoneinfo import ZoneInfo
 
         datasets = manifest_dict.get("datasets") or []
         if not isinstance(datasets, list) or not datasets:
-            return []
+            return [], [], False
 
         ist_tz = ZoneInfo("Asia/Kolkata")
         run_date_ist = run_start_utc.astimezone(ist_tz).date()
@@ -297,9 +297,11 @@ class ResultsWriter:
         try:
             import pyarrow.parquet as pq
         except Exception:
-            return []
+            return [], [], False
 
         valid_exch_ts: list[datetime] = []
+        windows: list[tuple[datetime, datetime]] = []
+        read_any = False
         for ds in datasets:
             ds_path = Path(str(ds))
             if not ds_path.is_absolute():
@@ -315,6 +317,7 @@ class ResultsWriter:
                 ]
                 if "exch_ts" not in cols:
                     continue
+                read_any = True
                 tbl = pq.read_table(ds_path, columns=cols)
                 data = tbl.to_pydict()
                 exch_list = data.get("exch_ts", [])
@@ -344,11 +347,12 @@ class ResultsWriter:
                     win_start, win_end = self._market_window_for_instrument(
                         inst, run_date_ist, ist_tz
                     )
-                    if win_start <= exch_utc <= win_end:
+                    if win_start <= exch_utc <= win_end and win_start <= recv_utc <= win_end:
                         valid_exch_ts.append(exch_utc)
+                        windows.append((win_start, win_end))
             except Exception:
                 continue
-        return valid_exch_ts
+        return valid_exch_ts, windows, read_any
 
     def _normalize_session_report_fields(
         self,
@@ -367,8 +371,18 @@ class ResultsWriter:
         if "run_start_utc" not in metrics or metrics["run_start_utc"] is None:
             metrics["run_start_utc"] = run_start_utc.isoformat()
 
-        valid_ticks = self._collect_filtered_session_ticks(manifest_dict, run_start_utc)
+        valid_ticks, windows, read_any = self._collect_filtered_session_ticks(
+            manifest_dict, run_start_utc
+        )
         if not valid_ticks:
+            if read_any or not metrics.get("first_tick_utc"):
+                metrics["first_tick_utc"] = None
+                metrics["last_tick_utc"] = None
+                metrics["first_tick_ist"] = "N/A"
+                metrics["last_tick_ist"] = "N/A"
+                manifest_dict["first_tick_utc"] = None
+                manifest_dict["last_tick_utc"] = None
+                metrics["session_coverage_pct"] = None
             return metrics, summary_info, manifest_dict, session_text
 
         ist_tz = ZoneInfo("Asia/Kolkata")
@@ -387,14 +401,15 @@ class ResultsWriter:
         run_start_ist = run_start_utc.astimezone(ist_tz)
         f_ist = first_ts.astimezone(ist_tz)
         l_ist = last_ts.astimezone(ist_tz)
-        session_open = f_ist.replace(hour=9, minute=15, second=0, microsecond=0)
-        session_close = f_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+        session_open = min(w[0] for w in windows).astimezone(ist_tz)
+        session_close = max(w[1] for w in windows).astimezone(ist_tz)
+        total_sec = max(1.0, (session_close - session_open).total_seconds())
 
         is_partial = run_start_ist > session_open
         cov_end = min(session_close, l_ist)
         cov_start = max(session_open, f_ist)
         covered_sec = max(0.0, (cov_end - cov_start).total_seconds())
-        coverage_pct = min(100.0, max(0.0, (covered_sec / 22500.0) * 100.0))
+        coverage_pct = min(100.0, max(0.0, (covered_sec / total_sec) * 100.0))
 
         metrics["session_coverage_pct"] = round(coverage_pct, 2)
         metrics["is_partial"] = is_partial

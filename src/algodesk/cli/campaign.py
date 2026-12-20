@@ -555,6 +555,100 @@ def _run_cache_only_backtest_for_campaign(
     return runner.run()
 
 
+def _replay_campaign_session(
+    rt: object,
+    run_id: str | None,
+    *,
+    day_record: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Replay one recorded campaign session in-process and compare with its paper run."""
+    import asyncio
+
+    from algodesk.engine.replay_config import load_recorded_session_config
+    from algodesk.engine.runner import SessionRunner
+    from algodesk.ops.runtime import Runtime
+    from algodesk.results.compare import compare_runs
+
+    assert isinstance(rt, Runtime)
+    date_val = day_record.get("date") if day_record else None
+    if not run_id:
+        return {
+            "date": date_val,
+            "run_id": None,
+            "checked": False,
+            "equal": None,
+            "difference": "missing run_id",
+        }
+    sess_dir = rt.paths.results / run_id
+    if not sess_dir.is_dir():
+        return {
+            "date": date_val,
+            "run_id": run_id,
+            "checked": False,
+            "equal": None,
+            "difference": f"session folder not found: {run_id}",
+        }
+    day_num = int(str(day_record.get("day_number") or 0)) if day_record else 0
+    if day_num > 1 and not (sess_dir / "state_in.json").is_file():
+        return {
+            "date": date_val,
+            "run_id": run_id,
+            "checked": False,
+            "equal": None,
+            "difference": "missing state_in.json",
+        }
+    man_path = sess_dir / "manifest.json"
+    if man_path.is_file():
+        try:
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+            datasets = man.get("datasets") or []
+            if isinstance(datasets, list) and datasets:
+                any_exists = any(
+                    (Path(str(ds)) if Path(str(ds)).is_absolute() else rt.root / str(ds)).is_file()
+                    for ds in datasets
+                )
+                if not any_exists:
+                    return {
+                        "date": date_val,
+                        "run_id": run_id,
+                        "checked": False,
+                        "equal": None,
+                        "difference": "missing recorded ticks",
+                    }
+        except Exception:
+            pass
+    try:
+        run_config, _warnings = load_recorded_session_config(sess_dir, rt)
+        runner = SessionRunner(
+            rt,
+            run_config=run_config,
+            mode="replay",
+            replay_session=run_id,
+            quiet=True,
+        )
+        replay_dir = asyncio.run(runner.run())
+        is_equal, diff = compare_runs(rt.root, run_id, replay_dir.name)
+        first_diff = None
+        if not is_equal:
+            first_diff = diff.splitlines()[0] if diff else "mismatch"
+        return {
+            "date": date_val,
+            "run_id": run_id,
+            "replay_run_id": replay_dir.name,
+            "checked": True,
+            "equal": bool(is_equal),
+            "difference": first_diff,
+        }
+    except Exception as exc:
+        return {
+            "date": date_val,
+            "run_id": run_id,
+            "checked": False,
+            "equal": None,
+            "difference": str(exc),
+        }
+
+
 @campaign_app.command("report")
 @handle_cli_errors
 def campaign_report_cmd(
@@ -573,6 +667,7 @@ def campaign_report_cmd(
     from algodesk.results.campaign_plan import load_campaign_plan
     from algodesk.results.campaign_registry import CampaignRegistry
     from algodesk.results.campaign_report import (
+        _filter_days_by_week,
         compute_campaign_drift,
         generate_campaign_report,
     )
@@ -587,15 +682,27 @@ def campaign_report_cmd(
         reg.verify_plan_hash(plan_hash)
 
         days = reg.list_day_records()
+        window_days = _filter_days_by_week(days, week)
         period = "final" if final else (week or "all")
         paper_trades: list[dict[str, object]] = []
         replay_results: list[dict[str, object]] = []
-        for d in days:
+        try:
+            progress_every = max(1, int(rt.params.get("cli.progress_every") or 25))
+        except Exception:
+            progress_every = 25
+        total_w = len(window_days)
+        for idx, d in enumerate(window_days, 1):
             rid = d.get("run_id")
             if rid:
                 paper_trades.extend(_load_report_trade_rows(rt.paths.results, str(rid)))
+            if replay:
+                if idx == 1 or idx % progress_every == 0 or idx == total_w:
+                    typer.echo(
+                        f"Replaying session {idx}/{total_w}: {rid or d.get('date')}",
+                        err=True,
+                    )
                 replay_results.append(
-                    {"date": d.get("date"), "run_id": rid, "checked": bool(replay), "equal": None}
+                    _replay_campaign_session(rt, str(rid) if rid else None, day_record=d)
                 )
 
         drift = None

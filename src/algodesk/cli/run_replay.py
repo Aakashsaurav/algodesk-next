@@ -671,7 +671,13 @@ def results_compare_cmd(
             if not h_equal and h_diff:
                 typer.echo(f"first difference: {h_diff}")
             is_equal, diff = compare_runs(rt.root, run_a, run_b)
-            typer.echo(f"equal: {is_equal}")
+            metrics_trades_equal = is_equal or (
+                diff is not None and diff.startswith("Code or plugin versions differ: result_hash:")
+            )
+            if metrics_trades_equal and not h_equal:
+                typer.echo("equal: True (metrics and trades equal; hashes differ)")
+            else:
+                typer.echo(f"equal: {is_equal}")
             return
 
         is_equal, diff = compare_runs(rt.root, run_a, run_b)

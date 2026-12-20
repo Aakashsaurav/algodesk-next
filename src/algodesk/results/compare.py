@@ -583,6 +583,192 @@ def compare_runs(
     return True, None
 
 
+def _short_scrub(val: Any, truncate_at: int = 80) -> str:
+    """Scrub secrets from a value and truncate to at most `truncate_at` characters."""
+    from algodesk.api.scrub import Scrubber
+
+    txt = Scrubber().scrub(str(val))
+    if len(txt) <= truncate_at:
+        return txt
+    return txt[: max(0, truncate_at - 3)] + "..."
+
+
+def _split_top_level_items(text: str, sep: str = ",") -> list[str]:
+    """Split `text` on `sep` only at bracket/quote depth 0."""
+    items: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    start = 0
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote is not None:
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            part = text[start:idx].strip()
+            if part:
+                items.append(part)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _flatten_repr_fields(text: str, out: dict[str, str], prefix: str = "") -> None:
+    """Extract leaf field=value / 'key': value pairs from a Python dataclass/Pydantic repr."""
+    s = text.strip()
+    if not s:
+        return
+    # Top-level space-separated key=value tokens (e.g. RunConfig repr) or comma-separated args
+    tokens: list[str] = []
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    start = 0
+    for idx, ch in enumerate(s):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote is not None:
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch in (",", " ") and depth == 0:
+            part = s[start:idx].strip()
+            if part:
+                tokens.append(part)
+            start = idx + 1
+    tail = s[start:].strip()
+    if tail:
+        tokens.append(tail)
+
+    for tok in tokens:
+        if "=" in tok and not tok.startswith(("'", '"', "{", "[")):
+            k, v = tok.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k.isidentifier():
+                _descend_repr_value(k, v, out, prefix)
+                continue
+        if ":" in tok and tok.lstrip().startswith(("'", '"')):
+            k_raw, v = tok.split(":", 1)
+            k = k_raw.strip().strip("'\"")
+            v = v.strip()
+            if k:
+                _descend_repr_value(k, v, out, prefix)
+
+
+def _descend_repr_value(key: str, val: str, out: dict[str, str], prefix: str) -> None:
+    full_key = f"{prefix}.{key}" if prefix else key
+    # Check for ModelName(...) or {...} or [...]
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        if not inner:
+            out[full_key] = "{}"
+            return
+        for item in _split_top_level_items(inner):
+            if ":" in item:
+                dk, dv = item.split(":", 1)
+                dk_clean = dk.strip().strip("'\"")
+                _descend_repr_value(dk_clean, dv.strip(), out, full_key)
+        return
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            out[full_key] = "[]"
+            return
+        items = _split_top_level_items(inner)
+        if any("(" in it and "=" in it for it in items):
+            for idx, it in enumerate(items):
+                _descend_repr_value(f"{key}[{idx}]", it, out, prefix)
+            return
+        out[full_key] = val
+        return
+    # Match ClassName(...) where inner has key=value
+    lp = val.find("(")
+    if (
+        lp > 0
+        and val.endswith(")")
+        and val[:lp].isidentifier()
+        and val[:lp] not in ("Decimal", "datetime", "date")
+    ):
+        inner = val[lp + 1 : -1].strip()
+        if "=" in inner:
+            _flatten_repr_fields(inner, out, full_key)
+            return
+    out[full_key] = val
+
+
+def _compare_strategy_parameters(p_a: Mapping[str, Any], p_b: Mapping[str, Any]) -> str:
+    """Compare strategy_parameters, unpacking RunConfig repr text when present."""
+    # Detect single-line RunConfig repr packed under allocated_capital (or similar key)
+    is_repr_pack = any(
+        isinstance(v, str) and (" run=" in v or "RunMeta(" in v or "StrategyRunConfig(" in v)
+        for v in list(p_a.values()) + list(p_b.values())
+    )
+    if is_repr_pack:
+        text_a = " ".join(f"{k}={v}" for k, v in p_a.items())
+        text_b = " ".join(f"{k}={v}" for k, v in p_b.items())
+        fields_a: dict[str, str] = {}
+        fields_b: dict[str, str] = {}
+        _flatten_repr_fields(text_a, fields_a)
+        _flatten_repr_fields(text_b, fields_b)
+        if fields_a and fields_b:
+            only_a = sorted(k for k in fields_a if k not in fields_b)
+            only_b = sorted(k for k in fields_b if k not in fields_a)
+            common_diff = sorted(
+                k for k in fields_a if k in fields_b and fields_a[k] != fields_b[k]
+            )
+            if not common_diff and only_b and not only_a:
+                short_names = sorted(k.rsplit(".", 1)[-1] for k in only_b)
+                return f"configuration text differs (new fields: {', '.join(short_names)})"
+            all_diff = common_diff + only_b + only_a
+            if all_diff:
+                k0 = all_diff[0]
+                short_k0 = k0.rsplit(".", 1)[-1]
+                va = _short_scrub(fields_a.get(k0, "<missing>"))
+                vb = _short_scrub(fields_b.get(k0, "<missing>"))
+                msg = f"parameter: {short_k0} ({va} != {vb})"
+                if len(all_diff) > 1:
+                    rest = ", ".join(k.rsplit(".", 1)[-1] for k in all_diff[1:])
+                    msg += f"; also differs: {rest}"
+                return msg
+
+    diff_keys = [k for k in sorted(set(p_a.keys()) | set(p_b.keys())) if p_a.get(k) != p_b.get(k)]
+    if not diff_keys:
+        return f"parameter: {_short_scrub(p_a)} != {_short_scrub(p_b)}"
+    k0 = diff_keys[0]
+    va = _short_scrub(p_a.get(k0))
+    vb = _short_scrub(p_b.get(k0))
+    msg = f"parameter: {k0} ({va} != {vb})"
+    if len(diff_keys) > 1:
+        msg += f"; also differs: {', '.join(diff_keys[1:])}"
+    return msg
+
+
 def compare_backtest_manifests(
     dir_a: Path,
     dir_b: Path,
@@ -596,38 +782,48 @@ def compare_backtest_manifests(
     if h_a and h_b and h_a == h_b:
         return True, None
 
-    # 1. Dataset checksums
+    diffs: list[tuple[str, str]] = []
+
     cs_a = man_a.get("dataset_checksums") or man_a.get("checksums") or []
     cs_b = man_b.get("dataset_checksums") or man_b.get("checksums") or []
     if cs_a != cs_b:
-        return False, f"data checksum: {cs_a} != {cs_b}"
+        diffs.append(
+            ("data checksum", f"data checksum: {_short_scrub(cs_a)} != {_short_scrub(cs_b)}")
+        )
 
-    # 2. Fee schedule
     fee_a = man_a.get("fee_schedule_hash")
     fee_b = man_b.get("fee_schedule_hash")
     if fee_a != fee_b:
-        return False, f"fee schedule: {fee_a} != {fee_b}"
+        diffs.append(
+            ("fee schedule", f"fee schedule: {_short_scrub(fee_a)} != {_short_scrub(fee_b)}")
+        )
 
-    # 3. Parameters
     p_a = man_a.get("strategy_parameters") or {}
     p_b = man_b.get("strategy_parameters") or {}
     if p_a != p_b:
-        for k in sorted(set(p_a.keys()) | set(p_b.keys())):
-            if p_a.get(k) != p_b.get(k):
-                return False, f"parameter: {k} ({p_a.get(k)} != {p_b.get(k)})"
-        return False, f"parameter: {p_a} != {p_b}"
+        diffs.append(("strategy_parameters", _compare_strategy_parameters(p_a, p_b)))
 
-    # 4. Seed
     seed_a, seed_b = man_a.get("seed"), man_b.get("seed")
     if seed_a != seed_b:
-        return False, f"seed: {seed_a} != {seed_b}"
+        diffs.append(("seed", f"seed: {_short_scrub(seed_a)} != {_short_scrub(seed_b)}"))
 
-    # 5. Code version
     cv_a, cv_b = man_a.get("code_version"), man_b.get("code_version")
     if cv_a != cv_b:
-        return False, f"code version: {cv_a} != {cv_b}"
+        diffs.append(
+            ("code version", f"code version: {_short_scrub(cv_a)} != {_short_scrub(cv_b)}")
+        )
 
-    return False, f"result_hash: {h_a} != {h_b}"
+    if diffs:
+        first_msg = diffs[0][1]
+        if len(diffs) > 1:
+            extra_keys = ", ".join(k for k, _ in diffs[1:])
+            if "; also differs:" in first_msg:
+                first_msg = f"{first_msg}, {extra_keys}"
+            else:
+                first_msg = f"{first_msg}; also differs: {extra_keys}"
+        return False, first_msg
+
+    return False, f"result_hash: {_short_scrub(h_a)} != {_short_scrub(h_b)}"
 
 
 def format_backtest_compare_table(dir_a: Path, dir_b: Path) -> str:
