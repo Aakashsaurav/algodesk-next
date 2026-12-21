@@ -1,0 +1,47 @@
+# config/runs/sepa_oos_template.toml — Phase 2 out-of-sample SEPA rotation template (run ONCE).
+# Parameters (top_n, weight_pct, rebalance_every) are filled from config/research/sepa_rot_choice.toml
+# AFTER all six Phase 1 runs finish and the selection rule is applied.
+# Do NOT run Phase 2 more than once; any re-run must be disclosed in the report.
+# Pre-registered plan: config/research/sepa_plan.toml (study = "sepa_rot_oos", oos_from = "2025-07-01").
+# Current static nifty500 list used (survivorship caveat; see ADR-139).
+
+allocated_capital = 1000000
+
+[run]
+name = "sepa_oos_chosen"
+mode = "backtest"
+
+[backtest]
+start = "2024-01-02"
+end = "2026-11-13"
+fidelity = "bar"
+timeframe = "1d"
+study = "sepa_rot_oos"
+oos_from = "2025-07-01"
+
+[data_source]
+plugin = "upstox"
+
+[execution_venue]
+plugin = "sim"
+seed = 7
+
+[fees]
+schedule = "zerodha_nse"
+fallback = "earliest"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "nse"
+
+[secrets]
+plugin = "keychain"
+
+[universe]
+group = "nifty500"
+
+[[strategies]]
+plugin = "screen_rotation"
+risk_profile = "swing"
+# Placeholder values below — overwrite from config/research/sepa_rot_choice.toml before running Phase 2.
+params = { screen = "sepa_trend_py", group = "nifty500", top_n = 5, weight_pct = 15.0, rebalance_every = 5, timeframe = "1d", product = "CNC" }

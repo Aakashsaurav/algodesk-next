@@ -43,13 +43,15 @@ def campaign_plan_check_cmd(
     state = _get_cli_state(ctx)
     with _open_rt(ctx, ensure=True) as rt:
         known_strats = {p.name for p in rt.plugins.list(PluginKind.STRATEGY)}
-        known_profiles: set[str] = set()
-        _hash, params_map = rt.params.snapshot()
-        for key in params_map:
-            if isinstance(key, str) and key.startswith("risk."):
-                parts = key.split(".")
-                if len(parts) >= 3:
-                    known_profiles.add(parts[1])
+        known_profiles: set[str] | None = None
+        if rt.params is not None:
+            known_profiles = set()
+            _hash, params_map = rt.params.snapshot()
+            for key in params_map:
+                if isinstance(key, str) and key.startswith("risk."):
+                    parts = key.split(".")
+                    if len(parts) >= 3:
+                        known_profiles.add(parts[1])
 
         res = validate_campaign_plan_file(
             file,
@@ -297,18 +299,134 @@ def _journal_campaign_event(rt: object, kind: str, payload: dict[str, object]) -
         jrn.end_run("ok")
 
 
-def _has_daily_bars_for_group(rt: object, group: str) -> bool:
-    """Return True if at least one daily bar parquet file exists for the group."""
+def _resolve_screen_spec_for_campaign(rt: object, run_cfg: object) -> tuple[str, str, int]:
+    """Return (timeframe, adjust, min_warmup_bars) for the screen referenced by run_cfg."""
+    from algodesk.api.kinds import Mode
+    from algodesk.ops.context import build_context
+    from algodesk.ops.screens import PluginIndicatorResolver
+    from algodesk.results.campaign_registry import _resolve_screen_name_from_run
+    from algodesk.screens.models import load_toml_screen
+    from algodesk.screens.runner import _compute_max_warmup, _extract_required_indicators
+
+    screen_name = _resolve_screen_name_from_run(run_cfg)
+    if not screen_name:
+        return "1d", "splits", 1
+
+    root = Path(getattr(rt, "root", "."))
+    plugins = getattr(rt, "plugins", None)
+    screen_obj: object | None = None
+    toml_path = root / "config" / "screens" / f"{screen_name}.toml"
+    if toml_path.is_file():
+        try:
+            screen_obj = load_toml_screen(toml_path)
+        except Exception:
+            screen_obj = None
+    elif plugins is not None:
+        try:
+            p_ctx = build_context(Mode.RESEARCH, run_id=f"campaign_start_{screen_name}")
+            screen_obj = plugins.create(PluginKind.SCREEN, screen_name, config={}, ctx=p_ctx)
+        except Exception:
+            screen_obj = None
+
+    if screen_obj is None:
+        return "1d", "splits", 1
+
+    s_spec = getattr(screen_obj, "spec", None)
+    timeframe = str(
+        getattr(screen_obj, "timeframe", None) or getattr(s_spec, "timeframe", None) or "1d"
+    )
+    adjust = str(getattr(screen_obj, "adjust", None) or getattr(s_spec, "adjust", None) or "splits")
+    try:
+        req_inds = _extract_required_indicators(screen_obj)
+        resolver = PluginIndicatorResolver(plugins)
+        min_bars = max(1, int(_compute_max_warmup(req_inds, resolver)))
+    except Exception:
+        min_bars = 1
+    return timeframe, adjust, min_bars
+
+
+def _build_cache_only_data_service(rt: object, source: str, calendar: object | None) -> object:
+    """Build a DataService backed by BarStore without creating data/state/ if absent."""
+    from typing import cast
+
+    from algodesk.api.protocols import Calendar
+    from algodesk.data.calendar_cache import CachedCalendar
+    from algodesk.data.manifest import DataManifest
+    from algodesk.data.service import DataService
+    from algodesk.data.store import BarStore
+
     paths = getattr(rt, "paths", None)
-    data_dir = getattr(paths, "data", None)
-    if data_dir is None:
-        return False
-    bars_dir = Path(data_dir) / "bars"
-    if not bars_dir.is_dir():
-        return False
-    if (bars_dir / "timeframe=1d").is_dir():
-        return any((bars_dir / "timeframe=1d").rglob("*.parquet"))
-    return any(bars_dir.rglob("*1d*.parquet"))
+    data_dir = Path(getattr(paths, "data", Path("data")))
+    manifest_db = data_dir / "state" / "data_manifest.db"
+    manifest = DataManifest(manifest_db) if manifest_db.is_file() else DataManifest(":memory:")
+    cal = CachedCalendar.wrap(cast(Calendar, calendar)) if calendar is not None else None
+    params = getattr(rt, "params", None)
+    store = BarStore(
+        data_dir,
+        manifest,
+        params=params,
+        journal=None,
+        calendar=cal,
+    )
+    plugins = getattr(rt, "plugins", None)
+    manifests = (
+        {p.manifest.name: p.manifest for p in plugins.list() if hasattr(p, "manifest")}
+        if plugins is not None
+        else {}
+    )
+    return DataService(
+        {},
+        source,
+        store,
+        None,
+        manifests=manifests,
+        calendar=cal,
+        params=params,
+        journal=None,
+    )
+
+
+def _check_daily_bars_for_campaign(
+    rt: object,
+    group: str,
+    run_cfg: object,
+    *,
+    calendar: object | None,
+    today_ist: object,
+    now_utc: object,
+) -> object:
+    """Check cached daily bars for the campaign screen group using screen-adapter parity."""
+    from datetime import date, datetime
+
+    from algodesk.ops.screens import DataServiceScreenAdapter
+    from algodesk.results.campaign_registry import (
+        check_daily_bars_for_group,
+        resolve_last_completed_session,
+    )
+
+    source = str(getattr(getattr(run_cfg, "data_source", None), "plugin", "upstox") or "upstox")
+    timeframe, adjust, min_bars = _resolve_screen_spec_for_campaign(rt, run_cfg)
+    as_of = resolve_last_completed_session(
+        calendar,
+        today_ist=today_ist if isinstance(today_ist, date) else None,
+        now_utc=now_utc if isinstance(now_utc, datetime) else None,
+    )
+    margin = _campaign_param_int(rt, "screen.lookback_margin_sessions", 20)
+    ds = _build_cache_only_data_service(rt, source, calendar)
+    adapter = DataServiceScreenAdapter(ds, default_source=source)  # type: ignore[arg-type]
+    return check_daily_bars_for_group(
+        Path(getattr(rt, "root", ".")),
+        group,
+        source=source,
+        timeframe=timeframe,
+        adjust=adjust,
+        min_bars=min_bars,
+        as_of=as_of,
+        data_service=ds,
+        data_reader=adapter,
+        calendar=calendar,
+        lookback_margin_sessions=margin,
+    )
 
 
 @campaign_app.command("start")
@@ -319,6 +437,13 @@ def campaign_start_cmd(
     machine: Annotated[
         str | None, typer.Option("--machine", help="Optional machine label for campaign.json")
     ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Run all preflight checks, print each result, and write nothing.",
+        ),
+    ] = False,
 ) -> None:
     """Run preflight checks and start a paper campaign (writes campaign.json)."""
     from datetime import UTC, datetime
@@ -330,16 +455,18 @@ def campaign_start_cmd(
     from algodesk.results.lifecycle import LifecycleStore
 
     state = _get_cli_state(ctx)
-    with _open_rt(ctx, ensure=True) as rt:
+    with _open_rt(ctx, ensure=not dry_run) as rt:
         p_path = plan if plan.is_absolute() else rt.root / plan
         known_strats = {p.name: p for p in rt.plugins.list(PluginKind.STRATEGY)}
-        known_profiles: set[str] = set()
-        _hash, params_map = rt.params.snapshot()
-        for key in params_map:
-            if isinstance(key, str) and key.startswith("risk."):
-                parts = key.split(".")
-                if len(parts) >= 3:
-                    known_profiles.add(parts[1])
+        known_profiles: set[str] | None = None
+        if rt.params is not None:
+            known_profiles = set()
+            _hash, params_map = rt.params.snapshot()
+            for key in params_map:
+                if isinstance(key, str) and key.startswith("risk."):
+                    parts = key.split(".")
+                    if len(parts) >= 3:
+                        known_profiles.add(parts[1])
 
         cal = None
         try:
@@ -351,19 +478,66 @@ def campaign_start_cmd(
             cal = None
 
         lookahead = _campaign_param_int(rt, "campaign.calendar_lookahead_sessions", 10)
-        lc_store = LifecycleStore(rt.paths.data / "state" / "strategies.db")
-        today_ist = datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).date()
+        lc_db = rt.paths.data / "state" / "strategies.db"
+        lc_store: LifecycleStore | None = None
+        lc_error: str | None = None
+        if lc_db.is_file() or not dry_run:
+            lc_store = LifecycleStore(lc_db)
+        else:
+            lc_error = (
+                "strategy lifecycle store missing "
+                "(data/state/strategies.db not found; requires current 'paper')"
+            )
+
+        now_utc = datetime.now(UTC)
+        today_ist = now_utc.astimezone(ZoneInfo("Asia/Kolkata")).date()
         chk = validate_campaign_start(
             rt.root,
             p_path,
             known_strategies=known_strats,
             known_risk_profiles=known_profiles,
             lifecycle_store=lc_store,
+            lifecycle_error=lc_error,
             calendar=cal,
             lookahead_sessions=lookahead,
             today_ist=today_ist,
-            has_daily_bars_fn=lambda grp: _has_daily_bars_for_group(rt, grp),
+            bars_check_fn=lambda grp, r_cfg: _check_daily_bars_for_campaign(
+                rt, grp, r_cfg, calendar=cal, today_ist=today_ist, now_utc=now_utc
+            ),
         )
+
+        if dry_run:
+            if state.json:
+                typer.echo(
+                    json.dumps(
+                        {
+                            "ok": chk.ok,
+                            "dry_run": True,
+                            "plan_hash": chk.plan_hash,
+                            "checks": [
+                                {"name": n, "ok": ok_flag, "detail": d}
+                                for n, ok_flag, d in chk.checks
+                            ],
+                            "errors": list(chk.errors),
+                            "warnings": list(chk.warnings),
+                            "accumulate_cmd": chk.accumulate_cmd,
+                        },
+                        indent=2,
+                    )
+                )
+                if not chk.ok:
+                    raise typer.Exit(code=1)
+                return
+            for name, ok_flag, detail in chk.checks:
+                status = "OK" if ok_flag else "FAIL"
+                typer.echo(f"{status}: {name} - {detail}")
+            if not chk.ok:
+                if chk.accumulate_cmd:
+                    typer.echo(f"FIX: {chk.accumulate_cmd}")
+                raise typer.Exit(code=1)
+            typer.echo("Dry run complete: all preflight checks passed (nothing written).")
+            return
+
         if not chk.ok or chk.plan is None or chk.plan_hash is None:
             fix = chk.accumulate_cmd or "Fix the reported preflight failures and retry."
             raise ConfigError(

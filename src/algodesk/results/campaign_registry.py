@@ -8,15 +8,20 @@ import socket
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from algodesk.api.errors import ConfigError, SafetyViolation
+from algodesk.api.market import InstrumentId, SeriesKey
 from algodesk.api.protocols import Clock, SystemClock
 from algodesk.results.campaign_plan import CampaignPlan, validate_campaign_plan_file
 from algodesk.results.campaign_state import CampaignStateStore
 from algodesk.results.lifecycle import LifecycleState, LifecycleStore
+
+_IST = ZoneInfo("Asia/Kolkata")
+_SETTLE_TIME_IST = time(15, 45)
 
 CAMPAIGN_STATUS_ACTIVE = "active"
 CAMPAIGN_STATUS_PAUSED = "paused"
@@ -78,6 +83,26 @@ class CampaignStatus:
 
 
 @dataclass(frozen=True)
+class DailyBarsCheckResult:
+    """Result of cache-only daily bars preflight for a screen group (M8-9)."""
+
+    ok: bool
+    group: str
+    source: str
+    adjustment: str
+    timeframe: str
+    adjust: str
+    as_of: date
+    min_bars: int
+    total_symbols: int
+    checked_symbols: int
+    passed_symbols: int
+    failures: tuple[str, ...]
+    accumulate_cmd: str
+    summary: str
+
+
+@dataclass(frozen=True)
 class CampaignStartCheck:
     """Result of preflight checks for `campaign start`."""
 
@@ -87,6 +112,8 @@ class CampaignStartCheck:
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
     accumulate_cmd: str | None = None
+    checks: tuple[tuple[str, bool, str], ...] = ()
+    bars_check: DailyBarsCheckResult | None = None
 
 
 def check_calendar_lookahead(calendar: Any, start_date: date, sessions: int) -> tuple[bool, str]:
@@ -143,18 +170,282 @@ def next_session_covered(calendar: Any, after_date: date) -> tuple[bool, date | 
     return False, cursor, "no trading session found within 14 days"
 
 
+def resolve_last_completed_session(
+    calendar: Any | None,
+    *,
+    today_ist: date | None = None,
+    now_utc: datetime | None = None,
+) -> date:
+    """Resolve the last completed trading session on or before today (IST, 15:45 settle)."""
+    if now_utc is not None:
+        ist_now = now_utc.astimezone(_IST)
+        target = (
+            ist_now.date()
+            if ist_now.time() >= _SETTLE_TIME_IST
+            else ist_now.date() - timedelta(days=1)
+        )
+    elif today_ist is not None:
+        target = today_ist - timedelta(days=1)
+    else:
+        ist_now = SystemClock().now().astimezone(_IST)
+        target = (
+            ist_now.date()
+            if ist_now.time() >= _SETTLE_TIME_IST
+            else ist_now.date() - timedelta(days=1)
+        )
+
+    cur = target
+    for _ in range(30):
+        if calendar is None:
+            if cur.weekday() < 5:
+                return cur
+        else:
+            try:
+                if calendar.is_trading_day(cur):
+                    return cur
+            except Exception:
+                if cur.weekday() < 5:
+                    return cur
+        cur -= timedelta(days=1)
+    return target
+
+
+def _recent_session_start(as_of: date, needed_sessions: int, calendar: Any | None) -> date:
+    """Return the start date covering `needed_sessions` trading days ending at `as_of`."""
+    sessions: list[date] = []
+    cur = as_of
+    cutoff = as_of - timedelta(days=max(120, needed_sessions * 4))
+    while cur >= cutoff and len(sessions) < needed_sessions:
+        is_open = False
+        if calendar is not None:
+            try:
+                is_open = bool(calendar.is_trading_day(cur))
+            except Exception:
+                is_open = cur.weekday() < 5
+        else:
+            is_open = cur.weekday() < 5
+        if is_open:
+            sessions.append(cur)
+        cur -= timedelta(days=1)
+    return sessions[-1] if sessions else (as_of - timedelta(days=needed_sessions * 2))
+
+
+def _bar_date_ist(bar: Any) -> date:
+    ts: datetime = bar.start_ts
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=UTC).astimezone(_IST).date()
+    return ts.astimezone(_IST).date()
+
+
+def _probe_cached_bar_stats(
+    data_service: Any,
+    key: SeriesKey,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> tuple[int, date | None]:
+    """Best-effort cache-only read to report exact bar count and last date on refusal."""
+    store = getattr(data_service, "_store", None)
+    if store is None or not hasattr(store, "read"):
+        return 0, None
+    try:
+        sl = store.read(key, start_dt, end_dt, columns=("start_ts",))
+        bars = getattr(sl, "bars", ()) or ()
+        if not bars:
+            return 0, None
+        return len(bars), max(_bar_date_ist(b) for b in bars)
+    except Exception:
+        return 0, None
+
+
+def check_daily_bars_for_group(
+    root: Path,
+    group: str,
+    *,
+    source: str = "upstox",
+    timeframe: str = "1d",
+    adjust: str = "splits",
+    min_bars: int = 1,
+    as_of: date,
+    data_service: Any,
+    data_reader: Any | None = None,
+    calendar: Any | None = None,
+    lookback_margin_sessions: int = 20,
+    failure_sample_size: int = 5,
+) -> DailyBarsCheckResult:
+    """Verify every symbol in `group` has cached bars up to `as_of` and >= `min_bars`."""
+    from algodesk.api.screens import ScreenRefusal
+    from algodesk.data.groups import load_groups
+    from algodesk.data.readiness import resolve_backtest_series
+
+    if data_reader is None:
+        raise ConfigError(
+            what="check_daily_bars_for_group requires a ScreenDataReader (data_reader)",
+            where="campaign_registry.check_daily_bars_for_group",
+            fix="Pass data_reader=DataServiceScreenAdapter(data_service, default_source=source).",
+        )
+
+    accum_cmd = (
+        f"algodesk data accumulate --group {group} --source {source} --timeframe {timeframe}"
+    )
+    required_bars = max(1, int(min_bars))
+    groups_map = load_groups(root / "config" / "groups")
+    if group not in groups_map:
+        avail = ", ".join(sorted(groups_map.keys())) or "none"
+        msg = f"screen group '{group}' not found (available: {avail})"
+        return DailyBarsCheckResult(
+            ok=False,
+            group=group,
+            source=source,
+            adjustment="raw" if adjust in ("splits", "none") else "adjusted",
+            timeframe=timeframe,
+            adjust=adjust,
+            as_of=as_of,
+            min_bars=required_bars,
+            total_symbols=0,
+            checked_symbols=0,
+            passed_symbols=0,
+            failures=(msg,),
+            accumulate_cmd=accum_cmd,
+            summary=msg,
+        )
+
+    symbols = list(groups_map[group])
+    if not symbols:
+        msg = f"screen group '{group}' has 0 members"
+        return DailyBarsCheckResult(
+            ok=False,
+            group=group,
+            source=source,
+            adjustment="raw" if adjust in ("splits", "none") else "adjusted",
+            timeframe=timeframe,
+            adjust=adjust,
+            as_of=as_of,
+            min_bars=required_bars,
+            total_symbols=0,
+            checked_symbols=0,
+            passed_symbols=0,
+            failures=(msg,),
+            accumulate_cmd=accum_cmd,
+            summary=msg,
+        )
+    needed_sessions = required_bars + max(0, int(lookback_margin_sessions))
+    window_start = _recent_session_start(as_of, needed_sessions, calendar)
+    start_dt = datetime.combine(window_start, time(0, 0), tzinfo=_IST).astimezone(UTC)
+    end_dt = datetime.combine(as_of, time(23, 59, 59), tzinfo=_IST).astimezone(UTC)
+
+    store = getattr(data_service, "_store", None)
+    manifest = getattr(store, "manifest", None) if store is not None else None
+    adapter = data_reader
+
+    failures: list[str] = []
+    passed = 0
+    seen_adj = "raw" if adjust in ("splits", "none") else "adjusted"
+
+    for sym in symbols:
+        inst = InstrumentId(sym if ":" in sym else f"NSE:EQ:{sym}")
+        resolved = resolve_backtest_series(
+            inst,
+            timeframe=timeframe,
+            source=source,
+            adjust=adjust,
+            manifest=manifest,
+            store=store,
+        )
+        seen_adj = resolved.adjustment
+        series_label = (
+            f"source={resolved.source}, adj={resolved.adjustment}, tf={resolved.timeframe}"
+        )
+        res = adapter.get_bars(
+            resolved.instrument,
+            resolved.timeframe,
+            start_dt,
+            end_dt,
+            adjust=adjust,
+        )
+        if isinstance(res, ScreenRefusal):
+            key = SeriesKey(
+                instrument=resolved.instrument,
+                kind="bars",
+                timeframe=resolved.timeframe,
+                adjustment=resolved.adjustment,
+                source=resolved.source,
+            )
+            found, last_dt = _probe_cached_bar_stats(data_service, key, start_dt, end_dt)
+            last_str = last_dt.isoformat() if last_dt is not None else "none"
+            reason = res.reason.value if hasattr(res.reason, "value") else str(res.reason)
+            failures.append(
+                f"{resolved.instrument} ({series_label}): bars={found}/{required_bars}, "
+                f"last={last_str} (expected {as_of.isoformat()}); {reason}"
+            )
+            continue
+
+        bars = res.bars
+        found = len(bars)
+        last_dt = max(_bar_date_ist(b) for b in bars) if bars else None
+        last_str = last_dt.isoformat() if last_dt is not None else "none"
+        problems: list[str] = []
+        if last_dt is None or last_dt < as_of:
+            problems.append("stale last bar")
+        if found < required_bars:
+            problems.append("too few bars")
+        if problems:
+            failures.append(
+                f"{resolved.instrument} ({series_label}): bars={found}/{required_bars}, "
+                f"last={last_str} (expected {as_of.isoformat()}); {', '.join(problems)}"
+            )
+        else:
+            passed += 1
+
+    ok = len(failures) == 0
+    if ok:
+        summary = (
+            f"{group}: {passed}/{len(symbols)} OK "
+            f"(source={source}, adj={seen_adj}, tf={timeframe}, min={required_bars}, "
+            f"as_of={as_of.isoformat()})"
+        )
+    else:
+        shown = failures[:failure_sample_size]
+        extra = len(failures) - len(shown)
+        detail = "; ".join(shown)
+        if extra > 0:
+            detail = f"{detail}; ... and {extra} more"
+        summary = f"{len(failures)}/{len(symbols)} symbol(s) failed for '{group}': {detail}"
+
+    return DailyBarsCheckResult(
+        ok=ok,
+        group=group,
+        source=source,
+        adjustment=seen_adj,
+        timeframe=timeframe,
+        adjust=adjust,
+        as_of=as_of,
+        min_bars=required_bars,
+        total_symbols=len(symbols),
+        checked_symbols=len(symbols),
+        passed_symbols=passed,
+        failures=tuple(failures),
+        accumulate_cmd=accum_cmd,
+        summary=summary,
+    )
+
+
+def _resolve_screen_name_from_run(run_cfg: Any) -> str | None:
+    """Resolve the screen name referenced by a RunConfig (if any)."""
+    for s_cfg in getattr(run_cfg, "strategies", []) or []:
+        params = getattr(s_cfg, "params", {}) or {}
+        if params.get("screen"):
+            return str(params["screen"])
+    uni_screen = getattr(getattr(run_cfg, "universe", None), "screen", None)
+    return str(uni_screen) if uni_screen else None
+
+
 def _resolve_screen_group_from_run(root: Path, run_cfg: Any) -> str | None:
     """Resolve the screen group name from a RunConfig (if any)."""
-    screen_name: str | None = None
     for s_cfg in getattr(run_cfg, "strategies", []) or []:
         params = getattr(s_cfg, "params", {}) or {}
         if params.get("group"):
             return str(params["group"])
-        if params.get("screen"):
-            screen_name = str(params["screen"])
-            break
-    if not screen_name:
-        screen_name = getattr(getattr(run_cfg, "universe", None), "screen", None)
+    screen_name = _resolve_screen_name_from_run(run_cfg)
     if not screen_name:
         return None
     screen_file = root / "config" / "screens" / f"{screen_name}.toml"
@@ -202,12 +493,15 @@ def validate_campaign_start(
     known_strategies: dict[str, Any] | None = None,
     known_risk_profiles: set[str] | None = None,
     lifecycle_store: LifecycleStore | None = None,
+    lifecycle_error: str | None = None,
     calendar: Any | None = None,
     lookahead_sessions: int = 10,
     today_ist: date | None = None,
     has_daily_bars_fn: Any | None = None,
+    bars_check_fn: Any | None = None,
 ) -> CampaignStartCheck:
     """Run all `campaign start` preflight checks without mutating state."""
+    checks: list[tuple[str, bool, str]] = []
     known_names = set(known_strategies.keys()) if known_strategies is not None else None
     p_res = validate_campaign_plan_file(
         plan_path,
@@ -218,49 +512,90 @@ def validate_campaign_start(
     errors = [f"{loc}: {msg}" for loc, msg in p_res.errors]
     warnings = [f"{loc}: {msg}" for loc, msg in p_res.warnings]
     if not p_res.ok or p_res.plan is None or p_res.plan_hash is None:
-        return CampaignStartCheck(False, None, None, tuple(errors), tuple(warnings))
+        checks.append(("plan", False, "; ".join(errors) or "invalid plan"))
+        return CampaignStartCheck(
+            False, None, None, tuple(errors), tuple(warnings), checks=tuple(checks)
+        )
 
     plan = p_res.plan
     plan_hash = p_res.plan_hash
+    checks.append(("plan", True, f"{plan.name} (hash={plan_hash[:12]})"))
 
-    if lifecycle_store is not None:
+    if lifecycle_error is not None:
+        errors.append(lifecycle_error)
+        checks.append(("lifecycle", False, lifecycle_error))
+    elif lifecycle_store is not None:
         cur_hash: str | None = None
         if known_strategies and plan.strategy in known_strategies:
             cur_hash = getattr(known_strategies[plan.strategy], "code_hash", None)
         eff_lc = lifecycle_store.effective_status(plan.strategy, cur_hash)
         if eff_lc.effective_state != LifecycleState.PAPER or eff_lc.needs_repromotion:
-            errors.append(
+            lc_msg = (
                 f"strategy '{plan.strategy}' lifecycle is '{eff_lc.effective_label}' "
                 "(requires current 'paper')"
             )
+            errors.append(lc_msg)
+            checks.append(("lifecycle", False, lc_msg))
+        else:
+            checks.append(("lifecycle", True, f"{plan.strategy} is '{eff_lc.effective_label}'"))
 
     run_cfg, group, run_errs = _validate_run_link(root, plan)
     errors.extend(run_errs)
+    if run_errs:
+        checks.append(("run_link", False, "; ".join(run_errs)))
+    else:
+        checks.append(("run_link", True, f"config/runs/{plan.run}.toml -> {plan.name}"))
 
     reg = CampaignRegistry(root, plan.name)
     state_store = CampaignStateStore(root, plan.name)
+    reg_err: str | None = None
     if reg.exists():
         existing = reg.load()
         if str(existing.get("plan_hash")) != plan_hash:
-            errors.append(
+            reg_err = (
                 f"plan hash mismatch for existing campaign '{plan.name}' "
                 f"(recorded {str(existing.get('plan_hash'))[:12]} != {plan_hash[:12]})"
             )
+            errors.append(reg_err)
     elif state_store.list_snapshot_files():
-        errors.append(f"state directory '{state_store.state_dir}' is not empty for a new campaign")
+        reg_err = f"state directory '{state_store.state_dir}' is not empty for a new campaign"
+        errors.append(reg_err)
+    if reg_err:
+        checks.append(("registry", False, reg_err))
+    else:
+        checks.append(
+            ("registry", True, "existing (hash matches)" if reg.exists() else "new campaign")
+        )
 
     ref_date = today_ist or SystemClock().now().astimezone(UTC).date()
     if calendar is not None:
         cal_ok, cal_msg = check_calendar_lookahead(calendar, ref_date, lookahead_sessions)
         if not cal_ok:
             warnings.append(cal_msg)
+            checks.append(("calendar", True, f"WARNING: {cal_msg}"))
+        else:
+            checks.append(("calendar", True, f"covers >= {lookahead_sessions} upcoming sessions"))
 
     accum_cmd: str | None = None
-    if group and has_daily_bars_fn is not None:
+    bars_res: DailyBarsCheckResult | None = None
+    if group and bars_check_fn is not None:
+        bars_res = bars_check_fn(group, run_cfg)
+        if bars_res is not None:
+            if not bars_res.ok:
+                accum_cmd = bars_res.accumulate_cmd
+                errors.append(f"{bars_res.summary}; run: {accum_cmd}")
+                checks.append(("daily_bars", False, bars_res.summary))
+            else:
+                checks.append(("daily_bars", True, bars_res.summary))
+    elif group and has_daily_bars_fn is not None:
         source = str(getattr(getattr(run_cfg, "data_source", None), "plugin", "upstox") or "upstox")
         if not bool(has_daily_bars_fn(group)):
             accum_cmd = f"algodesk data accumulate --group {group} --source {source} --timeframe 1d"
-            errors.append(f"daily bars missing for screen group '{group}'; run: {accum_cmd}")
+            msg = f"daily bars missing for screen group '{group}'; run: {accum_cmd}"
+            errors.append(msg)
+            checks.append(("daily_bars", False, msg))
+        else:
+            checks.append(("daily_bars", True, f"{group}: present"))
 
     return CampaignStartCheck(
         ok=len(errors) == 0,
@@ -269,6 +604,8 @@ def validate_campaign_start(
         errors=tuple(errors),
         warnings=tuple(warnings),
         accumulate_cmd=accum_cmd,
+        checks=tuple(checks),
+        bars_check=bars_res,
     )
 
 

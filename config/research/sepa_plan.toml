@@ -1,0 +1,26 @@
+# config/research/sepa_plan.toml — Pre-registered SEPA rotation study plan (M8-10, ADR-139)
+# Fixed before any run. Changing plan_text invalidates plan_sha256 and requires a new study.
+
+study_is = "sepa_rot_is"
+study_oos = "sepa_rot_oos"
+registered_on = "2026-12-21"
+universe_group = "nifty500"
+universe_source = "config/groups/nifty500.toml"
+survivorship_caveat = true
+is_start = "2024-01-02"
+is_end = "2025-06-30"
+oos_from = "2025-07-01"
+oos_end = "2026-11-13"
+min_is_round_trips = 20
+grid_rebalance_every = [5, 10, 21]
+grid_top_n = [5, 10]
+weight_pct_by_top_n = { "5" = 15.0, "10" = 9.0 }
+choice_file = "config/research/sepa_rot_choice.toml"
+plan_sha256 = "7ead816f1f7eeec87055db6a882a141e0ae3c2ccf8387d9aff58dca8bac3b0ee"
+plan_text = """
+Pre-registered plan: SEPA rotation backtest on nifty500 (owner and PM, 21 Dec 2026; fixed before any run; changing it afterwards means a new study)
+- Strategy screen_rotation (unchanged), screen sepa_trend_py (M8-5), universe nifty500 (CP0: static config/groups/nifty500.toml of 500 members because no config/groups/nifty500_history.toml exists and readiness.py/RuntimeScreenService do not read data/universe/nifty500_history.parquet; survivorship caveat applies), product CNC, risk profile swing, capital 1000000, fees zerodha_nse with fallback earliest (disclosed).
+- Phase 1 (in-sample only): start 2024-01-02, end 2025-06-30, NO oos_from, study sepa_rot_is. Grid (all six runs executed and counted): rebalance_every in {5, 10, 21} x top_n in {5, 10}; weight_pct 15.0 for top_n 5 and 9.0 for top_n 10.
+- Selection rule: among configurations with at least 20 in-sample round trips, the highest in-sample Sharpe; ties go to fewer trades. The choice is written into config/research/sepa_rot_choice.toml before Phase 2.
+- Phase 2 (out-of-sample, once): the chosen configuration only, start 2024-01-02, end 2026-11-13, oos_from = 2025-07-01, study sepa_rot_oos. No second Phase 2 run; if it is run again the report says so.
+- Disclosures: survivorship bias (current static nifty500 list), split-adjusted prices, dividends not credited, trial counts of both studies (sepa_rot_is and sepa_rot_oos), and that a few dozen round trips support no claim about future returns."""

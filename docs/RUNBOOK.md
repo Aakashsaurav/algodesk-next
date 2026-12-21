@@ -391,8 +391,9 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 
 ## Campaign commands and weekly routine (M8-4)
 - **Start a campaign (SERVER, after backtest evidence and `strategy promote --to paper`)**:
-  - `uv run algodesk campaign start config/campaigns/rotation_nifty50_c1.toml`
-  - Preflight verifies plan validity, strategy lifecycle is current `paper`, run file carries matching `[campaign].name`, state directory is empty, calendar lookahead (`campaign.calendar_lookahead_sessions`, warns if short), and daily bars exist for the screen group. Plan file is immutable afterwards (plan hash verified on every start/report).
+  - Preflight dry run (writes nothing): `uv run algodesk campaign start config/campaigns/rotation_nifty50_c1.toml --dry-run`
+  - Real start: `uv run algodesk campaign start config/campaigns/rotation_nifty50_c1.toml`
+  - Preflight verifies plan validity, strategy lifecycle is current `paper`, run file carries matching `[campaign].name`, state directory is empty, calendar lookahead (`campaign.calendar_lookahead_sessions`, warns if short), and cached daily bars for every member of the screen group using the same series resolution and cache-only reader as the screen adapter (up to the last completed session and >= screen warm-up count; failures list up to 5 symbols with series, bars found, last bar date, and the one fix command). Plan file is immutable afterwards (plan hash verified on every start/report).
 - **Daily status / pause / resume**:
   - `uv run algodesk campaign status [NAME]`
   - `uv run algodesk campaign pause NAME --reason "<why>"`
@@ -433,3 +434,14 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   - When a held instrument's actions are missing or stale at session start, `SessionRunner` applies the M8-2 `corp_action.hold_block` with reason `"actions unknown"`.
   - New **entries** on that held instrument are blocked; **exits** remain allowed; **non-held** instruments are unaffected.
   - Refresh/rsync actions before the next session to clear stale-action blocks.
+
+## SEPA rotation research: the commands in order (M8-10, ADR-139)
+- **Plan:** `config/research/sepa_plan.toml` (SHA-256 frozen; warm-up 274 sessions before `2024-01-02`, earliest bar `2022-11-24`).
+- **Caveats:** static `nifty500` list (survivorship), split-adjusted prices, dividends not credited, trial counts for `sepa_rot_is`/`sepa_rot_oos`, few dozen round trips prove nothing about future returns.
+- **Commands on Mac:**
+  1. Baseline: `bash scripts/check.sh > _workbench/check_own.log 2>&1; tail -2 _workbench/check_own.log`
+  2. Readiness (all six): `for r in 5 10 21; do for n in 5 10; do uv run algodesk backtest check sepa_is_r${r}_n${n} > _workbench/chk_${r}_${n}.log 2>&1; tail -4 _workbench/chk_${r}_${n}.log; done; done`
+  3. Phase 1 probe (262 total 500-symbol evals across all six): `uv run algodesk backtest run sepa_is_r5_n5 > _workbench/p1.log 2>&1; tail -6 _workbench/p1.log`, then run the other five the same way if timing is acceptable.
+  4. Results: `uv run algodesk results list --type backtest --study sepa_rot_is --limit 10 > _workbench/rl.log 2>&1; tail -12 _workbench/rl.log` and `uv run algodesk results show <run_id>`.
+  5. Select (>=20 IS round trips, highest IS Sharpe, ties to fewer trades) into the sepa_rot_choice TOML under `config/research/`.
+  6. Fill `config/runs/sepa_oos_template.toml` from that choice file and run Phase 2 **once** (`study = "sepa_rot_oos"`, `oos_from = "2025-07-01"`); disclose any re-run.

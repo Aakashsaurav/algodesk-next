@@ -1,0 +1,42 @@
+# config/runs/sepa_is_r21_n10.toml — Phase 1 in-sample SEPA rotation backtest (rebalance_every=21, top_n=10)
+# Pre-registered plan: config/research/sepa_plan.toml (study = "sepa_rot_is", NO oos_from).
+# Current static nifty500 list used (survivorship caveat; see ADR-139).
+
+allocated_capital = 1000000
+
+[run]
+name = "sepa_is_r21_n10"
+mode = "backtest"
+
+[backtest]
+start = "2024-01-02"
+end = "2025-06-30"
+fidelity = "bar"
+timeframe = "1d"
+study = "sepa_rot_is"
+
+[data_source]
+plugin = "upstox"
+
+[execution_venue]
+plugin = "sim"
+seed = 7
+
+[fees]
+schedule = "zerodha_nse"
+fallback = "earliest"
+
+[[calendars]]
+plugin = "exchange"
+exchange = "nse"
+
+[secrets]
+plugin = "keychain"
+
+[universe]
+group = "nifty500"
+
+[[strategies]]
+plugin = "screen_rotation"
+risk_profile = "swing"
+params = { screen = "sepa_trend_py", group = "nifty500", top_n = 10, weight_pct = 9.0, rebalance_every = 21, timeframe = "1d", product = "CNC" }
