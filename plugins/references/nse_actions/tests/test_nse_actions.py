@@ -7,7 +7,10 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
+
 from algodesk.api.conformance import kind_problems, reference_problems
+from algodesk.api.errors import DataError
 from algodesk.api.manifest import PluginManifest
 
 from ..parser import parse_nse_item
@@ -157,3 +160,204 @@ def test_parser_synthetic_cases() -> None:
     assert len(rec_merger) == 1
     assert rec_merger[0].type == "other"
     assert rec_merger[0].status == "manual_required"
+
+
+def _make_transport_plugin(tmp_path: Path, handler: object) -> NSEActionsReferencePlugin:
+    manifest = PluginManifest.model_validate(
+        {
+            "name": "nse_actions",
+            "kind": "reference",
+            "version": "0.1.0",
+            "api_version": 1,
+            "entry": "plugin:NSEActionsReferencePlugin",
+            "verified_on": "2026-11-03",
+            "sources": ["https://www.nseindia.com"],
+            "capabilities": {"corporate_actions": True},
+            "limits": {
+                "corporate_actions": {
+                    "requests_per_second": 1,
+                    "requests_per_minute": 30,
+                    "requests_per_30min": 600,
+                }
+            },
+        }
+    )
+    return NSEActionsReferencePlugin(
+        manifest=manifest,
+        _transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
+        _data_dir=tmp_path / "data",
+    )
+
+
+def test_redirect_301_to_json_ok(tmp_path: Path) -> None:
+    seen: list[str] = []
+    payload = [
+        {"symbol": "RELIANCE", "exDate": "28-Oct-2024", "subject": "Bonus 1:1"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/api/corporates-corporateActions":
+            return httpx.Response(
+                301,
+                headers={
+                    "Location": "https://www.nseindia.com/api/v2/corporates-corporateActions?symbol=RELIANCE"
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json; charset=utf-8"},
+            json=payload,
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    actions = plugin.corporate_actions("NSE:EQ:RELIANCE")
+    assert len(seen) == 2
+    assert len(actions) == 1
+    assert actions[0].type == "bonus"
+
+
+def test_redirect_301_same_site_subdomain_to_json_ok(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "www.nseindia.com":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://nseindia.com/api/corporates-corporateActions"},
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json=[],
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    assert list(plugin.corporate_actions("RELIANCE")) == []
+    assert len(seen) == 2
+
+
+def _assert_data_error(plugin: NSEActionsReferencePlugin, symbol: str) -> DataError:
+    try:
+        plugin.corporate_actions(symbol)
+    except DataError as exc:
+        return exc
+    raise AssertionError(f"Expected DataError for {symbol}")
+
+
+def test_redirect_301_to_html_error_names_target(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/corporates-corporateActions":
+            return httpx.Response(
+                301,
+                headers={
+                    "Location": (
+                        "https://www.nseindia.com/maintenance/page?token=SECRET123&cookie=abc"
+                    )
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text="<html>blocked</html>",
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "301" in msg
+    assert "www.nseindia.com/maintenance/page" in msg
+    assert "non-JSON" in msg
+    assert "SECRET123" not in msg
+    assert "token=" not in msg
+    assert "cookie=" not in msg
+
+
+def test_redirect_loop_error_names_target(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        hop = len(seen)
+        return httpx.Response(
+            301,
+            headers={
+                "Location": f"https://www.nseindia.com/api/hop-{hop}?tok=LOOPSECRET",
+            },
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "301" in msg
+    assert "redirect loop" in msg
+    assert "www.nseindia.com/api/hop-" in msg
+    assert "LOOPSECRET" not in msg
+    assert "tok=" not in msg
+    assert len(seen) == 4  # initial + 3 redirects max
+
+
+def test_redirect_to_other_host_refused(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            301,
+            headers={"Location": "https://evil.example/api?session=XYZ"},
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "301" in msg
+    assert "evil.example/api" in msg
+    assert "disallowed target" in msg
+    assert "XYZ" not in msg
+    assert "session=" not in msg
+    assert len(seen) == 1
+
+
+def test_redirect_to_http_downgrade_refused(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            301,
+            headers={"Location": "http://www.nseindia.com/api/corporates-corporateActions?k=v"},
+        )
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "301" in msg
+    assert "www.nseindia.com/api/corporates-corporateActions" in msg
+    assert "same-site https" in msg
+    assert "k=v" not in msg
+    assert len(seen) == 1
+
+
+def test_redirect_without_location_error(tmp_path: Path) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(301)
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "301" in msg
+    assert "no redirect target" in msg
+
+
+def test_redirect_to_non_200_names_target(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/corporates-corporateActions":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.nseindia.com/blocked?tok=999"},
+            )
+        return httpx.Response(403, text="Forbidden")
+
+    plugin = _make_transport_plugin(tmp_path, handler)
+    msg = _assert_data_error(plugin, "RELIANCE").what
+    assert "403" in msg
+    assert "302" in msg
+    assert "www.nseindia.com/blocked" in msg
+    assert "999" not in msg
+    assert "tok=" not in msg

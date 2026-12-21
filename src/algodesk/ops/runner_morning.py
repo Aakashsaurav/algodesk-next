@@ -165,6 +165,11 @@ def inspect_prior_runs_today(
         with reader_cm as reader:
             today_runs: list[dict[str, Any]] = []
             for row in reader.runs():
+                if (
+                    str(row.get("mode") or "") == "research"
+                    and str(row.get("config_hash") or "") == "maint"
+                ):
+                    continue
                 started = _parse_iso_utc(row.get("started_utc"))
                 if started is not None and started.astimezone(IST).date() == today_ist:
                     today_runs.append(row)
@@ -644,10 +649,50 @@ def _default_accumulate_1d(rt: Runtime, run_config: Any, group: str, secrets: An
     return not getattr(report, "failures", None)
 
 
-def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
-    """Refresh corporate actions for held instruments via NSE reference source (no OAuth)."""
+def _short_error_reason(exc: BaseException) -> str:
+    """Return a concise, single-line reason from an exception."""
+    raw = str(getattr(exc, "what", "") or exc)
+    one_line = " ".join(raw.splitlines()).strip() or type(exc).__name__
+    return one_line[:117] + "..." if len(one_line) > 120 else one_line
+
+
+def _record_morning_actions_failure(
+    rt: Runtime,
+    journal_db: Path,
+    run_name: str,
+    failures: list[tuple[str, str]],
+    now_utc: datetime,
+) -> None:
+    """Append a durable data.actions journal event for failed morning refreshes; never raises."""
+    try:
+        from algodesk.journal.writer import Journal, JournalSettings
+
+        p = getattr(rt, "params", None)
+        s = JournalSettings(
+            flush_interval_ms=int(p.get("journal.flush_interval_ms")) if p else 50,
+            max_buffer_events=int(p.get("journal.max_buffer_events")) if p else 1000,
+            backpressure_timeout_ms=int(p.get("journal.backpressure_timeout_ms")) if p else 5000,
+        )
+        payload: dict[str, Any] = {
+            "phase": "runner_morning",
+            "status": "refresh_failed",
+            "run_name": run_name,
+            "failed_count": len(failures),
+            "failures": [{"instrument": sym, "reason": reason} for sym, reason in failures],
+            "ts_utc": now_utc.isoformat(),
+        }
+        with Journal(journal_db, settings=s) as jnl:
+            jnl.start_run("research", "core", "maint", "morning_actions_refresh")
+            jnl.append("data.actions", payload, durable=True)
+            jnl.end_run("ok")
+    except Exception as exc:
+        logger.debug("Morning actions failure journal write skipped safely: %s", exc)
+
+
+def _refresh_held_actions_per_symbol(rt: Runtime, held_symbols: list[str]) -> list[tuple[str, str]]:
+    """Refresh corporate actions per held instrument; return list of (instrument, short_reason)."""
     if not held_symbols:
-        return True
+        return []
     from algodesk.data.actions_store import ActionsStore, CorporateActionsManager
     from algodesk.data.manifest import DataManifest
 
@@ -657,6 +702,7 @@ def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
     if not m_db.exists() and (rt.paths.data / "manifest.db").exists():
         m_db = rt.paths.data / "manifest.db"
     manifest = DataManifest(m_db) if m_db.exists() else None
+    failures: list[tuple[str, str]] = []
     try:
         act_sources: dict[str, Any] = {"nse": nse_plugin}
         mgr = CorporateActionsManager(
@@ -665,11 +711,59 @@ def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
             params=rt.params,
             groups_dir=rt.root / "config" / "groups",
         )
-        mgr.refresh(",".join(held_symbols), source="nse")
-        return True
+        for sym in held_symbols:
+            try:
+                mgr.refresh(sym, source="nse")
+            except Exception as exc:
+                failures.append((sym, _short_error_reason(exc)))
+        return failures
     finally:
         if manifest is not None:
             manifest.close()
+
+
+def _default_actions_refresh(rt: Runtime, held_symbols: list[str]) -> bool:
+    """Refresh corporate actions for held instruments via NSE reference source (no OAuth)."""
+    return not _refresh_held_actions_per_symbol(rt, held_symbols)
+
+
+def _run_morning_actions_step(
+    rt: Runtime,
+    resolved_run: str,
+    camp_held: list[str],
+    actions_refresh_fn: Callable[[list[str]], bool] | None,
+    journal_db: Path,
+    now_utc: datetime,
+    alert_fn: Callable[[str, str, str], None],
+) -> None:
+    """Refresh held actions per instrument; alert once and journal on failures without blocking."""
+    failures: list[tuple[str, str]] = []
+    if actions_refresh_fn is not None:
+        try:
+            ok = actions_refresh_fn(camp_held)
+            if ok is False:
+                failures = [(sym, "refresh returned false") for sym in camp_held]
+        except Exception as exc:
+            reason = _short_error_reason(exc)
+            failures = [(sym, reason) for sym in camp_held]
+    else:
+        try:
+            failures = _refresh_held_actions_per_symbol(rt, camp_held)
+        except Exception as exc:
+            reason = _short_error_reason(exc)
+            failures = [(sym, reason) for sym in camp_held]
+
+    if not failures:
+        return
+    summary = "; ".join(f"{sym}: {reason}" for sym, reason in failures)
+    msg = (
+        f"'{resolved_run}': {len(failures)} held instrument(s) could not refresh "
+        f"corporate actions ({summary}). Held instruments with stale or missing actions "
+        "stay hold-blocked for entries (exits allowed)."
+    )
+    logger.warning("Morning actions refresh failed safely: %s", msg)
+    _record_morning_actions_failure(rt, journal_db, resolved_run, failures, now_utc)
+    alert_fn("Morning actions refresh failed", msg, "WARNING")
 
 
 def _handle_morning_calendar_edge(
@@ -1088,13 +1182,15 @@ def run_morning(
 
             if camp_cfg is not None and camp_held and not camp_actions_done:
                 camp_actions_done = True
-                try:
-                    if actions_refresh_fn is not None:
-                        actions_refresh_fn(camp_held)
-                    else:
-                        _default_actions_refresh(rt, camp_held)
-                except Exception as exc:
-                    logger.warning("Morning actions refresh failed safely: %s", exc)
+                _run_morning_actions_step(
+                    rt=rt,
+                    resolved_run=resolved_run,
+                    camp_held=camp_held,
+                    actions_refresh_fn=actions_refresh_fn,
+                    journal_db=Path(resolved_journal_db),
+                    now_utc=cur_utc,
+                    alert_fn=_alert,
+                )
 
             new_count = restarts_used + 1
             write_restart_count(restarts_path, today_ist, new_count)

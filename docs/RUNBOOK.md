@@ -408,3 +408,28 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
 - **Promote to `live_candidate`**:
   - `uv run algodesk strategy promote screen_rotation --to live_candidate --campaign rotation_nifty50_c1 --note "<reason>"`
   - Requires matching `--final` report plan hash and all passing criteria (or `--accept-campaign-failures "<reason>"`). Never implies live permission (M9 gates).
+
+## Corporate actions on the server (M8-8)
+- **Why:** Some server IPs receive HTTP redirects or non-JSON blocks from NSE. A failed morning refresh never blocks `runner morning` or the session: failures are caught per instrument, reported in one Telegram alert per morning, and journaled under data.actions (`phase="runner_morning"`, `status="refresh_failed"`).
+- **Weekly Mac refresh and rsync to server** (outside live sessions):
+  1. On **Mac**, refresh actions for the campaign universe (or specific symbols):
+     ```bash
+     source scripts/env.sh && uv run algodesk data actions refresh @nifty50 --source nse
+     ```
+  2. Verify freshness locally:
+     ```bash
+     source scripts/env.sh && uv run algodesk data actions check @nifty50
+     ```
+  3. Sync `data/actions/` to the server (replace `<user>@<server>` and `<repo>` with your runner target):
+     ```bash
+     rsync -avz --delete data/actions/ <user>@<server>:<repo>/data/actions/
+     ```
+- **Check freshness on the server**:
+  ```bash
+  bash scripts/runner_exec.sh data actions check @nifty50
+  ```
+  Actions are considered stale when missing or older than `data.actions_ttl_hours` (default `24` hours).
+- **What the hold-block means**:
+  - When a held instrument's actions are missing or stale at session start, `SessionRunner` applies the M8-2 `corp_action.hold_block` with reason `"actions unknown"`.
+  - New **entries** on that held instrument are blocked; **exits** remain allowed; **non-held** instruments are unaffected.
+  - Refresh/rsync actions before the next session to clear stale-action blocks.
