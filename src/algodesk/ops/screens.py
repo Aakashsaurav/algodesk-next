@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import array
+import bisect
 import hashlib
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -12,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from algodesk.api.errors import ConfigError, NotSupported, SafetyViolation
 from algodesk.api.kinds import Mode, PluginKind
-from algodesk.api.market import InstrumentId, SeriesKey
+from algodesk.api.market import Bar, InstrumentId, SeriesKey
 from algodesk.api.protocols import Calendar, Clock, DataSource, ScreenSelection, ScreenService
 from algodesk.api.screens import (
     IndicatorResolver,
@@ -34,6 +37,143 @@ from algodesk.screens.runner import ScreenRunner
 logger = logging.getLogger("algodesk.ops.screens")
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _dt_to_us(dt: datetime) -> int:
+    utc = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    delta = utc - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _us_to_dt(us: int) -> datetime:
+    return _EPOCH_UTC + timedelta(microseconds=us)
+
+
+@dataclass(slots=True)
+class _BarSeriesCacheEntry:
+    """Compact columnar in-memory bar cache entry (~61 bytes/bar)."""
+
+    instrument: InstrumentId
+    timeframe: str
+    covered_start: datetime
+    covered_end: datetime
+    start_us: array.array[int]
+    end_us: array.array[int]
+    day_ord: array.array[int]
+    opens: array.array[float]
+    highs: array.array[float]
+    lows: array.array[float]
+    closes: array.array[float]
+    volumes: array.array[int]
+    flags: array.array[int]
+    gaps: tuple[Any, ...]
+    provenance: dict[str, Any]
+
+    @classmethod
+    def from_bars(
+        cls,
+        *,
+        instrument: InstrumentId,
+        timeframe: str,
+        covered_start: datetime,
+        covered_end: datetime,
+        bars: tuple[Bar, ...],
+        gaps: tuple[Any, ...],
+        provenance: dict[str, Any],
+        exch_tz: ZoneInfo,
+    ) -> _BarSeriesCacheEntry:
+        start_us = array.array("q")
+        end_us = array.array("q")
+        day_ord = array.array("I")
+        opens = array.array("d")
+        highs = array.array("d")
+        lows = array.array("d")
+        closes = array.array("d")
+        volumes = array.array("q")
+        flags = array.array("B")
+        for b in bars:
+            start_us.append(_dt_to_us(b.start_ts))
+            end_us.append(_dt_to_us(b.end_ts))
+            s_utc = (
+                b.start_ts.astimezone(UTC)
+                if b.start_ts.tzinfo is not None
+                else b.start_ts.replace(tzinfo=UTC)
+            )
+            day_ord.append(s_utc.astimezone(exch_tz).date().toordinal())
+            opens.append(float(b.open))
+            highs.append(float(b.high))
+            lows.append(float(b.low))
+            closes.append(float(b.close))
+            volumes.append(int(b.volume))
+            flags.append((1 if b.complete else 0) | (2 if b.synthetic else 0))
+        return cls(
+            instrument=instrument,
+            timeframe=timeframe,
+            covered_start=covered_start,
+            covered_end=covered_end,
+            start_us=start_us,
+            end_us=end_us,
+            day_ord=day_ord,
+            opens=opens,
+            highs=highs,
+            lows=lows,
+            closes=closes,
+            volumes=volumes,
+            flags=flags,
+            gaps=gaps,
+            provenance=dict(provenance),
+        )
+
+    def slice_bars(
+        self,
+        start: datetime,
+        end: datetime,
+        exch_tz: ZoneInfo,
+    ) -> tuple[Bar, ...]:
+        if not self.start_us:
+            return ()
+        if self.timeframe == "1d":
+            lo = start.astimezone(exch_tz).date().toordinal()
+            hi = end.astimezone(exch_tz).date().toordinal()
+            i = bisect.bisect_left(self.day_ord, lo)
+            j = bisect.bisect_right(self.day_ord, hi)
+        else:
+            lo = _dt_to_us(start)
+            hi = _dt_to_us(end)
+            i = bisect.bisect_left(self.start_us, lo)
+            j = bisect.bisect_right(self.start_us, hi)
+        if i >= j:
+            return ()
+        inst = self.instrument
+        tf = self.timeframe
+        s_us = self.start_us
+        e_us = self.end_us
+        op = self.opens
+        hi_a = self.highs
+        lo_a = self.lows
+        cl = self.closes
+        vol = self.volumes
+        fl = self.flags
+        create = Bar.create_unchecked
+        return tuple(
+            create(
+                inst,
+                tf,
+                _us_to_dt(s_us[k]),
+                _us_to_dt(e_us[k]),
+                op[k],
+                hi_a[k],
+                lo_a[k],
+                cl[k],
+                vol[k],
+                bool(fl[k] & 1),
+                bool(fl[k] & 2),
+            )
+            for k in range(i, j)
+        )
+
+
 class DataServiceScreenAdapter(ScreenDataReader):
     """Adapts DataService to the foundation ScreenDataReader protocol."""
 
@@ -41,11 +181,20 @@ class DataServiceScreenAdapter(ScreenDataReader):
         self,
         data_service: DataService,
         default_source: str | None = None,
+        cache_bars: bool = False,
+        cache_start: datetime | None = None,
+        cache_end: datetime | None = None,
     ) -> None:
         self._ds = data_service
         self._default_source: str = str(
             default_source or getattr(data_service, "_default_source", "upstox") or "upstox"
         )
+        self._cache_bars = bool(cache_bars)
+        self._cache_start = cache_start
+        self._cache_end = cache_end
+        self._series_cache: dict[tuple[str, str, str, str, bool], _BarSeriesCacheEntry] = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
 
     # Map logical adjust basis to SeriesKey.adjustment values (only "raw"/"adjusted" allowed).
     # For Indian markets (Upstox, Bhavcopy), candles in "splits" basis are stored in "raw".
@@ -56,6 +205,115 @@ class DataServiceScreenAdapter(ScreenDataReader):
         "raw": "raw",
         "adjusted": "adjusted",
     }
+
+    def _resolve_fetch_bounds(
+        self,
+        start: datetime,
+        end: datetime,
+        key: SeriesKey,
+        entry: _BarSeriesCacheEntry | None,
+        manifest: Any,
+        target_ds_id: str,
+        raw_id: str,
+        exch_tz: ZoneInfo,
+    ) -> tuple[datetime, datetime]:
+        fetch_start = start
+        fetch_end = end
+        if self._cache_start is not None and self._cache_start < fetch_start:
+            fetch_start = self._cache_start
+        if self._cache_end is not None and self._cache_end > fetch_end:
+            fetch_end = self._cache_end
+        if (
+            self._cache_bars
+            and key.timeframe == "1d"
+            and self._cache_end is None
+            and manifest is not None
+            and entry is None
+        ):
+            recs = manifest.get_coverage_days(target_ds_id)
+            if not recs and key.adjustment != "raw":
+                recs = manifest.get_coverage_days(raw_id)
+            if recs:
+                first_d = date.fromisoformat(str(recs[0].day))
+                last_d = date.fromisoformat(str(recs[-1].day))
+                cov_s = datetime.combine(first_d, time(0, 0), tzinfo=exch_tz).astimezone(UTC)
+                cov_e = datetime.combine(last_d, time(23, 59, 59), tzinfo=exch_tz).astimezone(UTC)
+                if cov_s < fetch_start:
+                    fetch_start = cov_s
+                if cov_e > fetch_end:
+                    fetch_end = cov_e
+        if entry is not None:
+            if entry.covered_start < fetch_start:
+                fetch_start = entry.covered_start
+            if entry.covered_end > fetch_end:
+                fetch_end = entry.covered_end
+        return fetch_start, fetch_end
+
+    def _fetch_or_slice(
+        self,
+        *,
+        inst_id: InstrumentId,
+        key: SeriesKey,
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        download: str,
+        adjust: str,
+        accept_unverified: bool,
+        manifest: Any,
+        target_ds_id: str,
+        raw_id: str,
+        exch_tz: ZoneInfo,
+    ) -> tuple[tuple[Bar, ...], tuple[Any, ...], dict[str, Any]]:
+        if not self._cache_bars:
+            slice_res = self._ds.get(
+                series=key,
+                start=start,
+                end=end,
+                download=download,
+                adjust=adjust if adjust in ("none", "splits", "total") else "splits",
+                fill_only=False,
+                source=self._default_source,
+                accept_unverified=accept_unverified,
+                cache_only=True,
+                columns=("start_ts", "end_ts", "open", "high", "low", "close", "volume"),
+            )
+            return slice_res.bars, slice_res.gaps, slice_res.provenance_info
+
+        cache_key = (str(inst_id), timeframe, adjust, self._default_source, accept_unverified)
+        entry = self._series_cache.get(cache_key)
+        if entry is not None and start >= entry.covered_start and end <= entry.covered_end:
+            self.cache_hits += 1
+            return entry.slice_bars(start, end, exch_tz), entry.gaps, dict(entry.provenance)
+
+        self.cache_misses += 1
+        fetch_start, fetch_end = self._resolve_fetch_bounds(
+            start, end, key, entry, manifest, target_ds_id, raw_id, exch_tz
+        )
+        slice_res = self._ds.get(
+            series=key,
+            start=fetch_start,
+            end=fetch_end,
+            download=download,
+            adjust=adjust if adjust in ("none", "splits", "total") else "splits",
+            fill_only=False,
+            source=self._default_source,
+            accept_unverified=accept_unverified,
+            cache_only=True,
+            columns=("start_ts", "end_ts", "open", "high", "low", "close", "volume"),
+        )
+        entry = _BarSeriesCacheEntry.from_bars(
+            instrument=inst_id,
+            timeframe=timeframe,
+            covered_start=fetch_start,
+            covered_end=fetch_end,
+            bars=slice_res.bars,
+            gaps=slice_res.gaps,
+            provenance=slice_res.provenance_info,
+            exch_tz=exch_tz,
+        )
+        self._series_cache[cache_key] = entry
+        return entry.slice_bars(start, end, exch_tz), entry.gaps, dict(entry.provenance)
 
     def get_bars(
         self,
@@ -77,25 +335,36 @@ class DataServiceScreenAdapter(ScreenDataReader):
             adjustment=download,
             source=self._default_source,
         )
+        sym_str = str(instrument).split(":")[-1]
+        store = getattr(self._ds, "_store", None)
+        manifest = getattr(store, "manifest", None) if store else None
+        target_ds_id = (
+            store.dataset_id(key)
+            if store
+            else f"bars:{key.source}:{key.timeframe}:{key.instrument}:{key.adjustment}"
+        )
+        raw_id = f"bars:{key.source}:{key.timeframe}:{key.instrument}:raw"
+        exch_tz = getattr(self._ds, "_exchange_tz", ZoneInfo("Asia/Kolkata"))
 
         try:
-            slice_res = self._ds.get(
-                series=key,
+            bars, gaps, provenance_info = self._fetch_or_slice(
+                inst_id=inst_id,
+                key=key,
+                timeframe=timeframe,
                 start=start,
                 end=end,
                 download=download,
-                adjust=adjust if adjust in ("none", "splits", "total") else "splits",
-                fill_only=False,
-                source=self._default_source,
+                adjust=adjust,
                 accept_unverified=accept_unverified,
-                cache_only=True,
-                columns=("start_ts", "end_ts", "open", "high", "low", "close", "volume"),
+                manifest=manifest,
+                target_ds_id=target_ds_id,
+                raw_id=raw_id,
+                exch_tz=exch_tz,
             )
         except NotSupported as exc:
             return ScreenRefusal(reason=SkipReason.ADJUSTMENT_REFUSED, detail=str(exc))
         except Exception as exc:
             msg = str(exc).lower()
-            sym_str = str(instrument).split(":")[-1]
             if "gap" in msg or "calendar" in msg:
                 detail = (
                     f"Calendar gap for {sym_str}: {exc}. "
@@ -121,17 +390,7 @@ class DataServiceScreenAdapter(ScreenDataReader):
             )
             return ScreenRefusal(reason=SkipReason.NO_DATA, detail=detail)
 
-        sym_str = str(instrument).split(":")[-1]
-        store = getattr(self._ds, "_store", None)
-        manifest = getattr(store, "manifest", None) if store else None
-        target_ds_id = (
-            store.dataset_id(key)
-            if store
-            else f"bars:{key.source}:{key.timeframe}:{key.instrument}:{key.adjustment}"
-        )
-        raw_id = f"bars:{key.source}:{key.timeframe}:{key.instrument}:raw"
-
-        if not slice_res.bars:
+        if not bars:
             has_cov = False
             if manifest is not None:
                 recs = manifest.get_coverage_days(
@@ -166,25 +425,19 @@ class DataServiceScreenAdapter(ScreenDataReader):
             )
 
         # Check for gaps within the needed window
-        exch_tz = getattr(self._ds, "_exchange_tz", ZoneInfo("Asia/Kolkata"))
         bar_days = {
             (
                 b.start_ts.astimezone(exch_tz).date()
                 if b.start_ts.tzinfo
                 else b.start_ts.replace(tzinfo=UTC).astimezone(exch_tz).date()
             )
-            for b in slice_res.bars
+            for b in bars
         }
-        earliest_bar_date = slice_res.bars[0].start_ts.date()
+        earliest_bar_date = bars[0].start_ts.date()
         end_date = end.date()
         start_date = start.date()
         as_of_date = end.astimezone(exch_tz).date()
-        window_gaps = [
-            g for g in slice_res.gaps if max(start_date, earliest_bar_date) <= g.day <= end_date
-        ]
-
-        store = getattr(self._ds, "_store", None)
-        manifest = getattr(store, "manifest", None) if store else None
+        window_gaps = [g for g in gaps if max(start_date, earliest_bar_date) <= g.day <= end_date]
 
         # If coverage says covered for a day (e.g. as_of or window gap) but no bar exists:
         if manifest is not None:
@@ -238,8 +491,8 @@ class DataServiceScreenAdapter(ScreenDataReader):
             )
 
         return ScreenBars(
-            bars=slice_res.bars,
-            provenance=slice_res.provenance_info,
+            bars=bars,
+            provenance=provenance_info,
         )
 
 
@@ -337,6 +590,7 @@ def build_screen_runner(
     data_service: DataService | None = None,
     calendar: Any = None,
     max_skipped_pct: float | None = None,
+    cache_bars: bool = False,
 ) -> ScreenRunner:
     """Build a fully wired ScreenRunner injecting adapted protocols."""
     cal = calendar
@@ -351,7 +605,7 @@ def build_screen_runner(
     cal = CachedCalendar.wrap(cal)
 
     ds = data_service or build_data_service(runtime, calendar=cal)
-    data_adapter = DataServiceScreenAdapter(ds)
+    data_adapter = DataServiceScreenAdapter(ds, cache_bars=cache_bars)
     indicator_resolver = PluginIndicatorResolver(runtime.plugins)
 
     manifest = getattr(getattr(ds, "_store", None), "manifest", None)

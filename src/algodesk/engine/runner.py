@@ -1577,6 +1577,7 @@ class SessionRunner:
                 self.runtime,
                 data_service=self._data_service,
                 calendar=cal,
+                cache_bars=(self.mode == Mode.BACKTEST),
             )
 
             def _held_syms() -> set[str]:
