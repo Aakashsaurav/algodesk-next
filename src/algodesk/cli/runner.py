@@ -485,12 +485,30 @@ def runner_morning_cmd(
         asyncio.run(sr.run())
         return 0
 
+    def _resolve_universe(rt_obj: object, name: str) -> list[str]:
+        eff = build_effective(rt_obj.root, run_name=name, profile=rt_obj.effective.profile)  # type: ignore[attr-defined]
+        sec_prov = _resolve_secrets_provider(rt_obj, run=name)
+        prep_runner = SessionRunner(
+            rt_obj,  # type: ignore[arg-type]
+            run_config=eff.run,
+            observe=False,
+            dry_run=True,
+            secrets=sec_prov,
+            quiet=True,
+        )
+        return [str(k) for k in prep_runner._resolve_universe().keys()]
+
     with _open_rt(ctx, ensure=not dry_run) as rt:
+        target_run = run
+        if target_run is None:
+            raw_def = rt.params.get("runner.default_run") if rt.params is not None else None
+            target_run = str(raw_def or "demo_shadow")
         res = run_morning(
             rt,
             run_name=run,
             dry_run=dry_run,
             run_fn=lambda name: _run_session(rt, name),
+            resolve_universe_fn=lambda: _resolve_universe(rt, target_run),
             echo_fn=typer.echo,
         )
     if res.exit_code != 0:

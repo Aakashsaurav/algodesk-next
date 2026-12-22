@@ -401,12 +401,29 @@ def check_run_readiness(
     return True, "ready"
 
 
+def _calendar_ref_config(cal_ref: Any) -> dict[str, Any]:
+    """Extract config dict from a PluginRef, including extra TOML fields like exchange."""
+    raw_cfg = getattr(cal_ref, "config", None)
+    if isinstance(raw_cfg, dict) and raw_cfg:
+        return dict(raw_cfg)
+    if hasattr(cal_ref, "model_dump"):
+        dumped = cal_ref.model_dump(exclude={"plugin"})
+        if isinstance(dumped, dict):
+            return {k: v for k, v in dumped.items() if v is not None}
+    extra = getattr(cal_ref, "model_extra", None)
+    if isinstance(extra, dict):
+        return {k: v for k, v in extra.items() if v is not None}
+    return {}
+
+
 def collect_sessions_for_date(rt: Runtime, run_config: Any, d: date) -> list[dict[str, str]]:
-    """Query calendar plugins for today's tradable sessions across the run's universe."""
+    """Query calendar plugins for today's tradable sessions from the run's [[calendars]]."""
     cals: dict[str, Any] = {}
     p_ctx = build_context(Mode.RESEARCH, run_id="runner_morning_cal", params=rt.params)
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
     for cal_ref in getattr(run_config, "calendars", []) or []:
-        cfg = dict(getattr(cal_ref, "config", {}) or {})
+        cfg = _calendar_ref_config(cal_ref)
         exch = str(cfg.get("exchange", "")).upper()
         try:
             inst = rt.plugins.create(PluginKind.CALENDAR, cal_ref.plugin, config=cfg, ctx=p_ctx)
@@ -414,19 +431,26 @@ def collect_sessions_for_date(rt: Runtime, run_config: Any, d: date) -> list[dic
                 cals[exch] = inst
         except Exception as exc:
             logger.debug("Could not create calendar %s: %s", cal_ref.plugin, exc)
-
-    pairs: list[tuple[str, str]] = []
-    seen_pairs: set[tuple[str, str]] = set()
-    universe = getattr(run_config, "universe", None)
-    for sym in getattr(universe, "symbols", []) or []:
-        try:
-            parts = parse_id(sym)
-            pair = (parts.exchange.upper(), parts.segment.lower())
-            if pair not in seen_pairs:
-                seen_pairs.add(pair)
-                pairs.append(pair)
-        except Exception:
+        if not exch:
             continue
+        raw_seg = str(cfg.get("segment") or "").lower()
+        seg = raw_seg or ("com" if exch == "MCX" else ("eq" if exch == "NSE" else ""))
+        pair = (exch, seg)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            pairs.append(pair)
+
+    if not pairs:
+        universe = getattr(run_config, "universe", None)
+        for sym in getattr(universe, "symbols", []) or []:
+            try:
+                parts = parse_id(sym)
+                pair = (parts.exchange.upper(), parts.segment.lower())
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    pairs.append(pair)
+            except Exception:
+                continue
 
     for exch, _seg in pairs:
         if exch not in cals:
@@ -656,6 +680,46 @@ def _short_error_reason(exc: BaseException) -> str:
     return one_line[:117] + "..." if len(one_line) > 120 else one_line
 
 
+def _has_screen_or_campaign(run_config: Any) -> bool:
+    """Return True if run_config has a [campaign] section or a [universe] screen."""
+    if getattr(run_config, "campaign", None) is not None:
+        return True
+    return bool(getattr(getattr(run_config, "universe", None), "screen", None))
+
+
+def _record_universe_empty_event(
+    rt: Runtime,
+    journal_db: Path,
+    run_name: str,
+    reason: str,
+    now_utc: datetime,
+) -> None:
+    """Append a durable universe.frozen event for an empty morning universe; never raises."""
+    try:
+        from algodesk.journal.writer import Journal, JournalSettings
+
+        p = getattr(rt, "params", None)
+        s = JournalSettings(
+            flush_interval_ms=int(p.get("journal.flush_interval_ms")) if p else 50,
+            max_buffer_events=int(p.get("journal.max_buffer_events")) if p else 1000,
+            backpressure_timeout_ms=int(p.get("journal.backpressure_timeout_ms")) if p else 5000,
+        )
+        payload: dict[str, Any] = {
+            "phase": "runner_morning",
+            "status": "universe_empty",
+            "run_name": run_name,
+            "count": 0,
+            "reason": reason,
+            "ts_utc": now_utc.isoformat(),
+        }
+        with Journal(journal_db, settings=s) as jnl:
+            jnl.start_run("research", "core", "maint", "morning_universe_empty")
+            jnl.append("universe.frozen", payload, durable=True)
+            jnl.end_run("fail")
+    except Exception as exc:
+        logger.debug("Morning empty-universe journal write skipped safely: %s", exc)
+
+
 def _record_morning_actions_failure(
     rt: Runtime,
     journal_db: Path,
@@ -881,6 +945,7 @@ def run_morning(
     zerodha_login_fn: Callable[[float], int] | None = None,
     accumulate_fn: Callable[[str], bool] | None = None,
     actions_refresh_fn: Callable[[list[str]], bool] | None = None,
+    resolve_universe_fn: Callable[[], list[str]] | None = None,
     journal_db: Path | None = None,
     echo_fn: Callable[[str], None] = print,
 ) -> MorningResult:
@@ -1077,8 +1142,8 @@ def run_morning(
     zerodha_login_attempted = False
 
     camp_cfg = getattr(eff.run, "campaign", None)
+    needs_screen_prep = _has_screen_or_campaign(eff.run)
     camp_group: str | None = None
-    camp_is_rebalance = False
     camp_held: list[str] = []
     camp_accum_done = False
     camp_actions_done = False
@@ -1098,7 +1163,9 @@ def run_morning(
         if paused_res is not None:
             return paused_res
         camp_group, reb_every = _resolve_campaign_screen_group(rt, eff.run)
-        camp_is_rebalance, camp_held = _peek_campaign_state(rt, camp_cfg.name, reb_every)
+        _is_rebalance, camp_held = _peek_campaign_state(rt, camp_cfg.name, reb_every)
+    elif needs_screen_prep:
+        camp_group, _reb_every = _resolve_campaign_screen_group(rt, eff.run)
 
     while True:
         cur_utc = now_fn()
@@ -1123,7 +1190,7 @@ def run_morning(
                     message=msg,
                 )
 
-            if camp_cfg is not None and camp_is_rebalance and camp_group and not camp_accum_done:
+            if needs_screen_prep and camp_group and not camp_accum_done:
                 accum_ok = False
                 accum_err = ""
                 try:
@@ -1179,6 +1246,35 @@ def run_morning(
                             last_alert_utc = cur_utc
                     sleep_fn(float(poll_seconds))
                     continue
+
+            if needs_screen_prep and resolve_universe_fn is not None:
+                resolved_symbols: list[str] = []
+                resolve_err = ""
+                try:
+                    resolved_symbols = resolve_universe_fn()
+                except Exception as exc:
+                    resolve_err = _short_error_reason(exc)
+                if not resolved_symbols:
+                    new_count = restarts_used + 1
+                    write_restart_count(restarts_path, today_ist, new_count)
+                    base_msg = "universe empty: screen returned no symbols or bars are stale"
+                    detail_msg = f"{base_msg} ({resolve_err})" if resolve_err else base_msg
+                    _record_universe_empty_event(
+                        rt, Path(resolved_journal_db), resolved_run, detail_msg, cur_utc
+                    )
+                    _alert("Runner universe empty", detail_msg, "CRITICAL")
+                    echo_fn(detail_msg)
+                    return MorningResult(
+                        status="universe_empty",
+                        run_name=resolved_run,
+                        sessions_today=sessions_today,
+                        ready=True,
+                        restarts_used=new_count,
+                        max_restarts=max_restarts,
+                        alerts_sent=alerts_sent,
+                        exit_code=1,
+                        message=detail_msg,
+                    )
 
             if camp_cfg is not None and camp_held and not camp_actions_done:
                 camp_actions_done = True

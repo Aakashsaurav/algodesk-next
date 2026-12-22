@@ -801,10 +801,12 @@ def test_morning_non_campaign_never_calls_accumulate_or_actions(tmp_path: Path) 
             run_fn=lambda _r: 0,
             accumulate_fn=lambda g: accum_calls.append(g) or True,
             actions_refresh_fn=lambda h: act_calls.append(h) or True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"
-        assert accum_calls == []
+        # M8-11 / ADR-140: screen-universe runs accumulate 1d bars even without [campaign]
+        assert accum_calls == ["nifty50"]
         assert act_calls == []
 
 
@@ -824,6 +826,7 @@ def test_morning_campaign_day1_runs_accumulate_1d(tmp_path: Path) -> None:
             run_fn=lambda _r: 0,
             accumulate_fn=lambda g: accum_calls.append(g) or True,
             actions_refresh_fn=lambda _h: True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"
@@ -859,10 +862,12 @@ def test_morning_campaign_non_rebalance_day_skips_accumulate(tmp_path: Path) -> 
             run_fn=lambda _r: 0,
             accumulate_fn=lambda g: accum_calls.append(g) or True,
             actions_refresh_fn=lambda h: act_calls.append(h) or True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"
-        assert accum_calls == []
+        # M8-11 / ADR-140: screen-universe runs accumulate 1d bars on every open day
+        assert accum_calls == ["nifty50"]
         assert act_calls == [["NSE:EQ:LT"]]
 
 
@@ -894,6 +899,7 @@ def test_morning_campaign_rebalance_day_runs_accumulate(tmp_path: Path) -> None:
             run_fn=lambda _r: 0,
             accumulate_fn=lambda g: accum_calls.append(g) or True,
             actions_refresh_fn=lambda _h: True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"
@@ -928,6 +934,7 @@ def test_morning_campaign_deferred_rebalance_runs_accumulate(tmp_path: Path) -> 
             run_fn=lambda _r: 0,
             accumulate_fn=lambda g: accum_calls.append(g) or True,
             actions_refresh_fn=lambda _h: True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert accum_calls == ["nifty50"]
@@ -959,6 +966,7 @@ def test_morning_campaign_accumulate_retries_and_succeeds(tmp_path: Path) -> Non
             run_fn=lambda _r: 0,
             accumulate_fn=_accum,
             actions_refresh_fn=lambda _h: True,
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"
@@ -1021,6 +1029,7 @@ def test_morning_campaign_actions_refresh_failure_is_non_fatal(tmp_path: Path) -
             run_fn=lambda _r: 0,
             accumulate_fn=lambda _g: True,
             actions_refresh_fn=lambda _h: (_ for _ in ()).throw(RuntimeError("network down")),
+            resolve_universe_fn=lambda: ["NSE:EQ:LT"],
             echo_fn=lambda _m: None,
         )
         assert res.status == "started"

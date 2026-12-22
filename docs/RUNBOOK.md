@@ -445,3 +445,6 @@ Non-interactive `ssh` shells do not load `~/.bashrc`, so `uv` under `~/.local/bi
   4. Results: `uv run algodesk results list --type backtest --study sepa_rot_is --limit 10 > _workbench/rl.log 2>&1; tail -12 _workbench/rl.log` and `uv run algodesk results show <run_id>`.
   5. Select (>=20 IS round trips, highest IS Sharpe, ties to fewer trades) into the sepa_rot_choice TOML under `config/research/`.
   6. Fill `config/runs/sepa_oos_template.toml` from that choice file and run Phase 2 **once** (`study = "sepa_rot_oos"`, `oos_from = "2025-07-01"`); disclose any re-run.
+
+## Runner morning for screen-universe runs (M8-11, ADR-140)
+Open/closed uses `[[calendars]]` only (weekends/holidays exit `0`, `market closed today`). For `[campaign]` or `[universe] screen` runs on open days, `1d` accumulate runs before universe resolution (retries until `runner.latest_start`); empty universe increments restart counter, writes `universe.frozen` (`maint`), sends one Telegram `CRITICAL` alert, exits `1`. Check: `bash scripts/runner_exec.sh runner morning --dry-run > ~/morning.log 2>&1; tail -12 ~/morning.log`.
