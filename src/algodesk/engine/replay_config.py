@@ -13,6 +13,7 @@ from algodesk.api.errors import ConfigError
 from algodesk.api.kinds import Mode
 from algodesk.config.models import (
     BacktestConfig,
+    CampaignConfig,
     DeploymentConfig,
     FeesConfig,
     PluginRef,
@@ -40,6 +41,7 @@ _TOP_FIELDS = (
     "strategies",
     "notifiers",
     "shadow",
+    "campaign",
 )
 
 
@@ -102,6 +104,7 @@ def parse_recorded_config(text: str) -> RunConfig:
         "RunMeta": RunMeta,
         "BacktestConfig": BacktestConfig,
         "ShadowConfig": ShadowConfig,
+        "CampaignConfig": CampaignConfig,
         "PluginRef": PluginRef,
         "FeesConfig": FeesConfig,
         "DeploymentConfig": DeploymentConfig,

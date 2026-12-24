@@ -35,11 +35,7 @@ def _resolve_missing_allowance(eff_run: Any, rt: Any) -> float:
     return 10.0
 
 
-def _print_readiness_report(
-    report: Any,
-    allowed_missing: float,
-    verbose: bool = False,
-) -> None:
+def _print_readiness_report(report: Any, allowed_missing: float) -> None:
     """Print tabular formatted readiness report and remediation commands."""
     typer.echo(
         f"=== Backtest Readiness Check: {report.start.isoformat()} to {report.end.isoformat()} ==="
@@ -48,10 +44,7 @@ def _print_readiness_report(
     rows = []
     for sym in report.members:
         sr = report.symbol_reports.get(sym)
-        is_ok = sr is None or sr.is_ready
-        if is_ok and not verbose:
-            continue
-        if is_ok:
+        if sr is None or sr.is_ready:
             st = "OK"
             f_d = sr.first_stored_day.isoformat() if sr and sr.first_stored_day else "N/A"
             l_d = sr.last_stored_day.isoformat() if sr and sr.last_stored_day else "N/A"
@@ -65,10 +58,7 @@ def _print_readiness_report(
             prob = sr.primary_skip_reason or (sr.problems[0] if sr.problems else "data_problem")
         rows.append([sym, st, f_d, l_d, m_cnt, prob])
 
-    if rows:
-        typer.echo(format_table(headers, rows))
-    else:
-        typer.echo(f"All {len(report.members)} symbols OK (use --verbose for full table).")
+    typer.echo(format_table(headers, rows))
     typer.echo(
         f"\nUniverse: {len(report.members)} symbols, With Data: {len(report.with_data)} "
         f"({report.coverage_pct:.1f}%), Missing: {report.missing_pct:.1f}% "
@@ -82,29 +72,10 @@ def _print_readiness_report(
 
     if report.warnings:
         typer.echo(f"\nWarnings ({len(report.warnings)}):")
-        if verbose:
-            for w in report.warnings:
-                typer.echo(f"  - {w['symbol']}: {w['warning']}")
-                if w.get("fix"):
-                    typer.echo(f"    Cleanup: {w['fix']}")
-        else:
-            other_series: list[dict[str, Any]] = []
-            other_warns: list[dict[str, Any]] = []
-            for w in report.warnings:
-                if "other series exist" in str(w.get("warning", "")):
-                    other_series.append(w)
-                else:
-                    other_warns.append(w)
-            if other_series:
-                ex = other_series[0]
-                typer.echo(
-                    f"  - {len(other_series)} symbols: other series exist, not used by this run "
-                    f"(e.g. {ex['symbol']}: {ex['warning']}; use --verbose for full list)"
-                )
-            for w in other_warns:
-                typer.echo(f"  - {w['symbol']}: {w['warning']}")
-                if w.get("fix"):
-                    typer.echo(f"    Cleanup: {w['fix']}")
+        for w in report.warnings:
+            typer.echo(f"  - {w['symbol']}: {w['warning']}")
+            if w.get("fix"):
+                typer.echo(f"    Cleanup: {w['fix']}")
 
     if report.remediation_commands:
         typer.echo("\nRemediation commands:")
@@ -143,9 +114,6 @@ def backtest_check_cmd(
         None, "--start", help="Override backtest start date YYYY-MM-DD"
     ),
     end: str | None = typer.Option(None, "--end", help="Override backtest end date YYYY-MM-DD"),
-    verbose: bool = typer.Option(
-        False, "--verbose", "-v", help="Show full per-symbol table and warning list"
-    ),
 ) -> None:
     """Check data readiness and universe coverage before backtest execution."""
     with _open_rt(ctx, ensure=True) as rt:
@@ -190,7 +158,7 @@ def backtest_check_cmd(
             combined["fees"] = fee_report.to_dict()
             typer.echo(json.dumps(combined, indent=2))
         else:
-            _print_readiness_report(report, allowed_missing, verbose=verbose)
+            _print_readiness_report(report, allowed_missing)
             _print_fees_readiness_report(fee_report)
 
         if report.missing_pct > allowed_missing:

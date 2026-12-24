@@ -224,12 +224,20 @@ def _promote_screen_rotation_to_paper(root: Path) -> None:
         note="M8-9 test promotion",
         evidence={"plan": "m89.toml"},
     )
+    # Checkpoint and close WAL sidecars so snapshots before read-only CLI calls are deterministic.
+    with lc._connect() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
 
 
 def _snapshot_tree(root: Path) -> set[str]:
     if not root.exists():
         return set()
-    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() or p.is_dir()}
+    return {
+        str(p.relative_to(root))
+        for p in root.rglob("*")
+        if (p.is_file() or p.is_dir()) and not p.name.endswith((".db-shm", ".db-wal"))
+    }
 
 
 def test_preflight_passes_real_upstox_raw_1d_store(tmp_path: Path) -> None:
@@ -442,6 +450,7 @@ def test_cli_campaign_start_dry_run_passes_writes_nothing(tmp_project: Path) -> 
     days = _trading_days_ending(as_of, 30)
     _write_upstox_raw_1d_bars(data_dir, manifest, "NSE:EQ:RELIANCE", days)
     _write_upstox_raw_1d_bars(data_dir, manifest, "NSE:EQ:TCS", days)
+    manifest.close()
 
     before = _snapshot_tree(tmp_project / "data")
     runner = CliRunner()

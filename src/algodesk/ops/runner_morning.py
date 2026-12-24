@@ -715,9 +715,125 @@ def _record_universe_empty_event(
         with Journal(journal_db, settings=s) as jnl:
             jnl.start_run("research", "core", "maint", "morning_universe_empty")
             jnl.append("universe.frozen", payload, durable=True)
-            jnl.end_run("fail")
+            jnl.end_run("error")
     except Exception as exc:
         logger.debug("Morning empty-universe journal write skipped safely: %s", exc)
+
+
+def _record_bars_fresh_event(
+    rt: Runtime,
+    journal_db: Path,
+    run_name: str,
+    group: str,
+    as_of_date: date,
+    now_utc: datetime,
+) -> None:
+    """Append a durable data.accumulate event when morning bars first become fresh."""
+    try:
+        from algodesk.journal.writer import Journal, JournalSettings
+
+        p = getattr(rt, "params", None)
+        s = JournalSettings(
+            flush_interval_ms=int(p.get("journal.flush_interval_ms")) if p else 50,
+            max_buffer_events=int(p.get("journal.max_buffer_events")) if p else 1000,
+            backpressure_timeout_ms=int(p.get("journal.backpressure_timeout_ms")) if p else 5000,
+        )
+        payload: dict[str, Any] = {
+            "phase": "runner_morning",
+            "status": "bars_fresh",
+            "run_name": run_name,
+            "group": group,
+            "as_of": as_of_date.isoformat(),
+            "ts_utc": now_utc.isoformat(),
+        }
+        with Journal(journal_db, settings=s) as jnl:
+            jnl.start_run("research", "core", "maint", "morning_bars_fresh")
+            jnl.append("data.accumulate", payload, durable=True)
+            jnl.end_run("ok")
+    except Exception as exc:
+        logger.debug("Morning bars-fresh journal write skipped safely: %s", exc)
+
+
+def _last_completed_session_date(rt: Runtime, now_utc: datetime) -> date:
+    """Return the last completed NSE trading session date prior to now_utc."""
+    from datetime import time as dt_time
+    from datetime import timedelta
+
+    ist_now = now_utc.astimezone(IST)
+    cur_date = ist_now.date()
+    cal: Any = None
+    try:
+        p_ctx = build_context(Mode.RESEARCH, run_id="morning_last_session", params=rt.params)
+        cal = rt.plugins.create(
+            PluginKind.CALENDAR, "exchange", config={"exchange": "nse"}, ctx=p_ctx
+        )
+    except Exception:
+        cal = None
+
+    if ist_now.time() >= dt_time(15, 30) and (cal is None or cal.is_trading_day(cur_date)):
+        return cur_date
+    walk_date = cur_date - timedelta(days=1)
+    if cal is not None:
+        for _ in range(30):
+            try:
+                if cal.is_trading_day(walk_date):
+                    return walk_date
+            except Exception:
+                pass
+            walk_date -= timedelta(days=1)
+    return cur_date - timedelta(days=1)
+
+
+def _check_group_bars_fresh(
+    rt: Runtime,
+    run_config: Any,
+    group: str,
+    as_of_date: date,
+    secrets: Any,
+) -> tuple[bool, list[str]]:
+    """Return (all_fresh, stale_symbols) using the screen adapter reader (cache-only)."""
+    from algodesk.api.screens import ScreenRefusal
+    from algodesk.data.groups import load_groups
+    from algodesk.ops.screens import DataServiceScreenAdapter, build_data_service
+
+    groups = load_groups(rt.root / "config" / "groups")
+    members = groups.get(group, [])
+    if not members:
+        return False, [f"group:{group}(empty)"]
+
+    ds_plugin = str(
+        getattr(getattr(run_config, "data_source", None), "plugin", "upstox") or "upstox"
+    )
+    p_ctx = build_context(
+        Mode.RESEARCH,
+        run_id="morning_bars_fresh",
+        params=rt.params,
+        secrets=secrets,
+        scrubber=getattr(rt, "scrubber", None),
+    )
+    cal = rt.plugins.create(PluginKind.CALENDAR, "exchange", config={"exchange": "nse"}, ctx=p_ctx)
+    ds = build_data_service(rt, source=ds_plugin, calendar=cal)
+    adapter = DataServiceScreenAdapter(ds, default_source=ds_plugin)
+    day_start = datetime(
+        as_of_date.year, as_of_date.month, as_of_date.day, 0, 0, tzinfo=IST
+    ).astimezone(UTC)
+    day_end = datetime(
+        as_of_date.year, as_of_date.month, as_of_date.day, 23, 59, 59, tzinfo=IST
+    ).astimezone(UTC)
+    stale: list[str] = []
+    for sym in members:
+        res = adapter.get_bars(sym, "1d", day_start, day_end, adjust="splits")
+        if isinstance(res, ScreenRefusal) or not getattr(res, "bars", ()):
+            stale.append(sym)
+            continue
+        has_as_of = any(
+            (b.end_ts.astimezone(IST).date() if b.end_ts.tzinfo is not None else b.end_ts.date())
+            == as_of_date
+            for b in res.bars
+        )
+        if not has_as_of:
+            stale.append(sym)
+    return not stale, stale
 
 
 def _record_morning_actions_failure(
@@ -946,6 +1062,7 @@ def run_morning(
     accumulate_fn: Callable[[str], bool] | None = None,
     actions_refresh_fn: Callable[[list[str]], bool] | None = None,
     resolve_universe_fn: Callable[[], list[str]] | None = None,
+    bars_fresh_fn: Callable[[str, date], tuple[bool, list[str]]] | None = None,
     journal_db: Path | None = None,
     echo_fn: Callable[[str], None] = print,
 ) -> MorningResult:
@@ -1147,6 +1264,10 @@ def run_morning(
     camp_held: list[str] = []
     camp_accum_done = False
     camp_actions_done = False
+    bars_confirmed_fresh = False
+    bars_fresh_journaled = False
+    check_freshness = bars_fresh_fn is not None or accumulate_fn is None
+    as_of_date = _last_completed_session_date(rt, now_utc)
     if camp_cfg is not None:
         paused_res = _check_campaign_paused(
             rt,
@@ -1201,7 +1322,87 @@ def run_morning(
                     )
                 except Exception as exc:
                     accum_err = str(exc)
-                if accum_ok:
+                if accum_ok and check_freshness:
+                    try:
+                        is_fresh, stale_syms = (
+                            bars_fresh_fn(camp_group, as_of_date)
+                            if bars_fresh_fn is not None
+                            else _check_group_bars_fresh(
+                                rt, eff.run, camp_group, as_of_date, secrets
+                            )
+                        )
+                    except Exception as exc:
+                        is_fresh, stale_syms = False, [_short_error_reason(exc)]
+                    if is_fresh:
+                        camp_accum_done = True
+                        bars_confirmed_fresh = True
+                        if not bars_fresh_journaled:
+                            _record_bars_fresh_event(
+                                rt,
+                                Path(resolved_journal_db),
+                                resolved_run,
+                                camp_group,
+                                as_of_date,
+                                cur_utc,
+                            )
+                            bars_fresh_journaled = True
+                    elif camp_held and cur_utc >= wait_until_utc:
+                        sample = ", ".join(stale_syms[:5])
+                        _alert(
+                            "Runner starting with stale 1d bars",
+                            (
+                                f"'{resolved_run}' still missing {as_of_date} bars "
+                                f"({len(stale_syms)} stale: {sample}) at {wait_until_str} IST; "
+                                "holdings exist, starting with skip-rebalance behaviour."
+                            ),
+                            "WARNING",
+                        )
+                        camp_accum_done = True
+                        bars_confirmed_fresh = False
+                    else:
+                        sample = ", ".join(stale_syms[:5])
+                        stale_msg = (
+                            f"1d bars stale for {as_of_date} ({len(stale_syms)} missing: {sample})"
+                        )
+                        if not camp_held and cur_utc >= latest_start_utc:
+                            msg = (
+                                f"Runner 1d bars stayed stale after {latest_start_str} IST "
+                                f"for '{resolved_run}' ({stale_msg}); no session started."
+                            )
+                            _alert("Runner latest start missed", msg, "CRITICAL")
+                            echo_fn(msg)
+                            return MorningResult(
+                                status="latest_start_missed",
+                                run_name=resolved_run,
+                                sessions_today=sessions_today,
+                                ready=True,
+                                restarts_used=restarts_used,
+                                max_restarts=max_restarts,
+                                alerts_sent=alerts_sent,
+                                exit_code=0,
+                                message=msg,
+                            )
+                        if not wait_alert_sent:
+                            _alert(
+                                "Runner waiting for fresh 1d bars",
+                                f"'{resolved_run}': {stale_msg}; retrying every {poll_seconds}s.",
+                                "WARNING",
+                            )
+                            wait_alert_sent = True
+                            last_alert_utc = cur_utc
+                        elif (
+                            last_alert_utc is not None
+                            and (cur_utc - last_alert_utc).total_seconds() >= reminder_minutes * 60
+                        ):
+                            _alert(
+                                "Runner 1d bars reminder",
+                                f"'{resolved_run}': still waiting ({stale_msg}).",
+                                "WARNING",
+                            )
+                            last_alert_utc = cur_utc
+                        sleep_fn(float(poll_seconds))
+                        continue
+                elif accum_ok:
                     camp_accum_done = True
                 else:
                     if cur_utc >= latest_start_utc:
@@ -1255,6 +1456,28 @@ def run_morning(
                 except Exception as exc:
                     resolve_err = _short_error_reason(exc)
                 if not resolved_symbols:
+                    if bars_confirmed_fresh and not camp_held:
+                        base_msg = (
+                            f"universe empty: bars are fresh for {as_of_date} "
+                            "but screen returned no symbols and no holdings exist"
+                        )
+                        detail_msg = f"{base_msg} ({resolve_err})" if resolve_err else base_msg
+                        _record_universe_empty_event(
+                            rt, Path(resolved_journal_db), resolved_run, detail_msg, cur_utc
+                        )
+                        _alert("Runner universe empty", detail_msg, "CRITICAL")
+                        echo_fn(detail_msg)
+                        return MorningResult(
+                            status="universe_empty",
+                            run_name=resolved_run,
+                            sessions_today=sessions_today,
+                            ready=True,
+                            restarts_used=restarts_used,
+                            max_restarts=max_restarts,
+                            alerts_sent=alerts_sent,
+                            exit_code=0,
+                            message=detail_msg,
+                        )
                     new_count = restarts_used + 1
                     write_restart_count(restarts_path, today_ist, new_count)
                     base_msg = "universe empty: screen returned no symbols or bars are stale"

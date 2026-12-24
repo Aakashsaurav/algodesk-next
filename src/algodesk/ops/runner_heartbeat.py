@@ -433,6 +433,34 @@ def _parse_meminfo_avail_swap(text: str) -> tuple[int | None, int | None]:
     return mem_avail_mb, swap_used_mb
 
 
+def _is_maintenance_or_morning_run(reader: JournalReader, run: dict[str, Any]) -> bool:
+    """Return True for maintenance or failed-morning journal records."""
+    mode = str(run.get("mode") or "").lower()
+    cfg_hash = str(run.get("config_hash") or "").lower()
+    run_id = str(run.get("run_id") or "")
+    if cfg_hash == "maint":
+        return True
+    if mode == "research" and (cfg_hash == "maint" or run_id.startswith("morning_")):
+        return True
+    if run_id.startswith("morning_"):
+        return True
+    run_name = str(run.get("run_name") or "").lower()
+    if run_name.startswith("morning_"):
+        return True
+    for ev in reader.events(run_id=run_id, kind="universe.frozen"):
+        raw = ev.get("payload") or ev.get("payload_json") or {}
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        if isinstance(raw, dict) and (
+            raw.get("phase") == "runner_morning" or raw.get("status") == "universe_empty"
+        ):
+            return True
+    return False
+
+
 def _active_session_info(
     journal_db: Path,
     *,
@@ -451,6 +479,8 @@ def _active_session_info(
             for run in reversed(unclosed):
                 run_id = str(run.get("run_id") or "")
                 if not run_id:
+                    continue
+                if _is_maintenance_or_morning_run(reader, run):
                     continue
                 if reader.events(run_id=run_id, kind="run.end"):
                     continue
