@@ -11,10 +11,196 @@ from algodesk.api.market import InstrumentId, SeriesKey
 from algodesk.data.aliases import resolve_alias
 from algodesk.data.coverage import is_empty_record_final, is_trading_session
 from algodesk.data.layout import dataset_id_for_key
-from algodesk.data.manifest import DataManifest
+from algodesk.data.manifest import CoverageDayRecord, DataManifest, PartRecord, QuarantineRecord
 from algodesk.data.service import DataService
 
 _DEFAULT_EXCH_TZ = ZoneInfo("Asia/Kolkata")
+_VALID_COV_STATUSES = (
+    "COMPLETE",
+    "CoverageStatus.COMPLETE",
+    "PENDING",
+    "CoverageStatus.PENDING",
+    "EMPTY",
+    "CoverageStatus.EMPTY",
+)
+
+
+@dataclass
+class _ReadinessCache:
+    """Preloaded manifest snapshot for O(1) per-symbol readiness evaluation."""
+
+    aliases: dict[str, str] = field(default_factory=dict)
+    datasets_by_inst_tf: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    parts_by_ds: dict[str, list[PartRecord]] = field(default_factory=dict)
+    part_day_bounds: dict[str, tuple[date, date]] = field(default_factory=dict)
+    ds_with_coverage: set[str] = field(default_factory=set)
+    coverage_by_ds: dict[str, list[CoverageDayRecord]] = field(default_factory=dict)
+    quarantined: list[QuarantineRecord] = field(default_factory=list)
+    closures: dict[str, Any] = field(default_factory=dict)
+    exch_tz: Any = _DEFAULT_EXCH_TZ
+
+
+def _is_cov_status(rec: Any, name: str) -> bool:
+    st = str(rec.status)
+    if st in (name, f"CoverageStatus.{name}"):
+        return True
+    return getattr(rec.status, "name", "") == name
+
+
+def _resolve_exch_tz(data_service: Any, calendar: Any) -> Any:
+    tz = (
+        getattr(data_service, "_exchange_tz", None)
+        or getattr(getattr(data_service, "store", None), "exchange_tz", None)
+        or getattr(getattr(data_service, "store", None), "_exchange_tz", None)
+        or getattr(calendar, "tz", None)
+        or getattr(calendar, "_tz", None)
+        or _DEFAULT_EXCH_TZ
+    )
+    return tz() if callable(tz) else tz
+
+
+def _parse_ts_day(ts_str: str, exch_tz: Any) -> date | None:
+    if not ts_str:
+        return None
+    try:
+        raw = ts_str.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        res: date = dt.astimezone(exch_tz).date()
+        return res
+    except Exception:
+        try:
+            return date.fromisoformat(ts_str[:10])
+        except Exception:
+            return None
+
+
+def _build_readiness_cache(
+    symbols: list[str],
+    manifest: Any,
+    data_service: Any,
+    calendar: Any,
+    start: date,
+    end: date,
+    timeframe: str,
+    source: str,
+    warmup_bars_count: int,
+) -> _ReadinessCache:
+    """Preload manifest metadata in bulk (bounded SQLite statements) for all symbols."""
+    exch_tz = _resolve_exch_tz(data_service, calendar)
+    cache = _ReadinessCache(exch_tz=exch_tz)
+    if manifest is None:
+        return cache
+
+    if hasattr(manifest, "list_aliases"):
+        try:
+            cache.aliases = dict(manifest.list_aliases())
+        except Exception:
+            cache.aliases = {}
+
+    if hasattr(manifest, "list_datasets"):
+        try:
+            for ds in manifest.list_datasets(timeframe=timeframe):
+                key_t = (ds.instrument, ds.timeframe)
+                cache.datasets_by_inst_tf.setdefault(key_t, []).append(ds.dataset_id)
+        except Exception:
+            pass
+
+    if hasattr(manifest, "get_parts"):
+        try:
+            all_parts = manifest.get_parts()
+            for p in all_parts:
+                cache.parts_by_ds.setdefault(p.dataset_id, []).append(p)
+                if p.rows > 0:
+                    d_first = _parse_ts_day(p.first_ts, exch_tz)
+                    d_last = _parse_ts_day(p.last_ts, exch_tz)
+                    if d_first is not None and d_last is not None:
+                        prev = cache.part_day_bounds.get(p.dataset_id)
+                        if prev is None:
+                            cache.part_day_bounds[p.dataset_id] = (d_first, d_last)
+                        else:
+                            cache.part_day_bounds[p.dataset_id] = (
+                                min(prev[0], d_first),
+                                max(prev[1], d_last),
+                            )
+        except Exception:
+            pass
+
+    if hasattr(manifest, "get_dataset_ids_with_coverage"):
+        try:
+            cache.ds_with_coverage = manifest.get_dataset_ids_with_coverage(_VALID_COV_STATUSES)
+        except Exception:
+            cache.ds_with_coverage = set()
+
+    if hasattr(manifest, "get_quarantine"):
+        try:
+            cache.quarantined = list(manifest.get_quarantine(status="quarantined"))
+        except Exception:
+            cache.quarantined = []
+
+    if hasattr(manifest, "list_market_closures"):
+        try:
+            closures = manifest.list_market_closures(
+                exchange="NSE",
+                start_day=start.isoformat(),
+                end_day=end.isoformat(),
+            )
+            cache.closures = {mc.day: mc for mc in closures}
+        except Exception:
+            cache.closures = {}
+
+    if hasattr(manifest, "get_coverage_days_bulk"):
+        cand_ids: set[str] = set()
+        for sym in symbols:
+            canon = _resolve_alias_cached(sym, manifest=manifest, cache=cache)
+            inst_s = str(canon)
+            for adj in ("raw", "adjusted"):
+                cand_ids.add(dataset_id_for_key(SeriesKey(canon, "bars", timeframe, adj, source)))
+            cand_ids.add(f"{inst_s}_{timeframe}_{source}")
+        cov_start = start
+        if warmup_bars_count > 0:
+            mult = 3 if timeframe == "1d" else 1
+            cov_start = start - timedelta(days=max(10, warmup_bars_count * mult) + 1)
+        try:
+            cache.coverage_by_ds = manifest.get_coverage_days_bulk(
+                sorted(cand_ids),
+                start_day=cov_start.isoformat(),
+                end_day=end.isoformat(),
+            )
+        except Exception:
+            cache.coverage_by_ds = {}
+
+    return cache
+
+
+def _resolve_alias_cached(
+    raw_str: str,
+    manifest: Any = None,
+    cache: _ReadinessCache | None = None,
+) -> InstrumentId:
+    """Resolve alias using bulk preloaded alias map when available."""
+    cleaned = str(raw_str).strip()
+    if cache is not None:
+        hit = cache.aliases.get(cleaned)
+        if hit:
+            return InstrumentId(str(hit).upper())
+        try:
+            res = resolve_alias(cleaned, manifest=None)
+            return InstrumentId(str(res).upper())
+        except Exception:
+            return InstrumentId(cleaned.upper())
+    if manifest is not None and isinstance(manifest, DataManifest):
+        try:
+            res = resolve_alias(cleaned, manifest=manifest)
+            return InstrumentId(str(res).upper())
+        except Exception:
+            return InstrumentId(cleaned.upper())
+    try:
+        res = resolve_alias(cleaned)
+        return InstrumentId(str(res).upper())
+    except Exception:
+        return InstrumentId(cleaned.upper())
 
 
 @dataclass
@@ -38,21 +224,10 @@ def resolve_backtest_series(
     adjust: str = "splits",
     manifest: Any = None,
     store: Any = None,
+    _cache: _ReadinessCache | None = None,
 ) -> ResolvedSeries:
     """Resolve single authoritative series for backtest execution and readiness (ADR-084)."""
-    raw_str = str(instrument).strip().upper()
-    if manifest is not None and isinstance(manifest, DataManifest):
-        try:
-            res_alias = resolve_alias(raw_str, manifest=manifest)
-            canonical_inst = InstrumentId(str(res_alias).upper())
-        except Exception:
-            canonical_inst = InstrumentId(raw_str)
-    else:
-        try:
-            res_alias = resolve_alias(raw_str)
-            canonical_inst = InstrumentId(str(res_alias).upper())
-        except Exception:
-            canonical_inst = InstrumentId(raw_str)
+    canonical_inst = _resolve_alias_cached(str(instrument), manifest=manifest, cache=_cache)
     inst_str = str(canonical_inst)
     adj_mode = adjust if adjust in ("none", "splits", "total") else "splits"
     pref_download = "raw" if adj_mode in ("splits", "none") else "adjusted"
@@ -65,9 +240,9 @@ def resolve_backtest_series(
 
     legacy_id = f"{inst_str}_{timeframe}_{source}"
     pref_exists = _series_partition_exists(
-        pref_ds_id, pref_key, manifest, store, legacy_id=legacy_id
+        pref_ds_id, pref_key, manifest, store, legacy_id=legacy_id, cache=_cache
     )
-    fb_exists = _series_partition_exists(fb_ds_id, fb_key, manifest, store)
+    fb_exists = _series_partition_exists(fb_ds_id, fb_key, manifest, store, cache=_cache)
 
     chosen_download = pref_download if (pref_exists or not fb_exists) else fb_download
     chosen_ds_id = pref_ds_id if chosen_download == pref_download else fb_ds_id
@@ -84,6 +259,7 @@ def resolve_backtest_series(
         fb_exists,
         source,
         manifest,
+        cache=_cache,
     )
     return ResolvedSeries(
         instrument=canonical_inst,
@@ -103,8 +279,28 @@ def _series_partition_exists(
     manifest: Any,
     store: Any,
     legacy_id: str | None = None,
+    cache: _ReadinessCache | None = None,
 ) -> bool:
     """Check if partition exists in manifest or store directory."""
+    if cache is not None:
+        if cache.parts_by_ds.get(ds_id):
+            return True
+        if legacy_id and cache.parts_by_ds.get(legacy_id):
+            return True
+        if ds_id in cache.ds_with_coverage:
+            return True
+        if legacy_id and key.adjustment == "raw" and legacy_id in cache.ds_with_coverage:
+            return True
+        if store is not None and hasattr(store, "data_dir"):
+            from algodesk.data.layout import bar_file_path
+
+            try:
+                if bar_file_path(store.data_dir, key, datetime.now(UTC)).exists():
+                    return True
+            except Exception:
+                pass
+        return False
+
     if manifest is not None:
         try:
             if hasattr(manifest, "get_parts"):
@@ -119,16 +315,8 @@ def _series_partition_exists(
                 cov = manifest.get_coverage_days(ds_id)
                 if not cov and legacy_id and key.adjustment == "raw":
                     cov = manifest.get_coverage_days(legacy_id)
-                valid_statuses = (
-                    "COMPLETE",
-                    "CoverageStatus.COMPLETE",
-                    "PENDING",
-                    "CoverageStatus.PENDING",
-                    "EMPTY",
-                    "CoverageStatus.EMPTY",
-                )
                 if any(
-                    str(r.status) in valid_statuses
+                    str(r.status) in _VALID_COV_STATUSES
                     or getattr(r.status, "name", "") in ("COMPLETE", "PENDING", "EMPTY")
                     for r in cov
                 ):
@@ -158,12 +346,17 @@ def _collect_partition_warnings(
     fb_exists: bool,
     source: str,
     manifest: Any,
+    cache: _ReadinessCache | None = None,
 ) -> tuple[list[str], list[str]]:
     """Collect non-blocking info warning for other partitions/sources."""
     warnings: list[str] = []
     cleanup_cmds: list[str] = []
     seen_other_ids: set[str] = set()
-    if manifest is not None:
+    if cache is not None:
+        for ds_id in cache.datasets_by_inst_tf.get((inst_str, timeframe), ()):
+            if ds_id != chosen_ds_id:
+                seen_other_ids.add(ds_id)
+    elif manifest is not None:
         try:
             for ds in manifest.list_datasets():
                 if (
@@ -269,6 +462,120 @@ class ReadinessReport:
         }
 
 
+def _lookup_cov_range(
+    ds_id: str,
+    start: date,
+    end: date,
+    manifest: DataManifest,
+    cache: _ReadinessCache | None,
+) -> list[CoverageDayRecord]:
+    s_iso = start.isoformat()
+    e_iso = end.isoformat()
+    if cache is not None:
+        recs = cache.coverage_by_ds.get(ds_id, [])
+        return [r for r in recs if s_iso <= r.day <= e_iso]
+    return manifest.get_coverage_days(ds_id, start_day=s_iso, end_day=e_iso)
+
+
+def _lookup_symbol_coverage(
+    canonical_inst: InstrumentId,
+    inst_str: str,
+    resolved: ResolvedSeries,
+    timeframe: str,
+    start: date,
+    end: date,
+    manifest: DataManifest,
+    cache: _ReadinessCache | None,
+) -> tuple[list[CoverageDayRecord], str]:
+    dataset_id = resolved.dataset_id
+    cov_recs = _lookup_cov_range(dataset_id, start, end, manifest, cache)
+    if cov_recs:
+        return cov_recs, dataset_id
+    alt_id = f"{inst_str}_{timeframe}_{resolved.source}"
+    cov_recs = _lookup_cov_range(alt_id, start, end, manifest, cache)
+    if cov_recs:
+        return cov_recs, alt_id
+    alt_adj = "raw" if resolved.adjustment == "adjusted" else "adjusted"
+    alt_ds_id = dataset_id_for_key(
+        SeriesKey(canonical_inst, "bars", timeframe, alt_adj, resolved.source)
+    )
+    cov_recs = _lookup_cov_range(alt_ds_id, start, end, manifest, cache)
+    if cov_recs:
+        return cov_recs, alt_ds_id
+    return [], dataset_id
+
+
+def _part_bounds_for_series(
+    chosen_ds_id: str,
+    legacy_id: str,
+    cache: _ReadinessCache,
+) -> tuple[date, date] | None:
+    b1 = cache.part_day_bounds.get(chosen_ds_id)
+    b2 = cache.part_day_bounds.get(legacy_id)
+    if b1 and b2:
+        return (min(b1[0], b2[0]), max(b1[1], b2[1]))
+    return b1 or b2
+
+
+def _try_stored_days_from_manifest(
+    cov_map: dict[str, CoverageDayRecord],
+    expected_sessions: list[date],
+    chosen_ds_id: str,
+    legacy_id: str,
+    cache: _ReadinessCache | None,
+) -> set[date] | None:
+    """Derive stored days from manifest without opening parquet when manifest is decisive."""
+    if cache is None or not cov_map:
+        return None
+    if any(s.isoformat() not in cov_map for s in expected_sessions):
+        return None
+    bounds = _part_bounds_for_series(chosen_ds_id, legacy_id, cache)
+    stored: set[date] = set()
+    for d_str, r in cov_map.items():
+        if _is_cov_status(r, "COMPLETE"):
+            if r.rows <= 0 or bounds is None:
+                return None
+            d = date.fromisoformat(d_str)
+            if not (bounds[0] <= d <= bounds[1]):
+                return None
+            stored.add(d)
+    return stored
+
+
+def _try_warmup_count_from_manifest(
+    cov_ds_id: str,
+    chosen_ds_id: str,
+    legacy_id: str,
+    w_start_date: date,
+    start: date,
+    cache: _ReadinessCache | None,
+) -> int | None:
+    """Derive warmup bar count from manifest when parts cover the full warmup range."""
+    if cache is None:
+        return None
+    recs = cache.coverage_by_ds.get(cov_ds_id)
+    if not recs:
+        return None
+    bounds = _part_bounds_for_series(chosen_ds_id, legacy_id, cache)
+    if bounds is None:
+        return None
+    w_iso = w_start_date.isoformat()
+    s_iso = start.isoformat()
+    w_recs = [r for r in recs if w_iso <= r.day < s_iso]
+    if not w_recs:
+        return None
+    total = 0
+    for r in w_recs:
+        if _is_cov_status(r, "COMPLETE"):
+            if r.rows <= 0:
+                return None
+            d = date.fromisoformat(r.day)
+            if not (bounds[0] <= d <= bounds[1]):
+                return None
+            total += int(r.rows)
+    return total
+
+
 def check_symbol_readiness(
     symbol: str,
     data_service: DataService,
@@ -283,9 +590,10 @@ def check_symbol_readiness(
     group: str | None = None,
     params: Any = None,
     adjust: str = "splits",
+    _cache: _ReadinessCache | None = None,
 ) -> SymbolReadiness:
     """Inspect readiness for a single symbol using local cache only (no network)."""
-    canonical_inst = resolve_alias(symbol, manifest=manifest)
+    canonical_inst = _resolve_alias_cached(symbol, manifest=manifest, cache=_cache)
     inst_str = str(canonical_inst)
 
     resolved = resolve_backtest_series(
@@ -295,6 +603,7 @@ def check_symbol_readiness(
         adjust=adjust,
         manifest=manifest,
         store=getattr(data_service, "store", None),
+        _cache=_cache,
     )
 
     report = SymbolReadiness(
@@ -305,18 +614,9 @@ def check_symbol_readiness(
         warning_cleanup_commands=list(resolved.cleanup_commands),
     )
     series_key = f"{inst_str}:{timeframe}"
+    legacy_id = f"{inst_str}_{timeframe}_{resolved.source}"
 
-    exch_tz = (
-        getattr(data_service, "_exchange_tz", None)
-        or getattr(getattr(data_service, "store", None), "exchange_tz", None)
-        or getattr(getattr(data_service, "store", None), "_exchange_tz", None)
-        or getattr(calendar, "tz", None)
-        or getattr(calendar, "_tz", None)
-        or _DEFAULT_EXCH_TZ
-    )
-    if callable(exch_tz):
-        exch_tz = exch_tz()
-
+    exch_tz = _cache.exch_tz if _cache is not None else _resolve_exch_tz(data_service, calendar)
     start_dt = datetime.combine(start, time(0, 0), tzinfo=exch_tz).astimezone(UTC)
     end_dt = datetime.combine(end, time(23, 59, 59, 999999), tzinfo=exch_tz).astimezone(UTC)
 
@@ -327,79 +627,65 @@ def check_symbol_readiness(
         res_date: date = ts.astimezone(exch_tz).date()
         return res_date
 
-    # 1. Stored bars inspection (cache-only)
-    stored_bars = []
-    try:
-        data_slice = data_service.get(
-            series_key,
-            start=start_dt,
-            end=end_dt,
-            source=resolved.source,
-            download=resolved.adjustment,
-            cache_only=True,
-            adjust=resolved.adjust,
-        )
-        stored_bars = [b for b in data_slice.bars if start <= _bar_date(b) <= end]
-    except Exception:
-        stored_bars = []
+    # 1. Coverage records inspection (bulk cache when available)
+    cov_recs, cov_ds_id = _lookup_symbol_coverage(
+        canonical_inst, inst_str, resolved, timeframe, start, end, manifest, _cache
+    )
+    cov_map = {r.day: r for r in cov_recs}
 
-    stored_days_set = {_bar_date(b) for b in stored_bars}
-    if stored_bars:
+    # 2. Stored bars inspection (manifest fast path; parquet fallback only when needed)
+    manifest_days = _try_stored_days_from_manifest(
+        cov_map, expected_sessions, resolved.dataset_id, legacy_id, _cache
+    )
+    if manifest_days is not None:
+        stored_days_set = manifest_days
+    else:
+        stored_bars = []
+        try:
+            data_slice = data_service.get(
+                series_key,
+                start=start_dt,
+                end=end_dt,
+                source=resolved.source,
+                download=resolved.adjustment,
+                cache_only=True,
+                adjust=resolved.adjust,
+            )
+            stored_bars = [b for b in data_slice.bars if start <= _bar_date(b) <= end]
+        except Exception:
+            stored_bars = []
+        stored_days_set = {_bar_date(b) for b in stored_bars}
+
+    if stored_days_set:
         report.first_stored_day = min(stored_days_set)
         report.last_stored_day = max(stored_days_set)
 
-    # 2. Coverage records inspection
-    dataset_id = resolved.dataset_id
-    cov_recs = manifest.get_coverage_days(
-        dataset_id,
-        start_day=start.isoformat(),
-        end_day=end.isoformat(),
-    )
-    if not cov_recs:
-        alt_id = f"{inst_str}_{timeframe}_{resolved.source}"
-        cov_recs = manifest.get_coverage_days(
-            alt_id,
-            start_day=start.isoformat(),
-            end_day=end.isoformat(),
-        )
-    if not cov_recs:
-        alt_adj = "raw" if resolved.adjustment == "adjusted" else "adjusted"
-        alt_ds_id = dataset_id_for_key(
-            SeriesKey(canonical_inst, "bars", timeframe, alt_adj, resolved.source)
-        )
-        cov_recs = manifest.get_coverage_days(
-            alt_ds_id,
-            start_day=start.isoformat(),
-            end_day=end.isoformat(),
-        )
-    cov_map = {r.day: r for r in cov_recs}
-
     # 3. Check coverage_without_bars (COMPLETE in coverage but no bars stored)
     for c_day_str, r in sorted(cov_map.items()):
-        st = str(r.status)
-        if st in ("COMPLETE", "CoverageStatus.COMPLETE") or (
-            hasattr(r.status, "name") and r.status.name == "COMPLETE"
-        ):
+        if _is_cov_status(r, "COMPLETE"):
             d = date.fromisoformat(c_day_str)
             if d not in stored_days_set:
                 report.coverage_without_bars.append(d)
 
     # 4. Check PENDING or non-final EMPTY days
     for c_day_str, r in sorted(cov_map.items()):
-        st = str(r.status)
         d = date.fromisoformat(c_day_str)
-        if st in ("PENDING", "CoverageStatus.PENDING") or (
-            hasattr(r.status, "name") and r.status.name == "PENDING"
-        ):
+        if _is_cov_status(r, "PENDING"):
             report.pending_empty_days.append(d)
-        elif st in ("EMPTY", "CoverageStatus.EMPTY") or (
-            hasattr(r.status, "name") and r.status.name == "EMPTY"
-        ):
-            if not is_empty_record_final(r, calendar=calendar, manifest=manifest, params=params):
+        elif _is_cov_status(r, "EMPTY"):
+            if not is_empty_record_final(
+                r,
+                calendar=calendar,
+                manifest=manifest,
+                params=params,
+                preloaded_coverage=cov_map,
+            ):
                 report.pending_empty_days.append(d)
 
     # 5. Check quarantined records
-    q_records = manifest.get_quarantine(status="quarantined")
+    q_records = (
+        _cache.quarantined if _cache is not None else manifest.get_quarantine(status="quarantined")
+    )
     for q in q_records:
         if symbol in q.chunk or inst_str in q.chunk or symbol in q.id:
             report.quarantined_days.append(f"{q.id} ({q.reason})")
@@ -408,15 +694,15 @@ def check_symbol_readiness(
     for sess in expected_sessions:
         if sess not in stored_days_set:
             rec = cov_map.get(sess.isoformat())
-            if rec:
-                st = str(rec.status)
-                if st in ("EMPTY", "CoverageStatus.EMPTY") or (
-                    hasattr(rec.status, "name") and rec.status.name == "EMPTY"
+            if rec and _is_cov_status(rec, "EMPTY"):
+                if is_empty_record_final(
+                    rec,
+                    calendar=calendar,
+                    manifest=manifest,
+                    params=params,
+                    preloaded_coverage=cov_map,
                 ):
-                    if is_empty_record_final(
-                        rec, calendar=calendar, manifest=manifest, params=params
-                    ):
-                        continue
+                    continue
             report.missing_sessions.append(sess)
 
     # 7. Warm-up bars inspection
@@ -424,23 +710,30 @@ def check_symbol_readiness(
         mult = 3 if timeframe == "1d" else 1
         w_days = max(10, warmup_bars_count * mult)
         w_start_dt = start_dt - timedelta(days=w_days)
-        w_bars = []
-        try:
-            w_slice = data_service.get(
-                series_key,
-                start=w_start_dt,
-                end=start_dt,
-                source=resolved.source,
-                download=resolved.adjustment,
-                cache_only=True,
-                adjust=resolved.adjust,
-            )
-            w_bars = [b for b in w_slice.bars if b.end_ts <= start_dt]
-        except Exception:
+        w_start_date = start - timedelta(days=w_days)
+        w_count = _try_warmup_count_from_manifest(
+            cov_ds_id, resolved.dataset_id, legacy_id, w_start_date, start, _cache
+        )
+        if w_count is not None:
+            report.warmup_bars_found = w_count
+        else:
             w_bars = []
-        report.warmup_bars_found = len(w_bars)
+            try:
+                w_slice = data_service.get(
+                    series_key,
+                    start=w_start_dt,
+                    end=start_dt,
+                    source=resolved.source,
+                    download=resolved.adjustment,
+                    cache_only=True,
+                    adjust=resolved.adjust,
+                )
+                w_bars = [b for b in w_slice.bars if b.end_ts <= start_dt]
+            except Exception:
+                w_bars = []
+            report.warmup_bars_found = len(w_bars)
         report.warmup_bars_needed = warmup_bars_count
-        if len(w_bars) < warmup_bars_count:
+        if report.warmup_bars_found < warmup_bars_count:
             report.insufficient_warmup = True
 
     # 8. Compile problems and exact fix commands
@@ -526,11 +819,23 @@ def check_backtest_readiness(
     adjust: str = "splits",
 ) -> ReadinessReport:
     """Execute complete readiness check across all symbols in the universe."""
-    # Resolve expected trading sessions between start and end
+    cache = _build_readiness_cache(
+        symbols=symbols,
+        manifest=manifest,
+        data_service=data_service,
+        calendar=calendar,
+        start=start,
+        end=end,
+        timeframe=timeframe,
+        source=source,
+        warmup_bars_count=warmup_bars_count,
+    )
+
+    # Resolve expected trading sessions between start and end using preloaded closures
     expected_sessions: list[date] = []
     curr = start
     while curr <= end:
-        if is_trading_session(curr, calendar=calendar, manifest=manifest):
+        if is_trading_session(curr, calendar=calendar, manifest=manifest, closures=cache.closures):
             expected_sessions.append(curr)
         curr += timedelta(days=1)
 
@@ -560,6 +865,7 @@ def check_backtest_readiness(
             group=group,
             params=params,
             adjust=adjust,
+            _cache=cache,
         )
         report.symbol_reports[sym] = sym_rep
 

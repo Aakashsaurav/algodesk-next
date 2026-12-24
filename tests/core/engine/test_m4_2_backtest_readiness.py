@@ -182,7 +182,9 @@ def test_backtest_check_cli_all_ready(tmp_project: Path) -> None:
         [_make_bar(inst, d1), _make_bar(inst, d2)],
     )
 
-    res = runner.invoke(app, ["--root", str(tmp_project), "backtest", "check", "run_ready"])
+    res = runner.invoke(
+        app, ["--root", str(tmp_project), "backtest", "check", "run_ready", "--verbose"]
+    )
     assert res.exit_code == 0
     assert "Backtest Readiness Check" in res.stdout
     assert "NSE:EQ:INFY" in res.stdout

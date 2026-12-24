@@ -680,6 +680,27 @@ class DataManifest:
                     res[rec.dataset_id].append(rec)
         return res
 
+    def get_dataset_ids_with_coverage(
+        self,
+        statuses: Sequence[str] = (
+            "COMPLETE",
+            "CoverageStatus.COMPLETE",
+            "PENDING",
+            "CoverageStatus.PENDING",
+            "EMPTY",
+            "CoverageStatus.EMPTY",
+        ),
+    ) -> set[str]:
+        """Return dataset IDs that have at least one coverage row with an allowed status."""
+        if not statuses:
+            return set()
+        placeholders = ",".join("?" for _ in statuses)
+        query = f"SELECT DISTINCT dataset_id FROM coverage_days WHERE status IN ({placeholders})"
+        with self._lock:
+            cur = self._conn.execute(query, list(statuses))
+            rows = cur.fetchall()
+        return {str(r[0]) for r in rows}
+
     def record_fetch_log(
         self,
         chunk: str,
