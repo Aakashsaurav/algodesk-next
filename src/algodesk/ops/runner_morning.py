@@ -826,8 +826,13 @@ def _check_group_bars_fresh(
         if isinstance(res, ScreenRefusal) or not getattr(res, "bars", ()):
             stale.append(sym)
             continue
+        # Daily bars are half-open [D 00:00 IST, (D+1) 00:00 IST); start_ts identifies day D.
         has_as_of = any(
-            (b.end_ts.astimezone(IST).date() if b.end_ts.tzinfo is not None else b.end_ts.date())
+            (
+                b.start_ts.astimezone(IST).date()
+                if b.start_ts.tzinfo is not None
+                else b.start_ts.replace(tzinfo=UTC).astimezone(IST).date()
+            )
             == as_of_date
             for b in res.bars
         )

@@ -508,7 +508,7 @@ class SessionRunner:
 
     def run_prestart_doctor(self) -> None:
         """Run diagnostic checks before starting; refuse to run on critical failures."""
-        checks = build_run_checks(self.runtime, self.run_name)
+        checks = build_run_checks(self.runtime, self.run_name, for_replay=self._is_replay)
         registry = DoctorRegistry()
         registry.register_many(checks)
         report = registry.run()
@@ -1632,6 +1632,7 @@ class SessionRunner:
                 held_symbols_fn=_held_syms,
                 on_missing_bars_fn=_on_missing_bars,
                 on_screen_fail_fn=_on_screen_fail,
+                is_replay=self._is_replay,
             )
 
             if self.mode == Mode.PAPER and self._data_service is not None:
@@ -2127,6 +2128,12 @@ class SessionRunner:
             manifest = DataManifest(manifest_db)
             groups_dir = self.runtime.root / "config" / "groups"
             symbols = list(resolve_selector(f"@{u_cfg.group}", manifest, groups_dir=groups_dir))
+        elif (
+            u_cfg.screen
+            and self._is_replay
+            and (recorded_syms := self._load_recorded_universe_symbols()) is not None
+        ):
+            symbols = recorded_syms
         elif u_cfg.screen:
             screen_name = u_cfg.screen
             from algodesk.api.errors import ConfigError
@@ -2366,6 +2373,40 @@ class SessionRunner:
             self._frozen_universe_event = frozen_payload
 
         return inst_map
+
+    def _load_recorded_universe_symbols(self) -> list[str] | None:
+        """Read recorded universe.frozen instruments from a replay session's events.jsonl."""
+        if not self.replay_session:
+            return None
+        sess_dir = self.runtime.paths.results / self.replay_session
+        if not sess_dir.is_dir() and Path(self.replay_session).is_dir():
+            sess_dir = Path(self.replay_session)
+        events_path = sess_dir / "events.jsonl"
+        if not events_path.is_file():
+            return None
+        try:
+            with events_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("kind") != "universe.frozen":
+                        continue
+                    raw_payload = ev.get("payload_json")
+                    payload = (
+                        json.loads(raw_payload)
+                        if isinstance(raw_payload, str)
+                        else (ev.get("payload") or {})
+                    )
+                    if isinstance(payload, dict) and payload.get("instruments"):
+                        return [str(s) for s in payload["instruments"]]
+        except OSError:
+            return None
+        return None
 
     def _peek_campaign_held_symbols(self) -> set[str]:
         """Peek held instruments (qty != 0) from campaign snapshot or replay state_in."""

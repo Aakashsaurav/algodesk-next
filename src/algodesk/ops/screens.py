@@ -673,6 +673,7 @@ class RuntimeScreenService(ScreenService):
         held_symbols_fn: Callable[[], set[str]] | None = None,
         on_missing_bars_fn: Callable[[list[str], date], None] | None = None,
         on_screen_fail_fn: Callable[[str, str], None] | None = None,
+        is_replay: bool = False,
     ) -> None:
         self.runtime = runtime
         self.screen_runner = screen_runner
@@ -686,12 +687,49 @@ class RuntimeScreenService(ScreenService):
         self.held_symbols_fn = held_symbols_fn
         self.on_missing_bars_fn = on_missing_bars_fn
         self.on_screen_fail_fn = on_screen_fail_fn
+        self.is_replay = is_replay
+
+    def _emit_screen_failed(
+        self,
+        *,
+        screen: str,
+        as_of: date | None,
+        reason: str,
+        skips: Any = (),
+        kind: str = "screen_failed",
+    ) -> None:
+        """Journal screen.failed, log one error line, and notify via callback."""
+        first_skips = [
+            {"symbol": str(s), "reason": str(r), "detail": str(d)} for s, r, d in list(skips)[:5]
+        ]
+        payload: dict[str, Any] = {
+            "screen": screen,
+            "as_of": str(as_of) if as_of is not None else None,
+            "reason": reason,
+            "skips": first_skips,
+        }
+        if self.journal is not None and hasattr(self.journal, "append"):
+            try:
+                self.journal.append("screen.failed", payload)
+            except Exception:
+                pass
+        logger.error(
+            "screen.failed screen=%s as_of=%s reason=%s skips=%d",
+            screen,
+            payload["as_of"],
+            reason,
+            len(first_skips),
+        )
+        if self.on_screen_fail_fn is not None:
+            self.on_screen_fail_fn(kind, reason)
 
     def _resolve_as_of(self) -> date:
         as_of: date | None = None
         if self.last_completed_session_fn is not None:
             as_of = self.last_completed_session_fn()
-        if as_of is None and (self.last_completed_session_fn is None or self.mode == Mode.PAPER):
+        if as_of is None and (
+            self.last_completed_session_fn is None or self.mode == Mode.PAPER or self.is_replay
+        ):
             now_dt = self.clock.now()
             ist_now = now_dt.astimezone(ZoneInfo("Asia/Kolkata"))
             cur_date = ist_now.date()
@@ -709,7 +747,7 @@ class RuntimeScreenService(ScreenService):
                     except Exception:
                         pass
                     walk_date -= timedelta(days=1)
-            if as_of is None and self.mode == Mode.PAPER:
+            if as_of is None and (self.mode == Mode.PAPER or self.is_replay):
                 as_of = cur_date - timedelta(days=1)
 
         if as_of is None:
@@ -742,8 +780,13 @@ class RuntimeScreenService(ScreenService):
                 f"Screen result as-of {as_of} is {(now_ist - as_of).days} days old, "
                 f"exceeding screen.max_age_days ({age_cutoff} days)"
             )
-            if self.on_screen_fail_fn is not None:
-                self.on_screen_fail_fn("screen_stale", msg)
+            self._emit_screen_failed(
+                screen=res.name,
+                as_of=as_of,
+                reason=msg,
+                skips=(),
+                kind="screen_stale",
+            )
             raise SafetyViolation(
                 what=msg,
                 where="ScreenService.screen",
@@ -755,8 +798,13 @@ class RuntimeScreenService(ScreenService):
 
         if getattr(res, "verdict", "PASS") == "FAIL":
             msg = f"Screen '{res.name}' failed: {res.fail_reason or 'verdict FAIL'}"
-            if self.on_screen_fail_fn is not None:
-                self.on_screen_fail_fn("screen_failed", msg)
+            self._emit_screen_failed(
+                screen=res.name,
+                as_of=as_of,
+                reason=msg,
+                skips=getattr(res, "skipped", ()),
+                kind="screen_failed",
+            )
             raise SafetyViolation(
                 what=msg,
                 where="ScreenService.screen",
@@ -787,11 +835,12 @@ class RuntimeScreenService(ScreenService):
             if isinstance(bars_res, ScreenRefusal) or not getattr(bars_res, "bars", ()):
                 missing.append(sym)
                 continue
+            # Daily bars are half-open [D 00:00 IST, (D+1) 00:00 IST); start_ts identifies day D.
             has_as_of = any(
                 (
-                    b.end_ts.astimezone(ist).date()
-                    if b.end_ts.tzinfo is not None
-                    else b.end_ts.date()
+                    b.start_ts.astimezone(ist).date()
+                    if b.start_ts.tzinfo is not None
+                    else b.start_ts.replace(tzinfo=UTC).astimezone(ist).date()
                 )
                 == as_of
                 for b in bars_res.bars
@@ -802,8 +851,16 @@ class RuntimeScreenService(ScreenService):
         if missing:
             if self.on_missing_bars_fn is not None:
                 self.on_missing_bars_fn(missing, as_of)
+            msg = f"Missing daily bar for as_of={as_of}: {', '.join(missing)}"
+            self._emit_screen_failed(
+                screen=res.name,
+                as_of=as_of,
+                reason=msg,
+                skips=[(m, "missing_daily_bar", f"No 1d bar for {as_of}") for m in missing],
+                kind="missing_daily_bar",
+            )
             raise SafetyViolation(
-                what=f"Missing daily bar for as_of={as_of}: {', '.join(missing)}",
+                what=msg,
                 where="ScreenService.screen",
                 fix="Run 'algodesk data accumulate --timeframe 1d' for missing symbols",
             )
@@ -875,14 +932,24 @@ class RuntimeScreenService(ScreenService):
                 sym_list = []
 
         # 3. Execute screen runner
-        res: ScreenResult = self.screen_runner.run(
-            screen=screen_obj,
-            symbols=sym_list,
-            as_of=as_of,
-            group=target_group,
-            adjust=getattr(screen_obj, "adjust", "splits"),
-            screen_file_hash=screen_file_hash,
-        )
+        try:
+            res: ScreenResult = self.screen_runner.run(
+                screen=screen_obj,
+                symbols=sym_list,
+                as_of=as_of,
+                group=target_group,
+                adjust=getattr(screen_obj, "adjust", "splits"),
+                screen_file_hash=screen_file_hash,
+            )
+        except Exception as exc:
+            self._emit_screen_failed(
+                screen=name,
+                as_of=as_of,
+                reason=f"{type(exc).__name__}: {exc}",
+                skips=(),
+                kind="screen_failed",
+            )
+            raise
 
         passed_symbols = tuple(r.symbol for r in res.rows if r.passed)
         scores = {r.symbol: float(r.score) for r in res.rows if r.passed}
@@ -893,6 +960,15 @@ class RuntimeScreenService(ScreenService):
                 as_of,
                 passed_symbols,
                 adjust=getattr(screen_obj, "adjust", "splits"),
+            )
+        elif getattr(res, "verdict", "PASS") == "FAIL":
+            msg = f"Screen '{res.name}' failed: {res.fail_reason or 'verdict FAIL'}"
+            self._emit_screen_failed(
+                screen=res.name,
+                as_of=as_of,
+                reason=msg,
+                skips=getattr(res, "skipped", ()),
+                kind="screen_failed",
             )
 
         # 4. Journal universe.frozen (name, as_of, hash, count)

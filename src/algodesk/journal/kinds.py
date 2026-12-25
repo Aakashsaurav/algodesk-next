@@ -95,6 +95,7 @@ REGISTERED_EVENT_KINDS: set[str] = {
     "strategy.stats",
     "strategy.warmup_incomplete",
     # Screen & rotation events
+    "screen.failed",
     "screen.missing_daily_bar",
     "screen.rebalance_skipped",
     # Recovery & data events

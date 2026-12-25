@@ -18,15 +18,15 @@ Milestones M0–M7 built (M7-1..M7-8: `runner`, login, sync/probe, guards, MCX m
 | M5 | Risk and control | Done |
 | M6 | Zerodha plugin and shadow | Done (M6-1..M6-6b, ADR-107..115) |
 | M7 | Remote, extended paper, live | Build complete, drills pending (M7-1..M7-7, ADR-116..127) |
-| M8 | Extended paper campaigns | In progress: M8-1..M8-13 (ADR-128..143) |
+| M8 | Extended paper campaigns | In progress: M8-1..M8-14 (ADR-128..144) |
 
 ## M4, M5 & M6 Evidence
 
-- **M4–M6**: Paper/replay equal `True`; M5 failure suite, Zerodha & shadow (`MockTransport`) pass; 8 Dec probe 0 parse errors; 100x250 1d 18–20 s; calibration 1.86 bps; NSE guards 4 s, MCX 235 s (`Proposed`).
-- **M7-1..M7-8**: `runner` profile/init/doctor/morning/heartbeat/status, `SIGTERM`/`SIGHUP` parity, `secrets_live.toml`, `LoginCeremony`, Telegram escaping, `operator_tool`, backup timer, `RUNNER.md`, session-scoped guards, derivative mapping, `universe.sessions`, `feed.no_session`, reboot resume, Muhurat 2026 (ADR-116..127, 131).
-- **M8-1..M8-4b**: Lifecycle store, `strategy`/`campaign` CLI, `machinery_test`, replay halts/guards, snapshots, corp-action holds, `screen_rotation` paper/shadow, campaign registry, drift report, `live_candidate` promote, journal kinds tests (ADR-128..130, 132..133).
-- **M8-5..M8-8**: `lag=k` + `sepa_trend_py` (49 tests, ADR-134); `campaign report --replay`, config diffs, session-scoped coverage (ADR-135); session-scoped `feed.gap` (16 tests, ADR-136); non-blocking actions refresh + safe NSE redirects (14 tests, ADR-137).
-- **M8-9..M8-13**: `campaign start` parity/`--dry-run` (ADR-138); SEPA configs (ADR-139); `runner morning` calendar-first check, daily accumulate, exit 1 on empty (ADR-140); columnar bar cache (ADR-141); bulk readiness + `--verbose` CLI (13 tests, ADR-142); stale-bar wait/journal, campaign replay parser fix, `runner status` filtering & `end_run("error")` fix (19 tests, ADR-143).
+- **M4–M6**: Paper/replay equal; M5/Zerodha/shadow (`MockTransport`) pass; 8 Dec probe 0 errors; 100x250 1d 18–20 s; calibration 1.86 bps; guards NSE 4 s, MCX 235 s (`Proposed`).
+- **M7-1..M7-8**: `runner`, `SIGTERM`/`SIGHUP`, `secrets_live.toml`, `LoginCeremony`, Telegram escaping, backup timer, session guards, derivative mapping, `universe.sessions`, `feed.no_session`, reboot resume, Muhurat 2026 (ADR-116..127, 131).
+- **M8-1..M8-4b**: Lifecycle store, `strategy`/`campaign` CLI, `machinery_test`, replay guards, snapshots, corp-action holds, `screen_rotation` paper/shadow, campaign registry, drift report, `live_candidate`, journal tests (ADR-128..130, 132..133).
+- **M8-5..M8-8**: `lag=k`, `sepa_trend_py` (ADR-134); `campaign report --replay`, diffs, coverage (ADR-135); `feed.gap` (ADR-136); non-blocking actions + NSE redirects (ADR-137).
+- **M8-9..M8-14**: `campaign start` parity (ADR-138); SEPA configs (ADR-139); `runner morning` calendar check/exit 1 (ADR-140); bar cache (ADR-141); ADR-142 not in tree/rejected; stale-bar wait & replay parser (ADR-143); never-silent screen failure, half-open 1d bar `start_ts` fix, replay lifecycle skip, recorded universe & 09:16 parity (14 tests, ADR-144).
 
 ## Known Limits
 

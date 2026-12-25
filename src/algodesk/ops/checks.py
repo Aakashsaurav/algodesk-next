@@ -1379,7 +1379,9 @@ def check_run_plugins_conformance(
     return len(req_plugins), missing_or_stale
 
 
-def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
+def build_run_checks(
+    runtime: Runtime, run_name: str, *, for_replay: bool = False
+) -> list[DoctorCheck]:
     """Build diagnostic doctor checks for a specific run configuration."""
     from algodesk.api.kinds import Mode
     from algodesk.config.snapshot import build_effective
@@ -1640,7 +1642,8 @@ def build_run_checks(runtime: Runtime, run_name: str) -> list[DoctorCheck]:
     if mode_str in ("paper", "shadow", "observe", "live"):
         checks.append(_build_universe_expiry_check(runtime, eff.run))
         checks.append(_build_universe_sessions_check(runtime, eff.run))
-        checks.append(_build_strategy_lifecycle_check(runtime, eff.run))
+        if not for_replay:
+            checks.append(_build_strategy_lifecycle_check(runtime, eff.run))
     return checks
 
 
